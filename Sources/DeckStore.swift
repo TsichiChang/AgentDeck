@@ -17,6 +17,7 @@ import Foundation
     @Published private(set) var lastRefresh: Date?
     @Published var message: String?
     @Published var hotkeyMessage: String?
+    @Published var hardwareMessage = "实体键盘接入未启用。"
     private let client: any T3Serving
     private let synchronizer: SessionSynchronizer
     private let persistence: PreferenceStore
@@ -38,6 +39,10 @@ import Foundation
     var pageCount: Int { board.pageCount }
     var slots: [DeckSession?] { board.slots }
     var selection: DeckSession? { board.selection }
+    var selectedSlotNumber: Int? {
+        guard let selectedID, let index = slots.firstIndex(where: { $0?.id == selectedID }) else { return nil }
+        return index + 1
+    }
     var frame: DeckFrame { board.frame(follow: preferences.followSlot, colors: preferences.colors) }
     var pendingCount: Int { board.pendingCount }
     var runningCount: Int { board.runningCount }

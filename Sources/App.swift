@@ -6,7 +6,21 @@ import UserNotifications
 @MainActor final class Hotkeys {
     private var handler: EventHandlerRef?
     private var refs: [EventHotKeyRef] = []
-    var action: ((Int) -> Void)?
+    private let bindings: [(code: Int, name: String, input: DeckInput?)] = [
+        (kVK_ANSI_1, "1", .slot(0)), (kVK_ANSI_2, "2", .slot(1)), (kVK_ANSI_3, "3", .slot(2)),
+        (kVK_ANSI_4, "4", .slot(3)), (kVK_ANSI_5, "5", .slot(4)), (kVK_ANSI_6, "6", .slot(5)),
+        (kVK_ANSI_D, "D", nil),
+        (kVK_ANSI_Q, "Q", .command(0)), (kVK_ANSI_W, "W", .command(1)), (kVK_ANSI_E, "E", .command(2)),
+        (kVK_ANSI_R, "R", .command(3)), (kVK_ANSI_T, "T", .command(4)), (kVK_ANSI_Y, "Y", .command(5)),
+        (kVK_ANSI_U, "U", .command(6)),
+        (kVK_ANSI_LeftBracket, "[", .previousPage), (kVK_ANSI_RightBracket, "]", .nextPage),
+        (kVK_ANSI_0, "0", .refresh)
+    ]
+    var action: ((DeckInput?) -> Void)?
+    private func dispatch(_ id: Int) {
+        guard bindings.indices.contains(id - 1) else { return }
+        action?(bindings[id - 1].input)
+    }
     func register() -> String {
         unregister()
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
@@ -17,20 +31,18 @@ import UserNotifications
             guard result == noErr, hotkeyID.signature == 0x4147444B else { return OSStatus(eventNotHandledErr) }
             let owner = Unmanaged<Hotkeys>.fromOpaque(context).takeUnretainedValue()
             let id = Int(hotkeyID.id)
-            DispatchQueue.main.async { owner.action?(id) }
+            DispatchQueue.main.async { owner.dispatch(id) }
             return noErr
         }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &handler)
         guard result == noErr else { return "全局快捷键注册失败（\(result)）。" }
-        let keyCodes = [kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5, kVK_ANSI_6, kVK_ANSI_D]
-        let names = ["1", "2", "3", "4", "5", "6", "D"]
         var failed: [String] = []
-        for (index, code) in keyCodes.enumerated() {
+        for (index, binding) in bindings.enumerated() {
             var ref: EventHotKeyRef?
             let id = EventHotKeyID(signature: 0x4147444B, id: UInt32(index + 1))
-            let status = RegisterEventHotKey(UInt32(code), UInt32(controlKey | optionKey | cmdKey), id, GetApplicationEventTarget(), 0, &ref)
-            if status == noErr, let ref { refs.append(ref) } else { failed.append(names[index]) }
+            let status = RegisterEventHotKey(UInt32(binding.code), UInt32(controlKey | optionKey | cmdKey), id, GetApplicationEventTarget(), 0, &ref)
+            if status == noErr, let ref { refs.append(ref) } else { failed.append(binding.name) }
         }
-        return failed.isEmpty ? "已注册 7 个全局快捷键。" : "已注册 \(refs.count)/7；冲突或不可用：\(failed.joined(separator: ", "))。"
+        return failed.isEmpty ? "已注册 \(refs.count) 个全局快捷键。" : "已注册 \(refs.count)/\(bindings.count)；冲突或不可用：\(failed.joined(separator: ", "))。"
     }
     func unregister() {
         for ref in refs { UnregisterEventHotKey(ref) }; refs.removeAll()
@@ -43,6 +55,9 @@ import UserNotifications
     private var window: NSWindow!
     private var statusItem: NSStatusItem!
     private let hotkeys = Hotkeys()
+    private let hardware = Made90HIDController()
+    private var nativeKeyboardEnabled = false
+    private var nativeCommandsEnabled = false
     private var hotkeysEnabled = false
     private var notificationsEnabled = false
     private var notificationAllowed = false
@@ -71,9 +86,9 @@ import UserNotifications
         store.didUpdate = { [weak self] in self?.updateStatusItem() }
         store.preferencesChanged = { [weak self] in self?.updatePreferences() }
         store.didTransition = { [weak self] session in self?.notify(session) }
-        hotkeys.action = { [weak self] id in
+        hotkeys.action = { [weak self] input in
             guard let self else { return }
-            if id >= 1 && id <= 6 { self.store.input(.slot(id - 1)) }
+            if let input { self.store.input(input) }
             self.showDashboard()
         }
         updatePreferences(requestPermission: false); updateStatusItem(); showDashboard(); store.startPolling()
@@ -98,6 +113,12 @@ import UserNotifications
         button.toolTip = "AgentDeck：\(store.runningCount) 工作中，\(store.pendingCount) 等待处理"
     }
     private func updatePreferences(requestPermission: Bool = true) {
+        if store.preferences.nativeKeyboard != nativeKeyboardEnabled || store.preferences.nativeCommands != nativeCommandsEnabled {
+            nativeKeyboardEnabled = store.preferences.nativeKeyboard
+            nativeCommandsEnabled = store.preferences.nativeCommands
+            if nativeKeyboardEnabled { hardware.start(store: store, bindActions: nativeCommandsEnabled) }
+            else { hardware.stop() }
+        }
         if store.preferences.globalHotkeys != hotkeysEnabled {
             hotkeysEnabled = store.preferences.globalHotkeys
             if hotkeysEnabled { store.hotkeyMessage = hotkeys.register() }
@@ -138,13 +159,92 @@ import UserNotifications
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
-    func applicationWillTerminate(_ notification: Notification) { store.stopPolling(); hotkeys.unregister() }
+    func applicationWillTerminate(_ notification: Notification) { hardware.stop(); store.stopPolling(); hotkeys.unregister() }
 }
 
 @main struct AgentDeckMain {
+    private static func replayPaths(in args: [String], at index: Int, fixtureArgument: String) -> (fixture: String, project: String) {
+        guard args.indices.contains(index + 1),
+              let projectIndex = args.firstIndex(of: "--project"), args.indices.contains(projectIndex + 1) else {
+            print("Usage: AgentDeck \(args[index]) <\(fixtureArgument)> --project <registered-project>")
+            exit(1)
+        }
+        return (args[index + 1], args[projectIndex + 1])
+    }
+
+    @MainActor private static func replayStore(project: String, preferencesPrefix: String) -> DeckStore {
+        let preferencesURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(preferencesPrefix)-\(UUID().uuidString).json")
+        return DeckStore(client: ReplayReadOnlyT3(base: T3Client.discover()),
+                         persistence: PreferenceStore(url: preferencesURL), defaultProject: project)
+    }
+
+    private static func printReplay(_ output: some Encodable) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        FileHandle.standardOutput.write(try encoder.encode(output))
+        print()
+    }
+
     @MainActor static func main() {
         let args = CommandLine.arguments
-        if let index = args.firstIndex(of: "--probe"), args.indices.contains(index+1) {
+        if let index = args.firstIndex(of: "--replay-signals") {
+            let (fixture, project) = replayPaths(in: args, at: index, fixtureArgument: "fixture.json")
+            Task {
+                do {
+                    let trace = try DeckSignalTrace.decode(Data(contentsOf: URL(fileURLWithPath: fixture)))
+                    let store = replayStore(project: project, preferencesPrefix: "agentdeck-replay")
+                    await store.refresh()
+                    let steps = await DeckSignalReplay.run(trace, store: store)
+                    struct Output: Encodable {
+                        let format: String
+                        let hiveVerified = false // No native MADE90 device or proprietary protocol validation.
+                        let readOnly = true
+                        let sessionCount: Int
+                        let readErrors: [String]
+                        let steps: [DeckSignalReplay.Step]
+                    }
+                    try printReplay(Output(format: trace.sourceFormat, sessionCount: store.sessions.count, readErrors: store.errors, steps: steps))
+                    exit(store.errors.isEmpty ? 0 : 1)
+                } catch { print("Signal replay failed: \(error.localizedDescription)"); exit(1) }
+            }
+            RunLoop.main.run()
+        } else if let index = args.firstIndex(of: "--replay-codex-reports") {
+            let (fixture, project) = replayPaths(in: args, at: index, fixtureArgument: "scenario.json")
+            Task {
+                do {
+                    let scenario = try Made90CodexScenario.decode(Data(contentsOf: URL(fileURLWithPath: fixture)))
+                    let store = replayStore(project: project, preferencesPrefix: "agentdeck-wire-replay")
+                    await store.refresh()
+                    let steps = try await Made90CodexReplay.run(scenario, store: store)
+                    struct Output: Encodable {
+                        let format: String
+                        let synthetic = true
+                        let hiveVerified = false
+                        let hardwareVerified = false
+                        let readOnly = true
+                        let sessionCount: Int
+                        let readErrors: [String]
+                        let steps: [Made90CodexReplay.Step]
+                    }
+                    try printReplay(Output(format: scenario.format, sessionCount: store.sessions.count, readErrors: store.errors, steps: steps))
+                    exit(store.errors.isEmpty ? 0 : 1)
+                } catch { print("Codex report replay failed: \(error.localizedDescription)"); exit(1) }
+            }
+            RunLoop.main.run()
+        } else if args.contains("--made90-check") {
+            guard let options = Made90ArrivalCheck.Options(arguments: Array(args.dropFirst())) else {
+                print("Usage: AgentDeck --made90-check [--seconds 1...120] [--lights]"); exit(1)
+            }
+            Task { exit(await Made90ArrivalCheck.run(options)) }
+            RunLoop.main.run()
+        } else if args.contains("--made90-doctor") {
+            do { FileHandle.standardOutput.write(try Made90HIDController.diagnostic()); print() }
+            catch { print("MADE90 diagnostic failed: \(error.localizedDescription)"); exit(1) }
+        } else if args.contains("--list-hid") {
+            do { FileHandle.standardOutput.write(try HIDInventory.json()); print() }
+            catch { print("HID inventory failed: \(error.localizedDescription)"); exit(1) }
+        } else if let index = args.firstIndex(of: "--probe"), args.indices.contains(index+1) {
             let path = args[index+1]
             Task {
                 do {

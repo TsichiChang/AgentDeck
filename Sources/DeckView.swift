@@ -21,6 +21,7 @@ final class DeckViewState: ObservableObject {
     @Published var newProject: UUID?
     @Published var projectPath = ""
     @Published var profileName = ""
+    @Published var simulator = Made90Simulator()
 }
 
 struct DeckView: View {
@@ -33,11 +34,13 @@ struct DeckView: View {
             Divider()
             if ui.tab == 0 { DashboardView(store: store, ui: ui, editCommands: { ui.tab = 1 }) }
             else if ui.tab == 1 { CommandsView(store: store) }
-            else { SettingsView(store: store, ui: ui) }
+            else if ui.tab == 2 { SettingsView(store: store, ui: ui) }
+            else { Made90SimulatorView(store: store, device: $ui.simulator) }
             Divider()
             footer
         }
         .frame(minWidth: 760, minHeight: 580)
+        .onChange(of: store.frame) { _, frame in ui.simulator.receive(frame: frame) }
         .sheet(item: Binding(get: { store.intent }, set: { if $0 == nil { store.cancelIntent() } })) { intent in confirmation(intent) }
     }
     private var header: some View {
@@ -48,8 +51,8 @@ struct DeckView: View {
                 Text("T3 Code Control Center").font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
-            Picker("", selection: $ui.tab) { Text("控制台").tag(0); Text("命令").tag(1); Text("设置").tag(2) }
-                .pickerStyle(.segmented).labelsHidden().frame(width: 230)
+            Picker("", selection: $ui.tab) { Text("控制台").tag(0); Text("命令").tag(1); Text("设置").tag(2); Text("模拟器").tag(3) }
+                .pickerStyle(.segmented).labelsHidden().frame(width: 310)
             Spacer()
             HStack(spacing: 12) {
                 Label("\(store.runningCount)", systemImage: "circle.fill").foregroundStyle(Color(deckHex: DeckState.running.hex))

@@ -65,6 +65,14 @@ struct DeckFrame: Codable, Equatable, Sendable {
     struct Light: Codable, Equatable, Sendable { let slot: Int; let color: String; let state: String }
     var slots: [Light]
     var ambient: String?
+
+    static func rgbValue(_ hex: String) -> UInt32? {
+        guard hex.utf8.count == 6, hex.utf8.allSatisfy({ byte in
+            (48...57).contains(byte) || (65...70).contains(byte) || (97...102).contains(byte)
+        }) else { return nil }
+        return UInt32(hex, radix: 16)
+    }
+
     static func make(_ sessions: [DeckSession?], follow: Int, colors: [String: String]) -> Self {
         let lights = sessions.enumerated().map { index, session in
             let status: DeckState = session?.stale == true ? .unknown : session?.state ?? .empty
@@ -74,7 +82,7 @@ struct DeckFrame: Codable, Equatable, Sendable {
     }
 }
 
-enum DeckInput: Sendable {
+enum DeckInput: Equatable, Sendable {
     case slot(Int), nextPage, previousPage, command(Int), refresh
 }
 

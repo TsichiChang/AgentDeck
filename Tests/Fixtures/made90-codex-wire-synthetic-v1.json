@@ -1,0 +1,148 @@
+{
+  "format": "agentdeck.made90-codex-wire-synthetic.v1",
+  "source": "Synthetic report bodies based on firmware descriptor and original Micro reference framing, not a device capture",
+  "events": [
+    {
+      "kind": "report",
+      "reportID": 6,
+      "bytes": "AjN7Im0iOiJ2Lm9haS5oaWQiLCJwIjp7ImsiOiJBRzAwIiwiYWN0IjoxLCJhZyI6MH19DQoAAAAAAAAAAAAA"
+    },
+    {
+      "kind": "connect",
+      "layout": "bare"
+    },
+    {
+      "kind": "report",
+      "reportID": 6,
+      "bytes": "AjN7Im0iOiJ2Lm9haS5oaWQiLCJwIjp7ImsiOiJBRzAwIiwiYWN0IjoxLCJhZyI6MH19DQoAAAAAAAAAAAAA"
+    },
+    {
+      "kind": "report",
+      "reportID": 6,
+      "bytes": "AjN7Im0iOiJ2Lm9haS5oaWQiLCJwIjp7ImsiOiJBRzAwIiwiYWN0IjoxLCJhZyI6MH19DQoAAAAAAAAAAAAA"
+    },
+    {
+      "kind": "report",
+      "reportID": 6,
+      "bytes": "AjN7Im0iOiJ2Lm9haS5oaWQiLCJwIjp7ImsiOiJBRzAwIiwiYWN0IjowLCJhZyI6MH19DQoAAAAAAAAAAAAA"
+    },
+    {
+      "kind": "report",
+      "reportID": 6,
+      "bytes": "AhF7Im0iOiJ2Lm9haS5oaWQiLAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    },
+    {
+      "kind": "report",
+      "reportID": 2,
+      "bytes": "AgdpZ25vcmVkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    },
+    {
+      "kind": "report",
+      "reportID": 6,
+      "bytes": "AiIicCI6eyJrIjoiQUcwMSIsImFjdCI6MSwiYWciOjB9fQ0KAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    },
+    {
+      "kind": "report",
+      "reportID": 6,
+      "bytes": "AjN7Im0iOiJ2Lm9haS5oaWQiLCJwIjp7ImsiOiJBRzAxIiwiYWN0IjowLCJhZyI6MH19DQoAAAAAAAAAAAAA"
+    },
+    {
+      "kind": "report",
+      "reportID": 6,
+      "bytes": "Aj57Im0iOgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    },
+    {
+      "kind": "report",
+      "reportID": 6,
+      "bytes": "AjN7Im0iOiJ2Lm9haS5oaWQiLCJwIjp7ImsiOiJBRzAyIiwiYWN0IjoxLCJhZyI6MX19DQoAAAAAAAAAAAAA"
+    },
+    {
+      "kind": "report",
+      "reportID": 6,
+      "bytes": "AjN7Im0iOiJ2Lm9haS5oaWQiLCJwIjp7ImsiOiJBRzAyIiwiYWN0IjowLCJhZyI6MH19DQoAAAAAAAAAAAAA"
+    },
+    {
+      "kind": "report",
+      "reportID": 6,
+      "bytes": "AjN7Im0iOiJ2Lm9haS5oaWQiLCJwIjp7ImsiOiJBRzAzIiwiYWN0IjoxLCJhZyI6Mn19DQoAAAAAAAAAAAAA"
+    },
+    {
+      "kind": "report",
+      "reportID": 6,
+      "bytes": "AjN7Im0iOiJ2Lm9haS5oaWQiLCJwIjp7ImsiOiJBRzAzIiwiYWN0IjowLCJhZyI6M319DQoAAAAAAAAAAAAA"
+    },
+    {
+      "kind": "report",
+      "reportID": 6,
+      "bytes": "AjN7Im0iOiJ2Lm9haS5oaWQiLCJwIjp7ImsiOiJBRzA0IiwiYWN0IjoxLCJhZyI6M319DQoAAAAAAAAAAAAA"
+    },
+    {
+      "kind": "report",
+      "reportID": 6,
+      "bytes": "AjN7Im0iOiJ2Lm9haS5oaWQiLCJwIjp7ImsiOiJBRzA0IiwiYWN0IjowLCJhZyI6NH19DQoAAAAAAAAAAAAA"
+    },
+    {
+      "kind": "report",
+      "reportID": 6,
+      "bytes": "AjN7Im0iOiJ2Lm9haS5oaWQiLCJwIjp7ImsiOiJBRzA1IiwiYWN0IjoxLCJhZyI6NH19DQoAAAAAAAAAAAAA"
+    },
+    {
+      "kind": "report",
+      "reportID": 6,
+      "bytes": "AjN7Im0iOiJ2Lm9haS5oaWQiLCJwIjp7ImsiOiJBRzA1IiwiYWN0IjowLCJhZyI6NX19DQoAAAAAAAAAAAAA"
+    },
+    {
+      "kind": "report",
+      "reportID": 6,
+      "bytes": "AjR7Im0iOiJ2Lm9haS5oaWQiLCJwIjp7ImsiOiJBQ1QwNyIsImFjdCI6MSwiYWciOjB9fQ0KAAAAAAAAAAAA"
+    },
+    {
+      "kind": "report",
+      "reportID": 6,
+      "bytes": "AjN7Im0iOiJ2Lm9haS5oaWQiLCJwIjp7ImsiOiJBRzA2IiwiYWN0IjoxLCJhZyI6MH19DQoAAAAAAAAAAAAA"
+    },
+    {
+      "kind": "report",
+      "reportID": 6,
+      "bytes": "AjN7Im0iOiJ2Lm9haS5oaWQiLCJwIjp7ImsiOiJBRzAwIiwiYWN0IjoxLCJhZyI6MH19DQoAAAAAAAAAAAAA"
+    },
+    {
+      "kind": "report",
+      "reportID": 6,
+      "bytes": "AhR7Im0iOiJ2Lm9haS5oaWQiLCJwIgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    },
+    {
+      "kind": "disconnect"
+    },
+    {
+      "kind": "report",
+      "reportID": 6,
+      "bytes": "AjN7Im0iOiJ2Lm9haS5oaWQiLCJwIjp7ImsiOiJBRzA1IiwiYWN0IjoxLCJhZyI6MH19DQoAAAAAAAAAAAAA"
+    },
+    {
+      "kind": "connect",
+      "layout": "prefixed"
+    },
+    {
+      "kind": "report",
+      "reportID": 6,
+      "bytes": "BgIzeyJtIjoidi5vYWkuaGlkIiwicCI6eyJrIjoiQUcwMCIsImFjdCI6MSwiYWciOjB9fQ0KAAAAAAAAAAAAAA=="
+    },
+    {
+      "kind": "report",
+      "reportID": 6,
+      "bytes": "BgIzeyJtIjoidi5vYWkuaGlkIiwicCI6eyJrIjoiQUcwMCIsImFjdCI6MCwiYWciOjB9fQ0KAAAAAAAAAAAAAA=="
+    },
+    {
+      "kind": "report",
+      "reportID": 6,
+      "bytes": "BgIzeyJtIjoidi5vYWkuaGlkIiwicCI6eyJrIjoiQUcwNSIsImFjdCI6MSwiYWciOjB9fQ0KAAAAAAAAAAAAAA=="
+    },
+    {
+      "kind": "refresh"
+    },
+    {
+      "kind": "disconnect"
+    }
+  ]
+}

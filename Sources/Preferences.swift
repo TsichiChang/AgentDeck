@@ -31,6 +31,8 @@ struct DeckPreferences: Codable, Sendable {
     var refreshSeconds: Double = 5
     var globalHotkeys: Bool = false
     var notifications: Bool = false
+    var nativeKeyboard: Bool = false
+    var nativeCommands: Bool = false
     var colors: [String: String] = [:]
     var profiles: [DeckProfile] = []
     static let refreshIntervals: [Double] = [3, 5, 10, 30]
@@ -48,6 +50,8 @@ extension DeckPreferences {
         refreshSeconds = try values.decodeIfPresent(Double.self, forKey: .refreshSeconds) ?? 5
         globalHotkeys = try values.decodeIfPresent(Bool.self, forKey: .globalHotkeys) ?? false
         notifications = try values.decodeIfPresent(Bool.self, forKey: .notifications) ?? false
+        nativeKeyboard = try values.decodeIfPresent(Bool.self, forKey: .nativeKeyboard) ?? false
+        nativeCommands = try values.decodeIfPresent(Bool.self, forKey: .nativeCommands) ?? false
         colors = try values.decodeIfPresent([String: String].self, forKey: .colors) ?? [:]
         profiles = try values.decodeIfPresent([DeckProfile].self, forKey: .profiles) ?? []
     }
@@ -56,7 +60,7 @@ extension DeckPreferences {
 enum PreferenceEdit {
     case addProject(String), removeProject(UUID), toggleFavorite(String)
     case commandTitle(UUID, String), commandPrompt(UUID, String), resetCommands
-    case refreshInterval(Double), hotkeys(Bool), notifications(Bool)
+    case refreshInterval(Double), hotkeys(Bool), notifications(Bool), nativeKeyboard(Bool), nativeCommands(Bool)
     case followSlot(Int), color(DeckState, String), resetColors
     case saveProfile(String), applyProfile(UUID), removeProfile(UUID)
 }
@@ -105,6 +109,8 @@ struct PreferenceStore {
             guard DeckPreferences.refreshIntervals.contains(value) else { throw Rejection(message: "不支持该刷新间隔。") }; next.refreshSeconds = value
         case .hotkeys(let value): next.globalHotkeys = value
         case .notifications(let value): next.notifications = value
+        case .nativeKeyboard(let value): next.nativeKeyboard = value
+        case .nativeCommands(let value): next.nativeCommands = value
         case .followSlot(let index):
             guard (-1..<SessionBoard.size).contains(index) else { throw Rejection(message: "无效的氛围灯槽位。") }; next.followSlot = index
         case .color(let state, let raw):

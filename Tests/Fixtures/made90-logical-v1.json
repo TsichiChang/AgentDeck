@@ -1,0 +1,19 @@
+{
+  "format": "agentdeck.logical.v1",
+  "events": [
+    {"kind": "down", "key": "A1"},
+    {"kind": "connect"},
+    {"kind": "down", "key": "A2"},
+    {"kind": "down", "key": "A2"},
+    {"kind": "up", "key": "A2"},
+    {"kind": "down", "key": "C1"},
+    {"kind": "up", "key": "C1"},
+    {"kind": "disconnect"},
+    {"kind": "down", "key": "A1"},
+    {"kind": "connect"},
+    {"kind": "down", "key": "A1"},
+    {"kind": "up", "key": "A1"},
+    {"kind": "down", "key": "refresh"},
+    {"kind": "up", "key": "refresh"}
+  ]
+}

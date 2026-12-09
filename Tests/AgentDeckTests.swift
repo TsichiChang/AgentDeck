@@ -42,6 +42,57 @@ private func check(_ condition: Bool, _ description: String) throws {
         let frame = DeckFrame.make([sessions[0], nil], follow: 0, colors: ["running": "010203"])
         try check(frame.slots[0].color == "010203" && frame.ambient == "010203", "Custom color and ambient follow")
         try check(DeckFrame.make([sessions[0]], follow: -1, colors: [:]).ambient == nil, "Ambient can be disabled")
+        let lightReports = try Made90LightingPreview.reports(for: frame, zone: .ambientOnly)
+        let hex = { (data: Data) in data.map { String(format: "%02x", $0) }.joined() }
+        try check(lightReports.count == 12 && lightReports.allSatisfy { $0.count == 64 }, "MADE90 ambient preview covers 201 lamps in 12 reports")
+        try check(hex(lightReports[0]) == "0f8638000100746e0011006100010203010203010203010203010203010203010203010203010203010203010203010203010203010203010203010203010203"
+            && hex(lightReports[11]) == "0f862f0001004781010e001c01010203010203010203010203010203010203010203010203010203010203010203010203010203010203000000000000000000", "Ambient boundary reports match independently calculated CRC and payload vectors")
+        let distinct = DeckFrame(slots: (1...6).map { .init(slot: $0, color: String(format: "%02x0203", $0), state: "running") }, ambient: "070809")
+        let full = try Made90LightingPreview.reports(for: distinct, zone: .fullPreview)
+        let pixels = full.flatMap { report in Array(report.dropFirst(13).prefix(Int(report[9]) * 3)) }
+        let keyIDs = [82, 83, 84, 64, 65, 66]
+        try check(full.count == 18 && pixels.count == 298 * 3 && keyIDs.enumerated().allSatisfy { i, id in
+            Array(pixels[(id * 3)..<(id * 3 + 3)]) == [UInt8(i + 1), 2, 3]
+        } && Array(pixels[291..<294]) == [7, 8, 9] && Array(pixels[0..<3]) == [0, 0, 0], "MADE90 full preview maps six distinct physical keypad lamps and ambient, leaving other keys black")
+        do {
+            _ = try Made90LightingPreview.reports(for: .init(slots: [.init(slot: 7, color: "FFFFFF", state: "idle")], ambient: nil), zone: .fullPreview)
+            throw Failure(description: "Invalid slot accepted by lighting preview")
+        } catch Made90LightingPreview.InvalidFrame.slot { print("PASS: Invalid lighting slots rejected") }
+        do {
+            _ = try Made90LightingPreview.reports(for: .init(slots: [], ambient: "-12345"), zone: .ambientOnly)
+            throw Failure(description: "Invalid color accepted by lighting preview")
+        } catch Made90LightingPreview.InvalidFrame.color { print("PASS: Invalid lighting colors rejected") }
+        var device = Made90Simulator()
+        device.receive(frame: frame)
+        try check(device.keyDown(.agent(0)) == nil && device.displayedFrame == nil, "Disconnected simulator ignores input and light frames")
+        device.connect(frame: frame)
+        device.receive(frame: frame)
+        try check(device.displayedFrame == frame && device.framesDelivered == 1, "Connect delivers initial lights; identical frames are deduplicated")
+        let firstKey = device.keyDown(.agent(0))
+        let repeatedKey = device.keyDown(.agent(0))
+        device.keyUp(.agent(0))
+        let nextKey = device.keyDown(.agent(0))
+        try check(firstKey == .slot(0) && repeatedKey == nil && nextKey == .slot(0), "A held Agent key triggers once until released")
+        device.keyUp(.agent(0))
+        var mapped = true
+        for index in 0..<SessionBoard.size {
+            mapped = (device.keyDown(.agent(index)) == .slot(index)) && mapped
+            device.keyUp(.agent(index))
+        }
+        for index in DeckCommand.defaults.indices {
+            mapped = (device.keyDown(.command(index)) == .command(index)) && mapped
+            device.keyUp(.command(index))
+        }
+        try check(mapped && device.keyDown(.agent(6)) == nil && device.keyDown(.command(-1)) == nil, "All six Agent and seven logical command keys map only valid indices")
+        try check(device.keyDown(.previousPage) == .previousPage && device.keyDown(.nextPage) == .nextPage && device.keyDown(.refresh) == .refresh, "Simulated navigation and refresh map to deck inputs")
+        let staleFrame = board.frame(follow: 0, colors: [:])
+        device.receive(frame: staleFrame)
+        try check(device.framesDelivered == 2 && device.displayedFrame?.slots.first?.state == "unknown", "Changed stale state updates simulated lights without reporting success")
+        _ = device.keyDown(.agent(0))
+        device.disconnect()
+        device.receive(frame: frame)
+        device.connect(frame: frame)
+        try check(device.framesDelivered == 3 && device.displayedFrame == frame && device.keyDown(.agent(0)) == .slot(0), "Reconnect clears held keys and resends a full current light frame")
         let syncClient = SyncFake()
         let synchronizer = SessionSynchronizer(client: syncClient)
         var syncBoard = SessionBoard()
@@ -124,11 +175,66 @@ private func check(_ condition: Bool, _ description: String) throws {
         try gate.prepareSend(selection: row, prompt: "removed")
         do { _ = try gate.confirm(gate.intent!.id, sessions: [row], projects: []); throw Failure(description: "Removed project accepted") }
         catch is CommandGate.Rejection { try check(gate.intent == nil && !gate.isSending, "Removed project invalidates captured confirmation") }
+        let trace = try DeckSignalTrace.decode(Data(contentsOf: URL(fileURLWithPath: "Tests/Fixtures/made90-logical-v1.json")))
+        for invalid in [
+            #"{"format":"vendor.hid","events":[]}"#,
+            #"{"format":"agentdeck.logical.v1","events":[{"kind":"connect"},{"kind":"down","key":"A7"}]}"#,
+            #"{"format":"agentdeck.logical.v1","events":[{"kind":"confirm"}]}"#,
+            #"{"format":"agentdeck.hive-keyboard-tester.v1","events":[{"keyCode":"0x4d","status":"press"}]}"#,
+            #"{"format":"agentdeck.hive-keyboard-tester.v1","events":[{"keyCode":"0x1e","status":"confirm"}]}"#
+        ] {
+            do { _ = try DeckSignalTrace.decode(Data(invalid.utf8)); throw Failure(description: "Invalid trace accepted") }
+            catch is Failure { throw Failure(description: "Invalid trace accepted") }
+            catch {}
+        }
+        try check(true, "Replay rejects foreign formats, invalid keys and confirmation events before delivery")
+        let replayClient = FakeT3()
+        let replayStore = DeckStore(client: ReplayReadOnlyT3(base: replayClient), persistence: prefsStore, defaultProject: project.path)
+        await replayStore.refresh()
+        let steps = await DeckSignalReplay.run(trace, store: replayStore)
+        try check(steps.count == 14 && steps.compactMap(\.acceptedInput) == ["A2", "C1", "A1", "refresh"], "One fixture exercises disconnected input, duplicate suppression and reconnect")
+        try check(steps[2].selectedSlot == 2 && steps[5].draftPrepared && !steps[7].connected && steps[7].lights == nil && steps[10].selectedSlot == 1 && steps[9].framesDelivered == 2, "Fixture drives selected slots, command draft and complete light frame on reconnect")
+        guard let replayIntent = replayStore.intent, case .existing(let replayTarget, _, _) = replayIntent.target else { throw Failure(description: "Missing fixture draft") }
+        let replaySent = await replayClient.sent
+        try check(replayTarget == "b" && replaySent.isEmpty, "Replayed command targets the original Agent and never sends to T3")
+        do { try await ReplayReadOnlyT3(base: replayClient).perform(replayIntent); throw Failure(description: "Read-only replay allowed a write") }
+        catch is T3Failure { try check(true, "Replay adapter rejects write operations even with a prepared draft") }
+        let testerTrace = try DeckSignalTrace.decode(Data(contentsOf: URL(fileURLWithPath: "Tests/Fixtures/hive-keyboard-tester-top-row-v1.json")))
+        let testerStore = DeckStore(client: ReplayReadOnlyT3(base: SyncFake()), persistence: prefsStore, defaultProject: project.path)
+        await testerStore.refresh()
+        let testerSteps = await DeckSignalReplay.run(testerTrace, store: testerStore)
+        let testerAccepted = testerSteps.filter { $0.acceptedInput != nil }
+        try check(testerTrace.sourceFormat == DeckSignalTrace.testerFormat && testerSteps.count == 14 && testerAccepted.compactMap(\.acceptedInput) == (1...6).map { "A\($0)" }, "HIVE UI observation fixture maps six ordinary presses, not releases, to logical inputs")
+        try check(testerAccepted.compactMap(\.selectedSlot) == Array(1...6) && testerStore.intent == nil && !testerSteps.last!.connected, "Same HIVE UI observation fixture selects all six populated test slots without drafting or sending")
+        try check(testerSteps.allSatisfy { $0.made90AmbientPreviewReportCount == ($0.connected ? 12 : nil) }, "HIVE observation replay feeds offline MADE90 light encoding only while simulated device is connected")
+        let codexTrace = try DeckSignalTrace.decode(Data(contentsOf: URL(fileURLWithPath: "Tests/Fixtures/made90-firmware-codex-synthetic-v1.json")))
+        let codexSteps = await DeckSignalReplay.run(codexTrace, store: testerStore)
+        let codexAccepted = codexSteps.filter { $0.acceptedInput != nil }
+        try check(codexTrace.sourceFormat == DeckSignalTrace.codexCandidateFormat && codexAccepted.compactMap(\.acceptedInput) == (1...6).map { "A\($0)" } && codexAccepted.compactMap(\.selectedSlot) == Array(1...6), "Firmware-derived synthetic Codex JSON selects all six slots by key ID, not active Agent")
+        try check(testerStore.intent == nil && codexSteps.allSatisfy { $0.made90AmbientPreviewReportCount == ($0.connected ? 12 : nil) }, "Codex candidate replay remains read-only and produces offline lighting previews")
+        for invalid in [#"{"m":"v.oai.hid","p":{"k":"ACT07","act":1}}"#, #"{"m":"v.oai.hid","p":{"k":"AG06","act":1}}"#, #"{"m":"v.oai.hid","p":{"k":"AG00","act":2}}"#, #"{"m":"v.oai.rad","p":{"k":"AG00","act":1}}"#] {
+            try check(Made90CodexEvent.decode(Data(invalid.utf8)) == nil, "Reject unrelated or unsupported Codex input")
+        }
+        try await testCodexWire(project: project, persistence: prefsStore)
+        try testHardwareHandshake()
+        let freshHardware = DeckPreferences.initial(project: nil)
+        try check(!freshHardware.nativeKeyboard && !freshHardware.nativeCommands, "Native HID and command mapping are opt-in")
+        let hardwarePrefsStore = PreferenceStore(url: dir.appendingPathComponent("hardware-prefs.json"))
+        let hardwarePrefs = try hardwarePrefsStore.apply(.nativeKeyboard(true), to: freshHardware)
+        _ = try hardwarePrefsStore.apply(.nativeCommands(true), to: hardwarePrefs)
+        let reloadedHardware = hardwarePrefsStore.load(defaultProject: nil).value
+        try check(reloadedHardware.nativeKeyboard && reloadedHardware.nativeCommands, "Native HID and command opt-ins persist")
         let client = FakeT3()
         let store = DeckStore(client: client, persistence: prefsStore, defaultProject: project.path)
         await store.refresh()
-        store.input(.slot(0)); store.prepareSend("Review the code")
+        var connectedDevice = Made90Simulator()
+        connectedDevice.connect(frame: store.frame)
+        guard let selectInput = connectedDevice.keyDown(.agent(0)), let commandInput = connectedDevice.keyDown(.command(0)) else { throw Failure(description: "Simulator did not map input") }
+        store.input(selectInput); store.input(commandInput)
+        connectedDevice.keyUp(.agent(0)); connectedDevice.keyUp(.command(0))
         guard let intent = store.intent else { throw Failure(description: "No intent") }
+        let beforeConfirmation = await client.sent
+        try check(beforeConfirmation.isEmpty && intent.prompt == store.preferences.commands[0].prompt, "Simulated command input prepares a draft without sending")
         store.input(.slot(1)); store.confirm(intent)
         for _ in 0..<50 where store.isSending { try await Task.sleep(for: .milliseconds(20)) }
         let sent = await client.sent
@@ -138,8 +244,10 @@ private func check(_ condition: Bool, _ description: String) throws {
         await client.failReads()
         await store.refresh()
         try check(store.sessions.allSatisfy(\.stale), "Read failure marks cached sessions stale")
-        store.prepareSend("Should not send")
-        try check(store.intent == nil, "Stale session cannot prepare a command")
+        connectedDevice.receive(frame: store.frame)
+        try check(connectedDevice.displayedFrame?.slots.filter { $0.state == "unknown" }.count == store.sessions.count, "T3 read failure propagates unknown lights to the connected simulator")
+        if let input = connectedDevice.keyDown(.command(0)) { store.input(input) }
+        try check(store.intent == nil, "Stale session cannot prepare a command through simulated key input")
         // Exercise the real Process adapter with an inert executable, never the real T3 writer.
         let fakeCLI = dir.appendingPathComponent("fake t3")
         let script = """
@@ -171,6 +279,203 @@ private func check(_ condition: Bool, _ description: String) throws {
         do { _ = try await readTask.value; throw Failure(description: "Canceled process returned success") }
         catch is CancellationError { try check(Date().timeIntervalSince(started) < 2, "CLI cancellation terminates an in-flight read promptly") }
     }
+
+    private static func testHardwareHandshake() throws {
+        for (vendor, product, name, collection, accepted) in [
+            (0x3854, 0x0303, "MADE90 PW-2.4G", true, true),
+            (0x0416, 1, "MelGeek Made 90", true, true),
+            (0x303a, 0x8360, "MADE90", true, false),
+            (0x3854, 0x0303, "MADE90", false, false),
+            (0x3854, 0x0303, "MADE900", true, false),
+            (0x3854, 0x0303, "other MelGeek keyboard", true, false)
+        ] {
+            let identity = Made90HardwareIdentity(vendorID: vendor, productID: product, product: name, hasCodexCollection: collection)
+            try check(identity.matches == accepted, "Device identity requires MADE90 name, vendor and Codex collection: \(name)")
+        }
+        let frame = DeckFrame.make(Array(repeating: nil, count: 6), follow: 0, colors: [:])
+        let now = ContinuousClock.now
+        var link = Made90HardwareSession()
+        func packet(_ text: String, _ layout: Made90CodexWire.Layout = .prefixed) throws -> Data {
+            try Made90CodexWire.encode(Data(text.utf8), layout: layout)[0]
+        }
+        func validateProbe(_ reports: [Data], layout: Made90CodexWire.Layout, nonce: Int) throws {
+            var decoder = Made90CodexWire()
+            let messages = try reports.flatMap { try decoder.feed(reportID: 6, bytes: $0, layout: layout) }
+            guard messages.count == 1, let query = try JSONSerialization.jsonObject(with: messages[0]) as? [String: Any] else {
+                throw Failure(description: "Invalid device handshake probe")
+            }
+            try check(Set(query.keys) == ["m", "id"] && query["m"] as? String == "sys.version" && query["id"] as? Int == nonce, "Handshake sends only a correlated read-only query using \(layout.rawValue) layout")
+        }
+        try validateProbe(link.start(preferredLayout: .bare, nonce: 10, now: now), layout: .bare, nonce: 10)
+        let key = try packet(#"{"m":"v.oai.hid","p":{"k":"AG02","act":1}}"#)
+        for untrusted in [key, try packet(#"{"id":10,"result":"0.4.1"}"#), try packet(#"{"id":99,"result":"0.4.1-made90"}"#)] {
+            let result = try link.receive(reportID: 6, bytes: untrusted, frame: frame, now: now)
+            try check(link.state == .probing && result.inputs.isEmpty && result.reports.isEmpty, "Input, wrong version and unrelated replies do not unlock output or key routing")
+        }
+        try check(link.lastReportedVersion == "0.4.1" && link.version == nil, "Correlated incompatible version is available only as diagnostic metadata")
+        let fallbackTime = now.advanced(by: .seconds(2))
+        let late = try link.receive(reportID: 6, bytes: packet(#"{"id":10,"result":"0.4.1-made90"}"#), frame: frame, now: fallbackTime)
+        try check(link.state == .probing && late.reports.isEmpty, "Expired reply does not unlock the device")
+        try validateProbe(link.tick(now: fallbackTime, frame: frame), layout: .prefixed, nonce: 11)
+        let stale = try link.receive(reportID: 6, bytes: packet(#"{"id":10,"result":"0.4.1-made90"}"#), frame: frame, now: fallbackTime)
+        try check(stale.reports.isEmpty && link.state == .probing, "Fallback rejects stale replies from the first layout")
+        let confirmed = try link.receive(reportID: 6, bytes: packet(#"{"id":11,"result":"0.4.1-made90"}"#, .bare), frame: frame, now: fallbackTime)
+        var display = Made90CodexLocalDisplay()
+        try display.receive(confirmed.reports, layout: .prefixed)
+        try check(link.state == .ready && display.entries.count == 6, "Correlated MADE90 version unlocks six status lights using independently selected write layout")
+        let press = try link.receive(reportID: 6, bytes: key, frame: frame)
+        let repeatPress = try link.receive(reportID: 6, bytes: key, frame: frame)
+        try check(press.inputs == [.slot(2)] && repeatPress.inputs.isEmpty, "Verified session routes Agent input and deduplicates held keys")
+        link.disconnect()
+        let unplugged = try link.receive(reportID: 6, bytes: key, frame: frame)
+        try check(unplugged.inputs.isEmpty && link.version == nil, "Unplugging removes the verified session")
+        _ = try link.start(preferredLayout: .bare, nonce: 20, now: now)
+        _ = try link.tick(now: fallbackTime, frame: frame)
+        let timeout = try link.tick(now: now.advanced(by: .seconds(4)), frame: frame)
+        try check(link.state == .failed && timeout.isEmpty, "Missing version stops after two read-only attempts without enabling lights")
+        // Arrival checks use the same gate and input decoder, but must never
+        // emit state-color messages (even on frame change or reconnect).
+        for nonce in [30, 40] {
+            try validateProbe(link.start(preferredLayout: .bare, nonce: nonce, now: now, statusLights: false), layout: .bare, nonce: nonce)
+            let reply = try packet("{\"id\":\(nonce),\"result\":\"0.4.1-made90\"}")
+            let confirmed = try link.receive(reportID: 6, bytes: reply, frame: frame, now: now)
+            try check(link.state == .ready && confirmed.reports.isEmpty, "Read-only check verifies version without lighting output")
+            var changed = frame
+            changed.slots[0] = DeckFrame.Light(slot: 1, color: "#FF0000", state: "running")
+            let updates = try link.tick(now: fallbackTime, frame: changed)
+            try check(updates.isEmpty, "Read-only check suppresses changed status colors")
+            for index in 0..<6 {
+                let down = try packet("{\"m\":\"v.oai.hid\",\"p\":{\"k\":\"AG0\(index)\",\"act\":1}}")
+                let up = try packet("{\"m\":\"v.oai.hid\",\"p\":{\"k\":\"AG0\(index)\",\"act\":0}}")
+                for _ in 0..<2 {
+                    let pressed = try link.receive(reportID: 6, bytes: down, frame: changed)
+                    let held = try link.receive(reportID: 6, bytes: down, frame: changed)
+                    let released = try link.receive(reportID: 6, bytes: up, frame: changed)
+                    try check(pressed.inputs == [.slot(index)] && held.inputs.isEmpty && released.inputs.isEmpty && pressed.reports.isEmpty && held.reports.isEmpty && released.reports.isEmpty, "Read-only check accepts each press-release cycle exactly once and never writes lights")
+                }
+            }
+            link.disconnect()
+        }
+    }
+
+    @MainActor private static func testCodexWire(project: DeckProject, persistence: PreferenceStore) async throws {
+        let input = Data(#"{"m":"v.oai.hid","p":{"k":"AG02","act":1,"ag":0}}"#.utf8)
+        for layout in [Made90CodexWire.Layout.bare, .prefixed] {
+            let reports = try Made90CodexWire.encode(input, layout: layout)
+            let prefix: [UInt8] = layout == .prefixed ? [6, 2] : [2]
+            try check(reports.count == 1 && Array(reports[0].prefix(prefix.count)) == prefix && reports[0].count == (layout == .prefixed ? 64 : 63), "Wire layout matches reference framing: \(layout.rawValue)")
+            var decoder = Made90CodexWire()
+            let body = try decoder.feed(reportID: 6, bytes: reports[0], layout: layout)
+            try check(body == [input] && !decoder.hasPartialMessage, "Reference layout round trips compact notification")
+            // Boundary where CR and LF fall into separate reports.
+            let large = Data(repeating: 0x41, count: 60)
+            let pieces = try Made90CodexWire.encode(large, layout: layout)
+            let first = try decoder.feed(reportID: 6, bytes: pieces[0], layout: layout)
+            try check(first.isEmpty && decoder.hasPartialMessage, "Partial CRLF never emits premature input")
+            let second = try decoder.feed(reportID: 6, bytes: pieces[1], layout: layout)
+            try check(second == [large] && !decoder.hasPartialMessage, "Split delimiter reassembles correctly")
+            let max = Data(repeating: 0x41, count: Made90CodexWire.maxMessageSize)
+            var result: [Data] = []
+            for report in try Made90CodexWire.encode(max, layout: layout) {
+                result += try decoder.feed(reportID: 6, bytes: report, layout: layout)
+            }
+            try check(result == [max], "Maximum supported message round trips")
+            // Missing delimiter is bounded independently of input validity.
+            let unterminated = pieces[0].prefix(layout == .prefixed ? 3 : 2) + Data(repeating: 0x41, count: 61)
+            do {
+                for _ in 0..<70 { _ = try decoder.feed(reportID: 6, bytes: unterminated, layout: layout) }
+                throw Failure(description: "Unbounded wire message accepted")
+            } catch Made90CodexWire.WireError.messageTooLarge {
+                try check(!decoder.hasPartialMessage, "Oversized partial message resets decoder")
+            }
+            let recovered = try decoder.feed(reportID: 6, bytes: reports[0], layout: layout)
+            try check(recovered == [input], "Valid input recovers after oversize")
+            let two = Data("{}\r\n[]\r\n".utf8)
+            let packed = Data(prefix + [UInt8(two.count)]) + two + Data(repeating: 0, count: 61 - two.count)
+            let decoded = try decoder.feed(reportID: 6, bytes: packed, layout: layout)
+            try check(decoded == [Data("{}".utf8), Data("[]".utf8)], "Multiple delimited messages in one HID report are separated")
+            _ = try decoder.feed(reportID: 6, bytes: pieces[0], layout: layout)
+            do {
+                _ = try decoder.feed(reportID: 6, bytes: Data([2, 62]), layout: layout)
+                throw Failure(description: "Short report accepted")
+            } catch Made90CodexWire.WireError.invalidReport {
+                try check(!decoder.hasPartialMessage, "Malformed report clears incomplete stream")
+            }
+        }
+        let fake = CodexRuntimeFake()
+        let store = DeckStore(client: ReplayReadOnlyT3(base: fake), persistence: persistence, defaultProject: project.path)
+        await store.refresh()
+        let providers = Set(store.sessions.compactMap { $0.thread.providerInstanceId })
+        try check(providers == ["claudeAgent", "pi"] && store.sessions.count == 6, "Mixed Claude Code and Pi sessions populate six T3 slots")
+        let scenario = try Made90CodexScenario.decode(Data(contentsOf: URL(fileURLWithPath: "Tests/Fixtures/made90-codex-wire-synthetic-v1.json")))
+        let steps = try await Made90CodexReplay.run(scenario, store: store)
+        let accepted = steps.flatMap(\.acceptedInputs)
+        try check(accepted == ["A1", "A2", "A3", "A4", "A5", "A6", "A1", "A1", "A6"], "Raw report fixture selects all six slots, suppresses repeats, and recovers after reconnect")
+        try check(steps.filter(\.rejectedReport).count == 1 && steps.contains(where: \.partialMessage), "Malformed report rejected, split input buffered")
+        try check(steps.filter { !$0.connected }.allSatisfy { $0.outputReports == 0 && $0.displayedColors.isEmpty && !$0.partialMessage && $0.acceptedInputs.isEmpty }, "Disconnected input, partial messages and lighting cannot cross connection boundaries")
+        try check(steps.filter { $0.kind == "connect" }.count == 2 && steps.filter { $0.kind == "connect" }.allSatisfy { $0.outputReports > 1 && $0.displayedColors.count == 6 }, "Both layouts send a full status frame decoded by local mock display")
+        let refresh = steps.first { $0.kind == "refresh" }
+        try check(refresh?.outputReports ?? 0 > 0 && refresh?.displayUpdates == 3, "Runtime state change sends exactly one new native status frame")
+        try check(steps.filter { $0.kind == "report" }.allSatisfy { $0.outputReports == 0 }, "Unchanged status is not retransmitted for key input")
+        let expectedColors = store.frame.slots.map { UInt32($0.color, radix: 16)! }
+        try check(refresh?.displayedColors == expectedColors && store.intent == nil, "Every displayed native status matches current mixed-provider runtime state without commands")
+        for invalid in [#"{"format":"vendor","events":[]}"#, #"{"format":"agentdeck.made90-codex-wire-synthetic.v1","events":[{"kind":"confirm"}]}"#, #"{"format":"agentdeck.made90-codex-wire-synthetic.v1","events":[{"kind":"report","reportID":6}]}"#] {
+            do { _ = try Made90CodexScenario.decode(Data(invalid.utf8)); throw Failure(description: "Invalid wire scenario accepted") }
+            catch is Failure { throw Failure(description: "Invalid wire scenario accepted") }
+            catch {}
+        }
+        try check(true, "Wire scenario rejects foreign formats and command confirmation")
+        for (index, key) in ["ACT06", "ACT07", "ACT08", "ACT09", "ACT10", "ACT11", "ACT12"].enumerated() {
+            let press = Data(#"{"m":"v.oai.hid","p":{"k":"\#(key)","act":1}}"#.utf8)
+            let bound = Made90CodexEvent.decode(press, actionBindings: Made90CodexEvent.commandKeyIndices)
+            try check(Made90CodexEvent.decode(press) == nil && bound == .keyDown(.command(index)),
+                      "\(key) requires opt-in and maps to command \(index + 1)")
+        }
+        // Explicitly bind an action key; even the key often labelled approval
+        // on the original Micro can only prepare an ordinary command draft.
+        var boundAdapter = Made90CodexAdapter(actionBindings: ["ACT07": 0])
+        _ = try boundAdapter.connect(layout: .bare, frame: store.frame)
+        let action = Data(#"{"m":"v.oai.hid","p":{"k":"ACT07","act":1}}"#.utf8)
+        let actionReport = try Made90CodexWire.encode(action, layout: .bare)[0]
+        let commandInputs = try boundAdapter.receive(reportID: 6, bytes: actionReport)
+        try check(commandInputs == [.command(0)], "Explicit native action binding maps to command draft only")
+        for input in commandInputs { store.input(input) }
+        guard let draft = store.intent else { throw Failure(description: "Native mapped action did not prepare draft") }
+        let repeatAction = try boundAdapter.receive(reportID: 6, bytes: actionReport)
+        try check(repeatAction.isEmpty, "Held native command key cannot prepare repeated draft")
+        store.input(.slot(0))
+        try check(store.intent?.id == draft.id, "Native mapped command target is stable after changing selection")
+        store.cancelIntent()
+        await fake.failReads()
+        await store.refresh()
+        var staleDisplay = Made90CodexLocalDisplay()
+        let staleReports = try boundAdapter.update(frame: store.frame)
+        try staleDisplay.receive(staleReports, layout: .bare)
+        let unknownColor = UInt32(store.preferences.colors["unknown"] ?? DeckState.unknown.hex, radix: 16)!
+        try check(store.sessions.allSatisfy(\.stale) && staleDisplay.entries.map(\.c) == Array(repeating: unknownColor, count: 6), "Runtime disconnect changes all six native status lights to unknown")
+        let writes = await fake.writes
+        try check(writes == 0, "Wire simulation never writes to runtime")
+    }
+}
+
+private actor CodexRuntimeFake: T3Serving {
+    private var refreshes = 0
+    private var fails = false
+    private(set) var writes = 0
+    func failReads() { fails = true }
+    private func row(_ index: Int) -> T3Thread {
+        T3Thread(threadId: "codex-\(index)", projectId: "project", title: "Slot \(index)", link: nil,
+                 status: refreshes > 1 ? ["running", "waiting", "completed", "error", "idle", "unknown"][index] : "running",
+                 model: "test", providerInstanceId: index.isMultiple(of: 2) ? "claudeAgent" : "pi", updatedAt: nil,
+                 pinned: false, settled: nil, blockedOnThreadWait: false, pendingRequestCount: 0, archived: false)
+    }
+    func list(project: DeckProject) async throws -> [T3Thread] {
+        if fails { throw Failure(description: "Offline") }
+        refreshes += 1; return (0..<6).map(row)
+    }
+    func detail(id: String) async throws -> T3Thread { row(Int(id.split(separator: "-").last!)!) }
+    func perform(_ intent: ActionIntent) async throws { writes += 1 }
+    func openProject(_ project: DeckProject) async throws { writes += 1 }
 }
 
 private actor SyncFake: T3Serving {

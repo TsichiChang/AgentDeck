@@ -48,10 +48,22 @@ struct SettingsView: View {
                 GroupBox("同步与快捷键") {
                     VStack(alignment: .leading, spacing: 10) {
                         Picker("刷新间隔", selection: Binding(get: { store.preferences.refreshSeconds }, set: { value in store.edit(.refreshInterval(value)) })) { ForEach(DeckPreferences.refreshIntervals, id: \.self) { interval in Text("\(Int(interval)) 秒").tag(interval) } }.pickerStyle(.segmented)
-                        Toggle("启用全局快捷键（⌃⌥⌘ + 1–6 / D）", isOn: Binding(get: { store.preferences.globalHotkeys }, set: { value in store.edit(.hotkeys(value)) }))
+                        Toggle("启用全局快捷键（⌃⌥⌘）", isOn: Binding(get: { store.preferences.globalHotkeys }, set: { value in store.edit(.hotkeys(value)) }))
+                        Text("⌃⌥⌘ + 1–6：选择 Agent；Q W E R T Y U：命令 1–7；[ / ]：翻页；0：刷新；D：打开控制台。支持组合键映射的实体键盘可使用这些快捷键。")
+                            .font(.caption).foregroundStyle(.secondary)
                         if let result = store.hotkeyMessage { Text(result).font(.caption).foregroundStyle(.secondary) }
                         Toggle("任务完成、等待处理或失败时通知", isOn: Binding(get: { store.preferences.notifications }, set: { value in store.edit(.notifications(value)) }))
-                        Text("全局快捷键只打开控制台并选择槽位，不能自动发送或审批。 ").font(.caption).foregroundStyle(.secondary)
+                        Text("命令快捷键仅准备草稿，仍需明确确认发送；不自动审批。快捷键不区分键盘来源。 ").font(.caption).foregroundStyle(.secondary)
+                    }.padding(6)
+                }
+                GroupBox("实体 MADE90 · 实验性 Codex 接入") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Toggle("启用 MADE90 原生键盘接入", isOn: Binding(get: { store.preferences.nativeKeyboard }, set: { value in store.edit(.nativeKeyboard(value)) }))
+                        Toggle("将 ACT06–ACT12 映射到命令 1–7（仅草稿）", isOn: Binding(get: { store.preferences.nativeCommands }, set: { value in store.edit(.nativeCommands(value)) }))
+                            .disabled(!store.preferences.nativeKeyboard)
+                        Text(store.hardwareMessage).font(.callout)
+                        Text("先用 HIVE 将键盘切换到 Codex 模式。首次连接可能需要 macOS 输入监控授权。只处理 MADE90 的 Codex 报告，不捕获普通键入，不自动审批。实体连接和灯效尚未实机验证。")
+                            .font(.caption).foregroundStyle(.secondary)
                     }.padding(6)
                 }
                 GroupBox("虚拟 RGB / 氛围灯") {

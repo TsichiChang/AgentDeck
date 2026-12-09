@@ -1,0 +1,18 @@
+{
+  "format": "agentdeck.made90-firmware-codex-synthetic.v1",
+  "source": "Synthetic messages from official MADE90 V1.0.6 firmware strings and original Codex Micro documented input semantics; not a physical capture",
+  "messages": [
+    "{\"m\":\"v.oai.hid\",\"p\":{\"k\":\"AG00\",\"act\":1,\"ag\":0}}",
+    "{\"m\":\"v.oai.hid\",\"p\":{\"k\":\"AG00\",\"act\":0,\"ag\":0}}",
+    "{\"m\":\"v.oai.hid\",\"p\":{\"k\":\"AG01\",\"act\":1,\"ag\":0}}",
+    "{\"m\":\"v.oai.hid\",\"p\":{\"k\":\"AG01\",\"act\":0,\"ag\":1}}",
+    "{\"m\":\"v.oai.hid\",\"p\":{\"k\":\"AG02\",\"act\":1,\"ag\":1}}",
+    "{\"m\":\"v.oai.hid\",\"p\":{\"k\":\"AG02\",\"act\":0,\"ag\":2}}",
+    "{\"m\":\"v.oai.hid\",\"p\":{\"k\":\"AG03\",\"act\":1,\"ag\":2}}",
+    "{\"m\":\"v.oai.hid\",\"p\":{\"k\":\"AG03\",\"act\":0,\"ag\":3}}",
+    "{\"m\":\"v.oai.hid\",\"p\":{\"k\":\"AG04\",\"act\":1,\"ag\":3}}",
+    "{\"m\":\"v.oai.hid\",\"p\":{\"k\":\"AG04\",\"act\":0,\"ag\":4}}",
+    "{\"m\":\"v.oai.hid\",\"p\":{\"k\":\"AG05\",\"act\":1,\"ag\":4}}",
+    "{\"m\":\"v.oai.hid\",\"p\":{\"k\":\"AG05\",\"act\":0,\"ag\":5}}"
+  ]
+}

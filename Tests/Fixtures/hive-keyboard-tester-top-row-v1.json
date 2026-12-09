@@ -1,0 +1,19 @@
+{
+  "format": "agentdeck.hive-keyboard-tester.v1",
+  "source": "https://hive.melgeek.com/ — Tool > Keyboard test; 2026-12-09; browser automation standard top-row 1–6, no device paired",
+  "note": "Manual transcription of public UI key-code/status rows; first three keys rechecked separately because the table scrolls. This is not a HID report or MADE90 Codex event.",
+  "events": [
+    {"keyCode": "0x1e", "status": "press"},
+    {"keyCode": "0x1e", "status": "release"},
+    {"keyCode": "0x1f", "status": "press"},
+    {"keyCode": "0x1f", "status": "release"},
+    {"keyCode": "0x20", "status": "press"},
+    {"keyCode": "0x20", "status": "release"},
+    {"keyCode": "0x21", "status": "press"},
+    {"keyCode": "0x21", "status": "release"},
+    {"keyCode": "0x22", "status": "press"},
+    {"keyCode": "0x22", "status": "release"},
+    {"keyCode": "0x23", "status": "press"},
+    {"keyCode": "0x23", "status": "release"}
+  ]
+}
