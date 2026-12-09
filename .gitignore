@@ -1,0 +1,7 @@
+.DS_Store
+.build/
+dist/
+*.xcuserstate
+*.log
+*.local.json
+.env

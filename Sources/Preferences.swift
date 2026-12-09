@@ -1,0 +1,186 @@
+import Foundation
+
+struct DeckCommand: Codable, Identifiable, Hashable, Sendable {
+    var id: UUID = UUID()
+    var title: String
+    var prompt: String
+    static let defaults = [
+        DeckCommand(title: "Code Review", prompt: "Review the current changes. Report correctness issues and suggested fixes; do not modify files."),
+        DeckCommand(title: "运行测试", prompt: "Run the project's relevant existing tests and report the results."),
+        DeckCommand(title: "解释代码", prompt: "Explain the current implementation and any important trade-offs."),
+        DeckCommand(title: "总结进度", prompt: "Summarize the current progress, blockers, and next steps."),
+        DeckCommand(title: "检查差异", prompt: "Summarize the current code changes and any missing verification without modifying files."),
+        DeckCommand(title: "诊断问题", prompt: "Investigate the current issue and explain the likely cause. Ask before making consequential changes."),
+        DeckCommand(title: "整理计划", prompt: "Propose a concise implementation plan for the current task. Do not execute it yet.")
+    ]
+}
+
+struct DeckProfile: Codable, Identifiable, Sendable {
+    var id = UUID()
+    var name: String
+    var commands: [DeckCommand]
+    var colors: [String: String]
+    var followSlot: Int
+}
+
+struct DeckPreferences: Codable, Sendable {
+    var projects: [DeckProject]
+    var commands: [DeckCommand] = DeckCommand.defaults
+    var favorites: Set<String> = []
+    var followSlot: Int = 0
+    var refreshSeconds: Double = 5
+    var globalHotkeys: Bool = false
+    var notifications: Bool = false
+    var colors: [String: String] = [:]
+    var profiles: [DeckProfile] = []
+    static let refreshIntervals: [Double] = [3, 5, 10, 30]
+    static func initial(project: String?) -> Self { .init(projects: project.map { [DeckProject(path: $0)] } ?? []) }
+}
+
+// Older settings files may omit subsequently introduced fields. Preserve everything readable.
+extension DeckPreferences {
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        projects = try values.decodeIfPresent([DeckProject].self, forKey: .projects) ?? []
+        commands = try values.decodeIfPresent([DeckCommand].self, forKey: .commands) ?? DeckCommand.defaults
+        favorites = try values.decodeIfPresent(Set<String>.self, forKey: .favorites) ?? []
+        followSlot = try values.decodeIfPresent(Int.self, forKey: .followSlot) ?? 0
+        refreshSeconds = try values.decodeIfPresent(Double.self, forKey: .refreshSeconds) ?? 5
+        globalHotkeys = try values.decodeIfPresent(Bool.self, forKey: .globalHotkeys) ?? false
+        notifications = try values.decodeIfPresent(Bool.self, forKey: .notifications) ?? false
+        colors = try values.decodeIfPresent([String: String].self, forKey: .colors) ?? [:]
+        profiles = try values.decodeIfPresent([DeckProfile].self, forKey: .profiles) ?? []
+    }
+}
+
+enum PreferenceEdit {
+    case addProject(String), removeProject(UUID), toggleFavorite(String)
+    case commandTitle(UUID, String), commandPrompt(UUID, String), resetCommands
+    case refreshInterval(Double), hotkeys(Bool), notifications(Bool)
+    case followSlot(Int), color(DeckState, String), resetColors
+    case saveProfile(String), applyProfile(UUID), removeProfile(UUID)
+}
+
+struct LoadedPreferences {
+    var value: DeckPreferences
+    var warning: String?
+}
+
+/// The preference module owns validation, old-file normalization, profiles, and atomic persistence.
+/// Edits publish a new value only after it has been saved; callers cannot bypass these rules.
+struct PreferenceStore {
+    let url: URL
+    struct Rejection: LocalizedError { let message: String; var errorDescription: String? { message } }
+    static func standard() -> Self {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("AgentDeck", isDirectory: true)
+        return Self(url: dir.appendingPathComponent("preferences.json"))
+    }
+    func load(defaultProject: String?) -> LoadedPreferences {
+        do {
+            let data = try Data(contentsOf: url)
+            return LoadedPreferences(value: Self.normalize(try JSONDecoder().decode(DeckPreferences.self, from: data)))
+        } catch {
+            let missing = Self.isMissing(error)
+            return LoadedPreferences(value: Self.normalize(.initial(project: defaultProject)), warning: missing ? nil : "配置无法读取；已使用默认值。请先备份或修复原文件，再修改配置。")
+        }
+    }
+    func apply(_ edit: PreferenceEdit, to current: DeckPreferences) throws -> DeckPreferences {
+        var next = current
+        switch edit {
+        case .addProject(let path):
+            let normalized = Self.normalizedPath(path)
+            var directory: ObjCBool = false
+            guard !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, FileManager.default.fileExists(atPath: normalized, isDirectory: &directory), directory.boolValue else { throw Rejection(message: "请选择存在的项目目录。") }
+            guard !next.projects.contains(where: { $0.path == normalized }) else { throw Rejection(message: "这个项目已经添加。") }
+            next.projects.append(DeckProject(path: normalized))
+        case .removeProject(let id): next.projects.removeAll { $0.id == id }
+        case .toggleFavorite(let id):
+            if next.favorites.contains(id) { next.favorites.remove(id) } else { next.favorites.insert(id) }
+        case .commandTitle(let id, let title):
+            guard let i = next.commands.firstIndex(where: { $0.id == id }) else { throw Rejection(message: "该命令已被替换。") }; next.commands[i].title = title
+        case .commandPrompt(let id, let prompt):
+            guard let i = next.commands.firstIndex(where: { $0.id == id }) else { throw Rejection(message: "该命令已被替换。") }; next.commands[i].prompt = prompt
+        case .resetCommands: next.commands = Self.freshCommands(DeckCommand.defaults)
+        case .refreshInterval(let value):
+            guard DeckPreferences.refreshIntervals.contains(value) else { throw Rejection(message: "不支持该刷新间隔。") }; next.refreshSeconds = value
+        case .hotkeys(let value): next.globalHotkeys = value
+        case .notifications(let value): next.notifications = value
+        case .followSlot(let index):
+            guard (-1..<SessionBoard.size).contains(index) else { throw Rejection(message: "无效的氛围灯槽位。") }; next.followSlot = index
+        case .color(let state, let raw):
+            guard let color = Self.validColor(raw) else { throw Rejection(message: "颜色必须为六位 RGB HEX。") }; next.colors[state.rawValue] = color
+        case .resetColors: next.colors.removeAll()
+        case .saveProfile(let raw):
+            let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { throw Rejection(message: "请输入配置档名称。") }
+            next.profiles.append(DeckProfile(name: name, commands: next.commands, colors: next.colors, followSlot: next.followSlot))
+        case .applyProfile(let id):
+            guard let profile = next.profiles.first(where: { $0.id == id }) else { throw Rejection(message: "该配置档不存在。") }
+            next.commands = Self.freshCommands(profile.commands); next.colors = profile.colors; next.followSlot = profile.followSlot
+        case .removeProfile(let id): next.profiles.removeAll { $0.id == id }
+        }
+        next = Self.normalize(next)
+        try persist(next)
+        return next
+    }
+    private static func isMissing(_ error: Error) -> Bool {
+        let cocoa = error as NSError
+        return cocoa.domain == NSCocoaErrorDomain && cocoa.code == NSFileReadNoSuchFileError
+    }
+    private func persist(_ preferences: DeckPreferences) throws {
+        // Never overwrite a file that this version cannot read.
+        do {
+            _ = try JSONDecoder().decode(DeckPreferences.self, from: Data(contentsOf: url))
+        } catch where Self.isMissing(error) {
+            // First save.
+        } catch {
+            throw Rejection(message: "原配置无法读取，未覆盖。请先备份或修复 preferences.json。")
+        }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(preferences).write(to: url, options: .atomic)
+    }
+    private static func normalizedPath(_ path: String) -> String { URL(fileURLWithPath: (path as NSString).expandingTildeInPath).standardizedFileURL.path }
+    private static func validColor(_ raw: String) -> String? {
+        let color = raw.trimmingCharacters(in: CharacterSet(charactersIn: "#")).uppercased()
+        return color.utf8.count == 6 && color.utf8.allSatisfy { (48...57).contains($0) || (65...70).contains($0) } ? color : nil
+    }
+    private static func normalizedColors(_ colors: [String: String]) -> [String: String] {
+        Dictionary(uniqueKeysWithValues: DeckState.allCases.compactMap { state in colors[state.rawValue].flatMap(validColor).map { (state.rawValue, $0) } })
+    }
+    private static func freshCommands(_ commands: [DeckCommand]) -> [DeckCommand] {
+        commands.map { DeckCommand(title: $0.title, prompt: $0.prompt) }
+    }
+    private static func normalizedCommands(_ commands: [DeckCommand]) -> [DeckCommand] {
+        var result = Array(commands.prefix(DeckCommand.defaults.count))
+        if result.count < DeckCommand.defaults.count { result += DeckCommand.defaults.dropFirst(result.count) }
+        var ids = Set<UUID>()
+        return result.map { command in
+            var copy = command; if !ids.insert(copy.id).inserted { copy.id = UUID(); ids.insert(copy.id) }; return copy
+        }
+    }
+    private static func normalize(_ value: DeckPreferences) -> DeckPreferences {
+        var next = value, paths = Set<String>(), projectIDs = Set<UUID>(), profileIDs = Set<UUID>()
+        next.projects = value.projects.compactMap { project in
+            guard !project.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            var copy = project; copy.path = normalizedPath(copy.path)
+            guard paths.insert(copy.path).inserted else { return nil }
+            if !projectIDs.insert(copy.id).inserted { copy.id = UUID(); projectIDs.insert(copy.id) }
+            return copy
+        }
+        next.commands = normalizedCommands(value.commands)
+        next.colors = normalizedColors(value.colors)
+        if !DeckPreferences.refreshIntervals.contains(value.refreshSeconds) { next.refreshSeconds = 5 }
+        if !(-1..<SessionBoard.size).contains(value.followSlot) { next.followSlot = 0 }
+        next.profiles = value.profiles.compactMap { profile in
+            var copy = profile
+            copy.name = copy.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !copy.name.isEmpty else { return nil }
+            if !profileIDs.insert(copy.id).inserted { copy.id = UUID(); profileIDs.insert(copy.id) }
+            copy.commands = normalizedCommands(copy.commands); copy.colors = normalizedColors(copy.colors)
+            if !(-1..<SessionBoard.size).contains(copy.followSlot) { copy.followSlot = 0 }
+            return copy
+        }
+        return next
+    }
+}
