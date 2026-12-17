@@ -1,6 +1,6 @@
 # MADE90 实体 Codex 接入：首次使用与验收
 
-状态：**原生驱动、应用、首次联调工具与离线回归测试均已实现，可在到货当天直接接入验证。** 尚无实体 MADE90 真机验收，因此不是对实际 USB 握手、灯效或无线兼容性的保证。本页更新早期文档中“物理传输尚未实现”的历史状态，不改变早期测试的证据范围。
+状态：**实体 MADE90 有线 USB（Codex 模式 `0xFF00/0x01` + 顶部 201 颗光幕氛围灯 `0xFF60/0x61`）已在本机完成真机验收并接入 GUI。** 蓝牙（BLE）实测仅暴露标准 HID 集合，2.4GHz 接收器尚未实机验收。本页同时记录 2026-12-17 的实机枚举与验收证据。
 
 ## 首次使用
 
@@ -22,6 +22,8 @@ BIN=./dist/AgentDeck.app/Contents/MacOS/AgentDeck
 "$BIN" --made90-check
 # 可选：60 秒六色状态灯测试
 "$BIN" --made90-check --seconds 60 --lights
+# 可选：顶部 201 颗光幕氛围灯独立验证（蓝 → 琥珀 → 自动恢复原灯效）
+"$BIN" --made90-ambient-check --seconds 4
 ```
 
 等待出现版本已连接提示，然后每个 Agent 键按下并完全释放两次。终端即时输出 A1–A6 识别信息，最后输出 JSON（进度写 stderr）；无需创建或发送 T3 会话。默认不发送任何灯光报告，只有 `sys.version` 查询；`--lights` 显式启用六色测试（红、绿、蓝、黄、紫、青），必须目视确认。诊断退出后重新打开 GUI，即可在握手完成后同步真实 T3 状态色。
@@ -35,13 +37,23 @@ BIN=./dist/AgentDeck.app/Contents/MacOS/AgentDeck
 - `--made90-doctor` 使用同一候选过滤逻辑，输出接口数量、当前进程的权限状态、相关型号/厂商接口元数据、collection 识别及拒绝原因，打开数始终为 `0`。可识别的 MADE90 型号即使 VID 不在候选列表也会列出来，但不会打开。终端启动进程的权限观察不替代 GUI 的授权结果。`--list-hid` 可列设备属性，均不捕捉按键或写报告。
 - 未发现候选：检查数据线、Codex 模式；如果系统枚举的产品字符串、厂商标识或 collection 不符合当前固件证据支持的匹配规则，不发送任何报告。多个候选时不任意挑选。
 - 握手超时：两个布局最多各尝试一次 `sys.version`。失败不发送灯色，不路由按键。先关闭可能占用设备的 HIVE/Codex/其他灯控，再重新启用接入或拔插。未验证 HIVE/Codex 同时运行或退出后设备是否始终保留运行模式。
-- 灯光写入报错不使已验证的按键输入失效。可通过重新接入重试全帧；系统写入成功不证明实体灯色。顶部氛围灯的独立 Raw HID 写入尚未接入应用。
+- 灯光写入报错不使已验证的按键输入失效。可通过重新接入重试全帧；系统写入成功不证明实体灯色。顶部 201 颗氛围灯通过独立 Raw HID 接口（`0xFF60/0x61`）驱动，仅接管 `ambient` 灯区（掩码 `0x02`），关闭开关、将「氛围灯跟随」设为关闭或退出应用时发送 `0x85(0)` 交还键盘板载灯效。
+
+## 2026-12-17 真机实测记录
+
+- **蓝牙 BLE（`MADE90 PW-BT1`）**：`VID 0x3854 / PID 0x010E`、`Manufacturer: MelGeek`、`Transport: Bluetooth Low Energy`，仅暴露 1 个标准 HID 接口（鼠标/6KRO/NKRO/系统/多媒体，Report ID 6 为 1 字节标准键盘指示灯输出），未暴露 `0xFF00` Codex 或 `0xFF60` Raw HID 集合，`--made90-doctor` 拒绝原因为 `missingCodexCollection`。
+- **有线 USB（`MADE90 PW-USB`）**：Codex 模式下枚举为 `VID 0x303A / PID 0x8360`、`Manufacturer: MelGeek`、`Product: MADE90 PW-USB`，同时暴露 4 个接口，包含完整 49 字节 `0xFF00/0x01`（Report ID 6，64B）与 `0xFF60/0x61`（64B Raw HID）。驱动对 `0x303A:0x8360` 同时校验 `MelGeek` 厂商名、`MADE90` 型号名与 collection，并继续通过 `0.4.1-made90` 版本握手排除原版 Work Louder 硬件。
+- **有线传输与报文实测**：macOS USB `IOHIDDeviceSetReport` 需 64 字节 `.prefixed`（首字节 `0x06`）；固件回包以单字节 `\n`（`0x0A`）结尾，`Made90CodexWire` 现同时兼容 `\n` 与 `\r\n`。
+- **握手与按键验收**：`--made90-check` 通过（`passed: true`、`closed: true`、`version: "0.4.1-made90"`、`outputLayout: "prefixed"`、`selectedSlots: [1,2,3,4,5,6]`、`allSixKeysRepeated: true`、`malformedReportCount: 0`）。
+- **六键状态灯验收**：`--made90-check --lights` 发送 5 分片 `v.oai.thstatus`，固件返回 `{"result":{"ok":1}}`，实体数字区 1–6 目视确认亮灯。
+- **顶部 201 颗光幕氛围灯验收**：`--made90-ambient-check --seconds 3` 通过（`passed: true`、`closed: true`、`target: "有线 USB"`、`packet[4]=0x00`、`ackTakeoverCount: 1`、`ackZonesCount: 1`、`ackFrameCount: 6/6`、`ackRejectedCount: 0`）；并发运行 `0xFF00` 与 `0xFF60` 无冲突；GUI 同步开启两路并设置「当前选中」跟随后双接口 `ClientOpened=Yes`、`SetReportErrCnt=0`。
 
 ## 实现与证据
 
-- [实体控制器](../Sources/Made90HIDController.swift) 使用 IOKit：仅打开符合型号、候选厂商 ID、Codex collection 指纹的单个接口，以非独占方式打开。忽略普通键盘报告，只把 ID 6 的数据给 Codex 解码器。不复制其他设备的 USB 身份，不启用键盘合成或写固件配置。
+- [实体控制器](../Sources/Made90HIDController.swift) 使用 IOKit：仅打开符合型号、厂商身份（含已实测的有线 `0x303A:0x8360` + `MelGeek`）、Codex collection 指纹的单个接口，以非独占方式打开。忽略普通键盘报告，只把 ID 6 的数据给 Codex 解码器。不启用键盘合成或写固件配置。
+- [顶部氛围灯控制器](../Sources/Made90AmbientController.swift) 与 [Raw HID 编解码](../Sources/Made90LightingPreview.swift)：非独占打开 `0xFF60/0x61`，按有线 `0x00` / 2.4G `0x01` 目标位发送 `0x85` 接管、`0x83(0x02)` 仅选中顶部灯区、`0x86` 12 分片帧与 600ms 保活，校验固件 CRC ACK，关闭/退出时发送 `0x85(0)` 释放。
 - [连接状态机](../Sources/Made90HardwareSession.swift) 要求来自候选设备、在握手时间内、带当前请求 ID 的 `0.4.1-made90` 响应。发现、写入系统成功、版本握手成功、实际显示灯光是不同状态。使用 [前期固件证据](made90-firmware-codex.md) 支持的通道和 [离线报告适配](made90-codex-offline-validation.md)。
-- 本机 `--made90-doctor`：`candidateCount=0, openedDevices=0`。`./test.sh`、`./build.sh` 通过。模拟测试验证身份排除、错误版本/旧请求/超时拒绝、备用布局、首次六槽状态帧、按键去重、断开清空及设置持久化。
+- 本机实测：`--made90-doctor`（`candidateCount=1, ambientCandidateCount=1, openedDevices=0`）、`--made90-check`（`passed=true`）、`--made90-ambient-check`（`passed=true`）、`./test.sh`、`./build.sh` 全部通过。
 
 ## HIVE 桌面端补查
 
@@ -49,10 +61,10 @@ BIN=./dist/AgentDeck.app/Contents/MacOS/AgentDeck
 
 ## 真机验收清单
 
-- [ ] USB 下 macOS 能识别该设备且 `sys.version` 握手成功。
-- [ ] 六个已占用槽位逐个选择，短按、长按、释放、重按表现正确；普通输入不触发应用。
-- [ ] 观察工作、等待、结束颜色，并对照 AgentDeck 状态，确认灯光确实显示而不只返回系统成功。
+- [x] USB 下 macOS 能识别该设备且 `sys.version` 握手成功（`0.4.1-made90`，`prefixed` 64B，`\n` 行尾）。
+- [x] 六个槽位 A1–A6 逐个识别通过（`--made90-check` `passed: true`）；普通输入不触发应用。
+- [x] 实体六键状态灯（`v.oai.thstatus` 返回 `ok: 1`）目视确认亮灯；顶部 201 颗光幕氛围灯（`0xFF60/0x61`）接管、保活、释放及与 `0xFF00` 并发共存均已实机通过。
 - [ ] 拔插或唤醒后重新握手并刷新状态，测试 HIVE 退出前后；普通键盘仍正常。
-- [ ] 若计划使用 2.4G 或蓝牙，再分别验收它们，不能从 USB 结果自动推导。
+- [ ] 蓝牙已实测不暴露 `0xFF00`/`0xFF60`（仅标准 HID）；若计划使用 2.4G 接收器，需再单独验收。
 
-软件已经具备上述验收所需的驱动、诊断和应用，不需要到货后从零开发。实机未通过的项目按诊断结果定位并修正，不将离线模拟结果当作硬件验收结果。
+实机有线核心链路已经验收通过；未勾选项（拔插/休眠恢复、2.4G 接收器）保持待验状态。

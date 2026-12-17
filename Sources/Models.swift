@@ -67,10 +67,11 @@ struct DeckFrame: Codable, Equatable, Sendable {
     var ambient: String?
 
     static func rgbValue(_ hex: String) -> UInt32? {
-        guard hex.utf8.count == 6, hex.utf8.allSatisfy({ byte in
+        let clean = hex.hasPrefix("#") ? String(hex.dropFirst()) : hex
+        guard clean.utf8.count == 6, clean.utf8.allSatisfy({ byte in
             (48...57).contains(byte) || (65...70).contains(byte) || (97...102).contains(byte)
         }) else { return nil }
-        return UInt32(hex, radix: 16)
+        return UInt32(clean, radix: 16)
     }
 
     static func make(_ sessions: [DeckSession?], follow: Int, colors: [String: String]) -> Self {

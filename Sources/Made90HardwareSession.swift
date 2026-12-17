@@ -1,15 +1,32 @@
 import Foundation
 
 /// Conservative identity filter. A vendor ID or a product name alone is not
-/// sufficient: require the actual Codex collection as well. Do not match the
-/// original Work Louder Micro's identifiers.
+/// sufficient: require the actual Codex collection as well. Wired MADE90 Codex
+/// mode enumerates under 0x303A:0x8360 with MelGeek manufacturer and MADE90
+/// product strings; require both so original Work Louder hardware is excluded.
 struct Made90HardwareIdentity {
     let vendorID: Int
     let productID: Int
+    let manufacturer: String
     let product: String
     let hasCodexCollection: Bool
 
-    static let candidateVendors = [0x3854, 0x0416]
+    init(vendorID: Int, productID: Int, manufacturer: String = "", product: String, hasCodexCollection: Bool) {
+        self.vendorID = vendorID
+        self.productID = productID
+        self.manufacturer = manufacturer
+        self.product = product
+        self.hasCodexCollection = hasCodexCollection
+    }
+
+    static let melgeekVendors = [0x3854, 0x0416]
+    static let codexUSBVendor = 0x303A
+    static let codexUSBProduct = 0x8360
+    static let candidateVendors = melgeekVendors + [codexUSBVendor]
+
+    var matchesManufacturer: Bool {
+        manufacturer.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().contains("melgeek")
+    }
 
     var matchesModel: Bool {
         let name = product.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -20,7 +37,12 @@ struct Made90HardwareIdentity {
 
     var rejectionReasons: [String] {
         var reasons: [String] = []
-        if !Self.candidateVendors.contains(vendorID) { reasons.append("unsupportedVendorID") }
+        if !Self.candidateVendors.contains(vendorID) {
+            reasons.append("unsupportedVendorID")
+        } else if vendorID == Self.codexUSBVendor {
+            if productID != Self.codexUSBProduct { reasons.append("unsupportedProductID") }
+            if !matchesManufacturer { reasons.append("manufacturerMismatch") }
+        }
         if productID <= 0 { reasons.append("missingProductID") }
         if !matchesModel { reasons.append("productNameMismatch") }
         if !hasCodexCollection { reasons.append("missingCodexCollection") }

@@ -47,6 +47,34 @@ private func check(_ condition: Bool, _ description: String) throws {
         try check(lightReports.count == 12 && lightReports.allSatisfy { $0.count == 64 }, "MADE90 ambient preview covers 201 lamps in 12 reports")
         try check(hex(lightReports[0]) == "0f8638000100746e0011006100010203010203010203010203010203010203010203010203010203010203010203010203010203010203010203010203010203"
             && hex(lightReports[11]) == "0f862f0001004781010e001c01010203010203010203010203010203010203010203010203010203010203010203010203010203010203000000000000000000", "Ambient boundary reports match independently calculated CRC and payload vectors")
+        let wiredTakeover = Made90LightingPreview.takeover(true, target: .wired)
+        let wiredRelease = Made90LightingPreview.takeover(false, target: .wired)
+        let wiredZones = Made90LightingPreview.setZones(keys: false, ambient: true, target: .wired)
+        let wiredAmbient = try Made90LightingPreview.ambientReports(colorHex: "010203", target: .wired)
+        let wiredFromFrame = try Made90LightingPreview.reports(for: frame, zone: .ambientOnly, target: .wired)
+        try check(wiredTakeover.count == 64 && wiredTakeover[1] == 0x85 && wiredTakeover[4] == 0x00 && wiredTakeover[8] == 0x01
+            && wiredRelease[8] == 0x00 && wiredZones[1] == 0x83 && wiredZones[8] == 0x02
+            && wiredAmbient == wiredFromFrame && wiredAmbient.allSatisfy { $0[4] == 0x00 },
+            "Wired ambient control and RGB packets use target 0x00 and ambient-only zone mask 0x02")
+        let realTakeoverAck = Data([0x0f, 0x05, 0x04, 0x00, 0x00, 0x00, 0xc0, 0x84, 0x00, 0x00, 0x00, 0x00] + Array(repeating: UInt8(0), count: 52))
+        let realZonesAck = Data([0x0f, 0x03, 0x04, 0x00, 0x00, 0x00, 0xc0, 0x84, 0x00, 0x00, 0x00, 0x00] + Array(repeating: UInt8(0), count: 52))
+        let nonLightingPacket = Data([0x08, 0x08, 0x13, 0x00, 0x00, 0x00, 0x1b, 0xe7, 0x01, 0x09, 0x48, 0x12])
+        let badAck = Made90LightingPreview.controlPacket(command: 0x05, payload: [0x01, 0x00, 0x00, 0x00], target: .wired)
+        try check(Made90LightingPreview.parseAck(realTakeoverAck, command: 0x85, target: .wired) == .ok
+            && Made90LightingPreview.parseAck(realTakeoverAck, command: 0x85, target: .wireless24G) == .ignore
+            && Made90LightingPreview.parseAck(realZonesAck, command: 0x83, target: .wired) == .ok
+            && Made90LightingPreview.parseAck(nonLightingPacket, command: 0x85, target: .wired) == .ignore
+            && Made90LightingPreview.parseAck(badAck, command: 0x85, target: .wired) == .rejected(1),
+            "MelGeek Raw HID ACK parser validates real wired ACKs, ignores unrelated reports, and reports rejections")
+        var followBoard = SessionBoard()
+        followBoard.replace([DeckSession(thread: thread("run", status: "running"), project: project),
+                             DeckSession(thread: thread("done", status: "completed"), project: project)], favorites: [])
+        followBoard.selectSlot(0)
+        let followFirst = followBoard.frame(follow: SessionBoard.followSelected, colors: [:]).ambient
+        followBoard.selectSlot(1)
+        let followSecond = followBoard.frame(follow: SessionBoard.followSelected, colors: [:]).ambient
+        try check(followFirst == DeckState.running.hex && followSecond == DeckState.done.hex,
+                  "Ambient followSelected tracks the currently selected Agent slot")
         let distinct = DeckFrame(slots: (1...6).map { .init(slot: $0, color: String(format: "%02x0203", $0), state: "running") }, ambient: "070809")
         let full = try Made90LightingPreview.reports(for: distinct, zone: .fullPreview)
         let pixels = full.flatMap { report in Array(report.dropFirst(13).prefix(Int(report[9]) * 3)) }
@@ -218,12 +246,14 @@ private func check(_ condition: Bool, _ description: String) throws {
         try await testCodexWire(project: project, persistence: prefsStore)
         try testHardwareHandshake()
         let freshHardware = DeckPreferences.initial(project: nil)
-        try check(!freshHardware.nativeKeyboard && !freshHardware.nativeCommands, "Native HID and command mapping are opt-in")
+        try check(!freshHardware.nativeKeyboard && !freshHardware.nativeCommands && !freshHardware.nativeAmbient, "Native HID, command mapping, and ambient light are opt-in")
         let hardwarePrefsStore = PreferenceStore(url: dir.appendingPathComponent("hardware-prefs.json"))
-        let hardwarePrefs = try hardwarePrefsStore.apply(.nativeKeyboard(true), to: freshHardware)
-        _ = try hardwarePrefsStore.apply(.nativeCommands(true), to: hardwarePrefs)
+        var hardwarePrefs = try hardwarePrefsStore.apply(.nativeKeyboard(true), to: freshHardware)
+        hardwarePrefs = try hardwarePrefsStore.apply(.nativeCommands(true), to: hardwarePrefs)
+        hardwarePrefs = try hardwarePrefsStore.apply(.nativeAmbient(true), to: hardwarePrefs)
+        _ = try hardwarePrefsStore.apply(.followSlot(SessionBoard.followSelected), to: hardwarePrefs)
         let reloadedHardware = hardwarePrefsStore.load(defaultProject: nil).value
-        try check(reloadedHardware.nativeKeyboard && reloadedHardware.nativeCommands, "Native HID and command opt-ins persist")
+        try check(reloadedHardware.nativeKeyboard && reloadedHardware.nativeCommands && reloadedHardware.nativeAmbient && reloadedHardware.followSlot == SessionBoard.followSelected, "Native HID, ambient light, and followSelected opt-ins persist")
         let client = FakeT3()
         let store = DeckStore(client: client, persistence: prefsStore, defaultProject: project.path)
         await store.refresh()
@@ -281,16 +311,29 @@ private func check(_ condition: Bool, _ description: String) throws {
     }
 
     private static func testHardwareHandshake() throws {
-        for (vendor, product, name, collection, accepted) in [
-            (0x3854, 0x0303, "MADE90 PW-2.4G", true, true),
-            (0x0416, 1, "MelGeek Made 90", true, true),
-            (0x303a, 0x8360, "MADE90", true, false),
-            (0x3854, 0x0303, "MADE90", false, false),
-            (0x3854, 0x0303, "MADE900", true, false),
-            (0x3854, 0x0303, "other MelGeek keyboard", true, false)
+        for (vendor, product, manufacturer, name, collection, accepted) in [
+            (0x3854, 0x0303, "MelGeek", "MADE90 PW-2.4G", true, true),
+            (0x0416, 1, "MelGeek", "MelGeek Made 90", true, true),
+            (0x303a, 0x8360, "MelGeek", "MADE90 PW-USB", true, true),
+            (0x303a, 0x8360, "Work Louder", "Codex Micro", true, false),
+            (0x303a, 0x8360, "Work Louder", "MADE90", true, false),
+            (0x303a, 0x8360, "", "MADE90", true, false),
+            (0x303a, 0x9999, "MelGeek", "MADE90 PW-USB", true, false),
+            (0x3854, 0x0303, "MelGeek", "MADE90", false, false),
+            (0x3854, 0x0303, "MelGeek", "MADE900", true, false),
+            (0x3854, 0x0303, "MelGeek", "other MelGeek keyboard", true, false)
         ] {
-            let identity = Made90HardwareIdentity(vendorID: vendor, productID: product, product: name, hasCodexCollection: collection)
-            try check(identity.matches == accepted, "Device identity requires MADE90 name, vendor and Codex collection: \(name)")
+            let identity = Made90HardwareIdentity(vendorID: vendor, productID: product, manufacturer: manufacturer, product: name, hasCodexCollection: collection)
+            try check(identity.matches == accepted, "Device identity requires MADE90 name, vendor and Codex collection: \(name) [\(manufacturer)]")
+        }
+        for (vendor, product, manufacturer, name, collection, accepted, expectedTarget) in [
+            (0x303a, 0x8360, "MelGeek", "MADE90 PW-USB", true, true, Made90LightingPreview.Target.wired),
+            (0x3854, 0x0303, "MelGeek", "MADE90 PW-2.4G", true, true, Made90LightingPreview.Target.wireless24G),
+            (0x303a, 0x8360, "Work Louder", "Codex Micro", true, false, Made90LightingPreview.Target.wired),
+            (0x303a, 0x8360, "MelGeek", "MADE90 PW-USB", false, false, Made90LightingPreview.Target.wired)
+        ] {
+            let ambientID = Made90AmbientIdentity(vendorID: vendor, productID: product, manufacturer: manufacturer, product: name, hasRawLightingCollection: collection)
+            try check(ambientID.matches == accepted && ambientID.target == expectedTarget, "Ambient identity matches MADE90 Raw HID and resolves target: \(name)")
         }
         let frame = DeckFrame.make(Array(repeating: nil, count: 6), follow: 0, colors: [:])
         let now = ContinuousClock.now
@@ -333,12 +376,16 @@ private func check(_ condition: Bool, _ description: String) throws {
         _ = try link.tick(now: fallbackTime, frame: frame)
         let timeout = try link.tick(now: now.advanced(by: .seconds(4)), frame: frame)
         try check(link.state == .failed && timeout.isEmpty, "Missing version stops after two read-only attempts without enabling lights")
+        let arrivalFrame = DeckFrame(slots: ["FF0000", "00FF00", "0000FF", "FFFF00", "FF00FF", "00FFFF"].enumerated().map {
+            DeckFrame.Light(slot: $0 + 1, color: $1, state: "idle")
+        }, ambient: nil)
+        try check((try Made90CodexStatus.message(for: arrivalFrame)).count > 0 && DeckFrame.rgbValue("#FF0000") == 0xFF0000, "Arrival check colors and optional leading # encode cleanly")
         // Arrival checks use the same gate and input decoder, but must never
         // emit state-color messages (even on frame change or reconnect).
         for nonce in [30, 40] {
             try validateProbe(link.start(preferredLayout: .bare, nonce: nonce, now: now, statusLights: false), layout: .bare, nonce: nonce)
             let reply = try packet("{\"id\":\(nonce),\"result\":\"0.4.1-made90\"}")
-            let confirmed = try link.receive(reportID: 6, bytes: reply, frame: frame, now: now)
+            let confirmed = try link.receive(reportID: 6, bytes: reply, frame: arrivalFrame, now: now)
             try check(link.state == .ready && confirmed.reports.isEmpty, "Read-only check verifies version without lighting output")
             var changed = frame
             changed.slots[0] = DeckFrame.Light(slot: 1, color: "#FF0000", state: "running")
@@ -394,6 +441,10 @@ private func check(_ condition: Bool, _ description: String) throws {
             let packed = Data(prefix + [UInt8(two.count)]) + two + Data(repeating: 0, count: 61 - two.count)
             let decoded = try decoder.feed(reportID: 6, bytes: packed, layout: layout)
             try check(decoded == [Data("{}".utf8), Data("[]".utf8)], "Multiple delimited messages in one HID report are separated")
+            let lfOnly = Data(#"{"result":"0.4.1-made90","id":77801}"#.utf8) + Data([10])
+            let lfPacked = Data(prefix + [UInt8(lfOnly.count)]) + lfOnly + Data(repeating: 0, count: 61 - lfOnly.count)
+            let lfDecoded = try decoder.feed(reportID: 6, bytes: lfPacked, layout: layout)
+            try check(lfDecoded == [Data(#"{"result":"0.4.1-made90","id":77801}"#.utf8)] && !decoder.hasPartialMessage, "LF-only firmware replies decode without waiting for CRLF")
             _ = try decoder.feed(reportID: 6, bytes: pieces[0], layout: layout)
             do {
                 _ = try decoder.feed(reportID: 6, bytes: Data([2, 62]), layout: layout)

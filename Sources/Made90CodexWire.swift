@@ -16,7 +16,7 @@ struct Made90CodexWire {
 
     static func encode(_ message: Data, layout: Layout) throws -> [Data] {
         guard !message.isEmpty, message.count <= maxMessageSize,
-              message.range(of: terminator) == nil else { throw WireError.invalidMessage }
+              !message.contains(10), !message.contains(13) else { throw WireError.invalidMessage }
         let bytes = Array(message + terminator)
         return stride(from: 0, to: bytes.count, by: chunkSize).map { offset in
             let end = min(offset + chunkSize, bytes.count)
@@ -42,10 +42,11 @@ struct Made90CodexWire {
         let count = Int(raw[start + 1])
         buffer.append(contentsOf: raw[(start + 2)..<(start + 2 + count)])
         var messages: [Data] = []
-        while let end = buffer.range(of: Self.terminator) {
-            let line = Data(buffer[..<end.lowerBound])
+        while let end = buffer.firstIndex(of: 10) {
+            var line = Data(buffer[..<end])
+            if line.last == 13 { line.removeLast() }
             guard line.count <= Self.maxMessageSize else { reset(); throw WireError.messageTooLarge }
-            buffer.removeSubrange(..<end.upperBound)
+            buffer.removeSubrange(...end)
             if !line.isEmpty { messages.append(line) }
         }
         guard buffer.count <= Self.maxMessageSize + 1 else { reset(); throw WireError.messageTooLarge }

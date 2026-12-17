@@ -31,12 +31,16 @@ import Foundation
         FileHandle.standardError.write(Data((message + "\n").utf8))
     }
 
-    static func run(_ options: Options) async -> Int32 {
-        let controller = Made90HIDController()
-        let colors = ["#FF0000", "#00FF00", "#0000FF", "#FFFF00", "#FF00FF", "#00FFFF"]
-        let frame = DeckFrame(slots: colors.enumerated().map { index, color in
+    static func testFrame() -> DeckFrame {
+        let colors = ["FF0000", "00FF00", "0000FF", "FFFF00", "FF00FF", "00FFFF"]
+        return DeckFrame(slots: colors.enumerated().map { index, color in
             DeckFrame.Light(slot: index + 1, color: color, state: "idle")
         }, ambient: nil)
+    }
+
+    static func run(_ options: Options) async -> Int32 {
+        let controller = Made90HIDController()
+        let frame = testFrame()
         log("MADE90 首次联调（最多 \(options.seconds) 秒）。请先关闭 AgentDeck GUI/Codex App；完成 HIVE Codex 模式设置后退出 HIVE。")
         log("版本验证成功后，逐个短按并释放 A1–A6，再重复一次。只记录六个 Agent 键，不接入 T3。")
         if options.lights { log("已显式启用状态灯测试：A1–A6 预期红、绿、蓝、黄、紫、青；请目视确认。") }

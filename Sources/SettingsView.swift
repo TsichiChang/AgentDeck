@@ -56,20 +56,25 @@ struct SettingsView: View {
                         Text("命令快捷键仅准备草稿，仍需明确确认发送；不自动审批。快捷键不区分键盘来源。 ").font(.caption).foregroundStyle(.secondary)
                     }.padding(6)
                 }
-                GroupBox("实体 MADE90 · 实验性 Codex 接入") {
+                GroupBox("实体 MADE90 · 原生 Codex 与顶部氛围灯") {
                     VStack(alignment: .leading, spacing: 8) {
-                        Toggle("启用 MADE90 原生键盘接入", isOn: Binding(get: { store.preferences.nativeKeyboard }, set: { value in store.edit(.nativeKeyboard(value)) }))
+                        Toggle("启用 MADE90 原生键盘接入（0xFF00）", isOn: Binding(get: { store.preferences.nativeKeyboard }, set: { value in store.edit(.nativeKeyboard(value)) }))
                         Toggle("将 ACT06–ACT12 映射到命令 1–7（仅草稿）", isOn: Binding(get: { store.preferences.nativeCommands }, set: { value in store.edit(.nativeCommands(value)) }))
                             .disabled(!store.preferences.nativeKeyboard)
                         Text(store.hardwareMessage).font(.callout)
-                        Text("先用 HIVE 将键盘切换到 Codex 模式。首次连接可能需要 macOS 输入监控授权。只处理 MADE90 的 Codex 报告，不捕获普通键入，不自动审批。实体连接和灯效尚未实机验证。")
+                        Divider()
+                        Toggle("启用顶部 201 颗氛围灯控制（0xFF60）", isOn: Binding(get: { store.preferences.nativeAmbient }, set: { value in store.edit(.nativeAmbient(value)) }))
+                        Text(store.ambientMessage).font(.callout)
+                        Text("仅接管顶部光幕（ambient 灯区），不影响按键背光与 Codex 六键状态灯；关闭开关、将下方「氛围灯跟随」设为关闭或退出应用时自动恢复键盘原生灯效。")
                             .font(.caption).foregroundStyle(.secondary)
                     }.padding(6)
                 }
                 GroupBox("虚拟 RGB / 氛围灯") {
                     VStack(alignment: .leading, spacing: 8) {
                         Picker("氛围灯跟随", selection: Binding(get: { store.preferences.followSlot }, set: { value in store.edit(.followSlot(value)) })) {
-                            Text("关闭").tag(-1); ForEach(0..<SessionBoard.size, id: \.self) { i in Text("A\(i+1)").tag(i) }
+                            Text("关闭").tag(-1)
+                            Text("当前选中").tag(SessionBoard.followSelected)
+                            ForEach(0..<SessionBoard.size, id: \.self) { i in Text("A\(i+1)").tag(i) }
                         }
                         ForEach(DeckState.allCases, id: \.rawValue) { state in
                             ColorPicker(state.title, selection: Binding(get: { Color(deckHex: store.preferences.colors[state.rawValue] ?? state.hex) }, set: { value in store.edit(.color(state, value.deckHex)) }), supportsOpacity: false)

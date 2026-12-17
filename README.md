@@ -30,14 +30,14 @@ open -a "$PWD/dist/AgentDeck.app" --args --project /path/to/project
 
 也可设置 `AGENTDECK_T3` 来指定 CLI 路径。默认尝试 `~/.local/bin/t3` 等常见安装位置。
 
-### 实体 MADE90（实验性，尚无本项目真机验收）
+### 实体 MADE90（有线 USB 已真机验收）
 
-1. 首次建议用 USB 数据线直接连接电脑，并用 HIVE 将 MADE90 切到 **Codex 模式**。使用键盘默认的数字区 Agent 1–6 映射。
-2. 启动 AgentDeck，添加已注册的 T3 项目，在「设置 → 实体 MADE90」开启原生接入。如系统要求，在「隐私与安全性 → 输入监控」授权 AgentDeck，必要时重启应用。
-3. 等待连接状态显示 `0.4.1-made90`，在有会话的槽位试按 A1–A6。状态信息只证明版本握手或系统接受输出，不等于已观察到实体灯色。功能键可另行启用，只准备命令草稿。
-4. 超时或设备被占用时，先确认 HIVE 已经完成模式配置，再关闭可能占用 HID 的程序，拔插键盘或重新开关接入选项。使用 `--made90-doctor` 检查候选数；该命令不打开设备、不读按键、不写报告。
+1. 用 USB 数据线直接连接电脑，确认键盘处于 **Codex 模式**（默认数字区 Agent 1–6 映射；实测蓝牙 BLE 仅暴露标准 HID，2.4G 尚未实机验收）。
+2. 启动 AgentDeck，添加已注册的 T3 项目，在「设置 → 实体 MADE90」开启「启用 MADE90 原生键盘接入（0xFF00）」与可选的「启用顶部 201 颗氛围灯控制（0xFF60）」。如系统要求，在「隐私与安全性 → 输入监控」授权 AgentDeck 并重启应用。
+3. 等待连接状态显示 `0.4.1-made90`，按数字区 A1–A6 即可切换槽位并实时同步六键状态灯；顶部 201 颗光幕支持跟随「当前选中」槽位或固定 `A1–A6`，关闭开关、将跟随设为关闭或退出应用时自动恢复原厂灯效。功能键可另行启用，只准备命令草稿。
+4. 如需避免灯色被覆写，先退出占用 `0xFF00` 的 ChatGPT/Codex App 或 HIVE。使用 `--made90-doctor` 只读检查 Codex 与氛围灯候选接口。
 
-已备好驱动、构建产物和到货当天的独立验收工具，无需从零开发。`--made90-check` 使用生产 HID 驱动检查版本和六键重复按下/释放，不连接 T3；显式指定 `--lights` 可另测六色状态灯。尚无真机验收，因此不保证实际硬件表现或不同连接方式兼容性。可控对象目前是 T3 托管会话，包括 T3 中的 Claude Code 和 Pi；不附着独立终端会话。详见 [实体接入及首次验收](docs/made90-hardware-setup.md)。
+`--made90-check` 使用生产 HID 驱动验证版本握手与 A1–A6 按键（`--lights` 另测六色状态灯）；`--made90-ambient-check` 独立验证顶部 201 颗光幕接管、固件 ACK 与自动释放。可控对象目前是 T3 托管会话，包括 T3 中的 Claude Code 和 Pi；不附着独立终端会话。详见 [实体接入及真机验收](docs/made90-hardware-setup.md)。
 
 ### 无键盘模拟联调
 
@@ -77,12 +77,14 @@ open -a "$PWD/dist/AgentDeck.app" --args --project /path/to/project
 ./dist/AgentDeck.app/Contents/MacOS/AgentDeck --probe /path/to/project
 # 只读列出 macOS 当前可见的 HID 接口元数据（不读取按键，不写入报告）
 ./dist/AgentDeck.app/Contents/MacOS/AgentDeck --list-hid
-# 只读检查 MADE90 Codex 候选接口与拒绝原因
+# 只读检查 MADE90 Codex 与顶部氛围灯候选接口
 ./dist/AgentDeck.app/Contents/MacOS/AgentDeck --made90-doctor
-# 到货后，关闭 GUI/HIVE/Codex App，独立验证版本及六键（默认不写灯）
+# 独立验证版本及六键（默认不写灯）
 ./dist/AgentDeck.app/Contents/MacOS/AgentDeck --made90-check
 # 可选六色灯测试，必须实际观察灯色
 ./dist/AgentDeck.app/Contents/MacOS/AgentDeck --made90-check --seconds 60 --lights
+# 独立验证顶部 201 颗光幕氛围灯（结束后自动恢复原灯效）
+./dist/AgentDeck.app/Contents/MacOS/AgentDeck --made90-ambient-check --seconds 4
 ```
 
 测试覆盖槽位稳定性、同步预算、通知状态转换、配置迁移与保护、命令确认和 CLI 取消；所有发送行为测试使用本地模拟客户端或临时无副作用的模拟 CLI。实际只读探测使用 CLI `thread list` 和 `thread show --messages 0`。
@@ -97,7 +99,9 @@ open -a "$PWD/dist/AgentDeck.app" --args --project /path/to/project
 | `Sources/DeckSignalTrace.swift` | 带明确格式标识的逻辑事件样本、回放结果及只读 T3 adapter |
 | `Sources/Made90SimulatorView.swift` | 模拟设备操作与灯光显示界面 |
 | `Sources/HIDInventory.swift` | 只读枚举系统已发现的 HID 接口 |
-| `Sources/Made90HIDController.swift` | 实验性 macOS HID 接入、权限、设备连接与非独占输出 |
+| `Sources/Made90HIDController.swift` | macOS Codex HID（`0xFF00`）接入、权限、设备连接与非独占输出 |
+| `Sources/Made90AmbientController.swift` | macOS 顶部 201 颗光幕氛围灯（`0xFF60`）接管、保活、ACK 校验与退出释放 |
+| `Sources/Made90LightingPreview.swift` | MelGeek `0x0F` Raw HID 灯控编解码（有线 `0x00` / 2.4G `0x01`）与 CRC16 ACK 解析 |
 | `Sources/Made90HardwareSession.swift` | 设备身份过滤、只读版本握手及验证后的按键/灯光路由 |
 | `Sources/SessionSynchronizer.swift` | 通过 `refresh` 获取并合并会话快照，控制并发、详情预算、缓存和错误 |
 | `Sources/CommandGate.swift` | 单次确认令牌、不可变目标、草稿及发送生命周期 |
@@ -125,5 +129,5 @@ open -a "$PWD/dist/AgentDeck.app" --args --project /path/to/project
 - T3 CLI 已验证支持 `thread list/show/start/send`；没有直接列举项目、批准权限请求、拒绝权限请求、中断任务或重配运行中模型的公开命令。因此项目通过用户选择目录配置，权限确认、中断和模型调整留在 T3 原始会话中。待处理请求计数通过 `thread show --messages 0` 获取，每轮最多查询 12 个活跃/可见会话；未查询的请求数量显示未知。
 - 线程打开使用 T3 返回的官方会话链接；其他情况回落到 `t3 app <project>`。链接实际打开位置取决于 T3 的客户端设置。
 - 应用只在用户明确确认后发送指令，不自动审批、不中断正在运行的会话。CLI 的发送会按 T3 规则排队，超时不自动重试。
-- 实体 MADE90 Codex HID 传输已实现为实验选项，默认不打开设备；握手、按键和六键状态色通过离线模拟，实体效果及和 HIVE/Codex 共存仍待实机验收。没有系统级虚拟 HID；独立 Raw HID 氛围灯目前仅离线编码，不向实体设备发送。详见 [实体接入](docs/made90-hardware-setup.md)、[官方固件 Codex 接口调查](docs/made90-firmware-codex.md)、[MADE90 Raw HID 灯光路径](docs/made90-raw-lighting.md) 和 [T3 / Claude Code / Pi 接入](docs/agent-runtime-integration.md)。
+- 实体 MADE90 有线 USB（`0xFF00` Codex 按键/六键状态灯 + `0xFF60` 顶部 201 颗氛围灯）均已完成真机验收并可按需在设置中开启；默认仍为关闭。没有系统级虚拟 HID；蓝牙实测仅暴露标准 HID，2.4G 与休眠重连待单独验证。详见 [实体接入](docs/made90-hardware-setup.md)、[官方固件 Codex 接口调查](docs/made90-firmware-codex.md)、[MADE90 Raw HID 灯光路径](docs/made90-raw-lighting.md) 和 [T3 / Claude Code / Pi 接入](docs/agent-runtime-integration.md)。
 - 本地构建使用 ad-hoc 签名，不是公证分发包。全局快捷键与通知默认关闭，用户可在设置中开启。配置存储于 `~/Library/Application Support/AgentDeck/preferences.json`，不在仓库内。应用不保存会话正文。

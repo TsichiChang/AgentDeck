@@ -5,7 +5,7 @@ import Foundation
 @MainActor final class DeckStore: ObservableObject {
     @Published private(set) var preferences: DeckPreferences
     @Published private var board = SessionBoard()
-    var filter: UUID? { get { board.filter } set { board.setFilter(newValue) } }
+    var filter: UUID? { get { board.filter } set { board.setFilter(newValue); didUpdate?() } }
     var page: Int { board.page }
     var selectedID: String? { board.selectedID }
     var sessions: [DeckSession] { board.sessions }
@@ -18,6 +18,7 @@ import Foundation
     @Published var message: String?
     @Published var hotkeyMessage: String?
     @Published var hardwareMessage = "实体键盘接入未启用。"
+    @Published var ambientMessage = "顶部氛围灯接入未启用。"
     private let client: any T3Serving
     private let synchronizer: SessionSynchronizer
     private let persistence: PreferenceStore
@@ -85,14 +86,14 @@ import Foundation
     }
     func input(_ input: DeckInput) {
         switch input {
-        case .slot(let index): board.selectSlot(index)
-        case .nextPage: board.movePage(1)
-        case .previousPage: board.movePage(-1)
+        case .slot(let index): board.selectSlot(index); didUpdate?()
+        case .nextPage: board.movePage(1); didUpdate?()
+        case .previousPage: board.movePage(-1); didUpdate?()
         case .command(let index): if preferences.commands.indices.contains(index) { prepareSend(preferences.commands[index].prompt) }
         case .refresh: Task { await refresh() }
         }
     }
-    func prioritize() { board.prioritize(favorites: preferences.favorites) }
+    func prioritize() { board.prioritize(favorites: preferences.favorites); didUpdate?() }
     func toggleFavorite(_ session: DeckSession) { edit(.toggleFavorite(session.id)) }
     @discardableResult
     func addProject(_ path: String) -> Bool { edit(.addProject(path)) }

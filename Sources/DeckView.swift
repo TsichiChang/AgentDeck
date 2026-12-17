@@ -69,7 +69,7 @@ struct DeckView: View {
             HStack {
                 if store.isRefreshing { ProgressView().controlSize(.small); Text("同步中") }
                 else { Image(systemName: store.errors.isEmpty && store.lastRefresh != nil ? "checkmark.circle" : "circle.dashed"); Text(store.lastRefresh.map { "上次同步：\($0.formatted(date: .omitted, time: .standard))" } ?? "等待首次同步") }
-                Spacer(); Text("本地 T3 CLI · 无实体 HID")
+                Spacer(); Text(store.preferences.nativeKeyboard || store.preferences.nativeAmbient ? "本地 T3 CLI · MADE90 原生接入" : "本地 T3 CLI · 虚拟控制台")
             }.font(.caption).foregroundStyle(.secondary)
         }.padding(10)
     }

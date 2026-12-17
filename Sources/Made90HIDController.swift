@@ -110,6 +110,10 @@ import Foundation
         tick()
     }
 
+    func syncNow() {
+        tick()
+    }
+
     func stop() {
         timer?.invalidate(); timer = nil
         closeDevice()
@@ -193,11 +197,14 @@ import Foundation
         struct Candidate: Encodable {
             let interface: HIDInventory.Interface
             let hasCodexCollection: Bool
+            let hasRawLightingCollection: Bool
             let matches: Bool
+            let matchesAmbient: Bool
             let rejectionReasons: [String]
         }
         struct Diagnostic: Encodable {
             let candidateCount: Int
+            let ambientCandidateCount: Int
             let inputMonitoringGranted: Bool
             let interfaces: [Candidate]
             let openedDevices = 0
@@ -211,13 +218,18 @@ import Foundation
             let info = HIDInventory.Interface(device)
             let vendor = info.vendorID ?? 0
             let model = Made90HardwareIdentity(vendorID: vendor, productID: info.productID ?? 0,
+                                               manufacturer: info.manufacturer ?? "",
                                                product: info.product ?? "", hasCodexCollection: false)
-            guard model.matchesModel || Made90HardwareIdentity.candidateVendors.contains(vendor) else { return nil }
+            guard model.matchesModel || Made90HardwareIdentity.melgeekVendors.contains(vendor) else { return nil }
             let match = identity(device)
+            let ambientMatch = Made90AmbientController.identity(device)
             return Candidate(interface: info, hasCodexCollection: match.hasCodexCollection,
-                             matches: match.matches, rejectionReasons: match.rejectionReasons)
+                             hasRawLightingCollection: ambientMatch.hasRawLightingCollection,
+                             matches: match.matches, matchesAmbient: ambientMatch.matches,
+                             rejectionReasons: match.rejectionReasons)
         }
         let report = Diagnostic(candidateCount: interfaces.filter(\.matches).count,
+                                ambientCandidateCount: interfaces.filter(\.matchesAmbient).count,
                                 inputMonitoringGranted: IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted,
                                 interfaces: interfaces)
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -226,6 +238,7 @@ import Foundation
 
     private static func identity(_ device: IOHIDDevice) -> Made90HardwareIdentity {
         func number(_ key: String) -> Int { (IOHIDDeviceGetProperty(device, key as CFString) as? NSNumber)?.intValue ?? 0 }
+        let manufacturer = IOHIDDeviceGetProperty(device, kIOHIDManufacturerKey as CFString) as? String ?? ""
         let product = IOHIDDeviceGetProperty(device, kIOHIDProductKey as CFString) as? String ?? ""
         // A keyboard HID object may contain secondary vendor collections. Check
         // report elements and the firmware's exact collection descriptor.
@@ -235,7 +248,8 @@ import Foundation
             && codexElements.contains { IOHIDElementGetUsage($0) == 3 && IOHIDElementGetType($0) == kIOHIDElementTypeOutput }
         let descriptor = IOHIDDeviceGetProperty(device, kIOHIDReportDescriptorKey as CFString) as? Data
         let known = Data([0x06,0x00,0xff,0x09,0x01,0xa1,0x01,0x85,0x06,0x09,0x02,0x15,0x00,0x26,0xff,0x00,0x75,0x08,0x95,0x3f,0x81,0x02,0x09,0x03,0x15,0x00,0x26,0xff,0x00,0x75,0x08,0x95,0x3f,0x91,0x02,0x09,0x04,0x15,0x00,0x26,0xff,0x00,0x75,0x08,0x95,0x3f,0xb1,0x02,0xc0])
-        return Made90HardwareIdentity(vendorID: number(kIOHIDVendorIDKey), productID: number(kIOHIDProductIDKey), product: product,
+        return Made90HardwareIdentity(vendorID: number(kIOHIDVendorIDKey), productID: number(kIOHIDProductIDKey),
+                                      manufacturer: manufacturer, product: product,
                                       hasCodexCollection: hasCollection || descriptor?.range(of: known) != nil)
     }
 
@@ -265,8 +279,8 @@ import Foundation
             MainActor.assumeIsolated { owner.receive(report) }
         }, Unmanaged.passUnretained(self).toOpaque())
         IOHIDDeviceScheduleWithRunLoop(candidate, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
-        let transport = IOHIDDeviceGetProperty(candidate, kIOHIDTransportKey as CFString) as? String ?? ""
-        let layout: Made90CodexWire.Layout = transport.lowercased().contains("bluetooth") ? .prefixed : .bare
+        let maxOut = (IOHIDDeviceGetProperty(candidate, kIOHIDMaxOutputReportSizeKey as CFString) as? NSNumber)?.intValue ?? 64
+        let layout: Made90CodexWire.Layout = maxOut >= 64 ? .prefixed : .bare
         publish("已发现 MADE90，正在只读验证 Codex 版本…")
         do {
             send(try session.start(preferredLayout: layout, nonce: Int.random(in: 1000...1_000_000), now: .now, actionBindings: actionBindings, statusLights: statusLights))
@@ -314,8 +328,8 @@ import Foundation
             Task { @MainActor [weak self] in
                 guard let self, self.generation == token else { return }
                 self.writing = false
-                if phase == .probing && result != kIOReturnSuccess {
-                    self.lastProbeWriteError = result
+                if phase == .probing {
+                    self.lastProbeWriteError = result == kIOReturnSuccess ? nil : result
                 }
                 if phase == .ready && result != kIOReturnSuccess {
                     self.outputFailures += 1

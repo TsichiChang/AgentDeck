@@ -56,8 +56,10 @@ import UserNotifications
     private var statusItem: NSStatusItem!
     private let hotkeys = Hotkeys()
     private let hardware = Made90HIDController()
+    private let ambient = Made90AmbientController()
     private var nativeKeyboardEnabled = false
     private var nativeCommandsEnabled = false
+    private var nativeAmbientEnabled = false
     private var hotkeysEnabled = false
     private var notificationsEnabled = false
     private var notificationAllowed = false
@@ -83,7 +85,12 @@ import UserNotifications
         menu.addItem(withTitle: "退出 AgentDeck", action: #selector(quit), keyEquivalent: "q")
         for item in menu.items { item.target = self }
         statusItem.menu = menu
-        store.didUpdate = { [weak self] in self?.updateStatusItem() }
+        store.didUpdate = { [weak self] in
+            guard let self else { return }
+            self.updateStatusItem()
+            if self.nativeKeyboardEnabled { self.hardware.syncNow() }
+            if self.nativeAmbientEnabled { self.ambient.syncNow() }
+        }
         store.preferencesChanged = { [weak self] in self?.updatePreferences() }
         store.didTransition = { [weak self] session in self?.notify(session) }
         hotkeys.action = { [weak self] input in
@@ -118,6 +125,15 @@ import UserNotifications
             nativeCommandsEnabled = store.preferences.nativeCommands
             if nativeKeyboardEnabled { hardware.start(store: store, bindActions: nativeCommandsEnabled) }
             else { hardware.stop() }
+        } else if nativeKeyboardEnabled {
+            hardware.syncNow()
+        }
+        if store.preferences.nativeAmbient != nativeAmbientEnabled {
+            nativeAmbientEnabled = store.preferences.nativeAmbient
+            if nativeAmbientEnabled { ambient.start(store: store) }
+            else { ambient.stop() }
+        } else if nativeAmbientEnabled {
+            ambient.syncNow()
         }
         if store.preferences.globalHotkeys != hotkeysEnabled {
             hotkeysEnabled = store.preferences.globalHotkeys
@@ -159,7 +175,7 @@ import UserNotifications
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
-    func applicationWillTerminate(_ notification: Notification) { hardware.stop(); store.stopPolling(); hotkeys.unregister() }
+    func applicationWillTerminate(_ notification: Notification) { ambient.stopSynchronously(); hardware.stop(); store.stopPolling(); hotkeys.unregister() }
 }
 
 @main struct AgentDeckMain {
@@ -231,6 +247,12 @@ import UserNotifications
                     exit(store.errors.isEmpty ? 0 : 1)
                 } catch { print("Codex report replay failed: \(error.localizedDescription)"); exit(1) }
             }
+            RunLoop.main.run()
+        } else if args.contains("--made90-ambient-check") {
+            guard let options = Made90AmbientCheck.Options(arguments: Array(args.dropFirst())) else {
+                print("Usage: AgentDeck --made90-ambient-check [--seconds 1...15]"); exit(1)
+            }
+            Task { exit(await Made90AmbientCheck.run(options)) }
             RunLoop.main.run()
         } else if args.contains("--made90-check") {
             guard let options = Made90ArrivalCheck.Options(arguments: Array(args.dropFirst())) else {

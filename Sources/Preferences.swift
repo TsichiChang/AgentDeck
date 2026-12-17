@@ -33,6 +33,7 @@ struct DeckPreferences: Codable, Sendable {
     var notifications: Bool = false
     var nativeKeyboard: Bool = false
     var nativeCommands: Bool = false
+    var nativeAmbient: Bool = false
     var colors: [String: String] = [:]
     var profiles: [DeckProfile] = []
     static let refreshIntervals: [Double] = [3, 5, 10, 30]
@@ -52,6 +53,7 @@ extension DeckPreferences {
         notifications = try values.decodeIfPresent(Bool.self, forKey: .notifications) ?? false
         nativeKeyboard = try values.decodeIfPresent(Bool.self, forKey: .nativeKeyboard) ?? false
         nativeCommands = try values.decodeIfPresent(Bool.self, forKey: .nativeCommands) ?? false
+        nativeAmbient = try values.decodeIfPresent(Bool.self, forKey: .nativeAmbient) ?? false
         colors = try values.decodeIfPresent([String: String].self, forKey: .colors) ?? [:]
         profiles = try values.decodeIfPresent([DeckProfile].self, forKey: .profiles) ?? []
     }
@@ -60,7 +62,7 @@ extension DeckPreferences {
 enum PreferenceEdit {
     case addProject(String), removeProject(UUID), toggleFavorite(String)
     case commandTitle(UUID, String), commandPrompt(UUID, String), resetCommands
-    case refreshInterval(Double), hotkeys(Bool), notifications(Bool), nativeKeyboard(Bool), nativeCommands(Bool)
+    case refreshInterval(Double), hotkeys(Bool), notifications(Bool), nativeKeyboard(Bool), nativeCommands(Bool), nativeAmbient(Bool)
     case followSlot(Int), color(DeckState, String), resetColors
     case saveProfile(String), applyProfile(UUID), removeProfile(UUID)
 }
@@ -111,8 +113,9 @@ struct PreferenceStore {
         case .notifications(let value): next.notifications = value
         case .nativeKeyboard(let value): next.nativeKeyboard = value
         case .nativeCommands(let value): next.nativeCommands = value
+        case .nativeAmbient(let value): next.nativeAmbient = value
         case .followSlot(let index):
-            guard (-1..<SessionBoard.size).contains(index) else { throw Rejection(message: "无效的氛围灯槽位。") }; next.followSlot = index
+            guard Self.isValidFollowSlot(index) else { throw Rejection(message: "无效的氛围灯槽位。") }; next.followSlot = index
         case .color(let state, let raw):
             guard let color = Self.validColor(raw) else { throw Rejection(message: "颜色必须为六位 RGB HEX。") }; next.colors[state.rawValue] = color
         case .resetColors: next.colors.removeAll()
@@ -177,16 +180,19 @@ struct PreferenceStore {
         next.commands = normalizedCommands(value.commands)
         next.colors = normalizedColors(value.colors)
         if !DeckPreferences.refreshIntervals.contains(value.refreshSeconds) { next.refreshSeconds = 5 }
-        if !(-1..<SessionBoard.size).contains(value.followSlot) { next.followSlot = 0 }
+        if !Self.isValidFollowSlot(value.followSlot) { next.followSlot = 0 }
         next.profiles = value.profiles.compactMap { profile in
             var copy = profile
             copy.name = copy.name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !copy.name.isEmpty else { return nil }
             if !profileIDs.insert(copy.id).inserted { copy.id = UUID(); profileIDs.insert(copy.id) }
             copy.commands = normalizedCommands(copy.commands); copy.colors = normalizedColors(copy.colors)
-            if !(-1..<SessionBoard.size).contains(copy.followSlot) { copy.followSlot = 0 }
+            if !Self.isValidFollowSlot(copy.followSlot) { copy.followSlot = 0 }
             return copy
         }
         return next
+    }
+    private static func isValidFollowSlot(_ index: Int) -> Bool {
+        index == SessionBoard.followSelected || (-1..<SessionBoard.size).contains(index)
     }
 }

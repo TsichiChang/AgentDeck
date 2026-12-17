@@ -4,6 +4,7 @@ import Foundation
 /// a valid page and a selection that always belongs to that page. No I/O.
 struct SessionBoard: Sendable {
     static let size = 6
+    static let followSelected = -2
     private(set) var sessions: [DeckSession] = []
     private(set) var filter: UUID?
     private(set) var page = 0
@@ -42,7 +43,15 @@ struct SessionBoard: Sendable {
         if filter == id { filter = nil; page = 0 }
         normalize()
     }
-    func frame(follow: Int, colors: [String: String]) -> DeckFrame { .make(slots, follow: follow, colors: colors) }
+    func frame(follow: Int, colors: [String: String]) -> DeckFrame {
+        let resolved: Int
+        if follow == Self.followSelected {
+            resolved = selectedID.flatMap { id in slots.firstIndex(where: { $0?.id == id }) } ?? 0
+        } else {
+            resolved = follow
+        }
+        return .make(slots, follow: resolved, colors: colors)
+    }
 
     private mutating func normalize() {
         page = min(max(0, page), pageCount - 1)
