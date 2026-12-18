@@ -21,6 +21,12 @@ struct T3Thread: Decodable, Identifiable, Hashable, Sendable {
     let blockedOnThreadWait: Bool?
     var pendingRequestCount: Int?
     let archived: Bool?
+    /// Latest timestamp when the user viewed/opened this thread in T3 Code (ISO-8601 UTC),
+    /// enriched from read-only local T3 state when available.
+    var lastVisitedAt: String? = nil
+    /// Timestamp of the thread's latest run completion/request (ISO-8601 UTC), used to
+    /// distinguish failures that occurred after the user last viewed the thread.
+    var lastRunAt: String? = nil
 }
 
 struct DeckSession: Identifiable, Hashable, Sendable {
@@ -38,6 +44,23 @@ struct DeckSession: Identifiable, Hashable, Sendable {
         case "idle", "created", "ready", "interrupted", "cancelled", "rolled_back": return .idle
         default: return .unknown
         }
+    }
+
+    /// True only when this session is currently failed, unsettled, and the user has not
+    /// visited/opened it since the failure occurred.
+    var hasUnseenError: Bool {
+        guard !stale, state == .error, thread.settled != true else { return false }
+        guard let visited = Self.parseISO8601(thread.lastVisitedAt) else { return true }
+        guard let failedAt = Self.parseISO8601(thread.lastRunAt ?? thread.updatedAt) else { return true }
+        return visited < failedAt
+    }
+
+    static func parseISO8601(_ raw: String?) -> Date? {
+        guard let raw, !raw.isEmpty else { return nil }
+        if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(raw) {
+            return date
+        }
+        return try? Date.ISO8601FormatStyle(includingFractionalSeconds: false).parse(raw)
     }
 }
 

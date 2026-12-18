@@ -106,11 +106,11 @@ struct T3Client: T3Serving, Sendable {
     func list(project: DeckProject) async throws -> [T3Thread] {
         if let stateCache, FileManager.default.isExecutableFile(atPath: executable) {
             let lookup = await stateCache.cachedList(for: project.path)
-            if let cached = lookup.threads { return cached }
+            if let cached = lookup.threads { return await stateCache.enrich(cached) }
             let data = try await invoke(["thread", "list", "--project", project.path, "--json"])
             let decoded = try JSONDecoder().decode([T3Thread].self, from: data)
             await stateCache.storeList(decoded, for: project.path, stamp: lookup.stamp)
-            return decoded
+            return await stateCache.enrich(decoded)
         }
         let data = try await invoke(["thread", "list", "--project", project.path, "--json"])
         return try JSONDecoder().decode([T3Thread].self, from: data)
@@ -119,11 +119,11 @@ struct T3Client: T3Serving, Sendable {
         struct Response: Decodable { let thread: T3Thread }
         if let stateCache, FileManager.default.isExecutableFile(atPath: executable) {
             let lookup = await stateCache.cachedDetail(for: id)
-            if let cached = lookup.thread { return cached }
+            if let cached = lookup.thread { return await stateCache.enrich(cached) }
             let data = try await invoke(["thread", "show", id, "--messages", "0", "--json"])
             let decoded = try JSONDecoder().decode(Response.self, from: data).thread
             await stateCache.storeDetail(decoded, for: id, stamp: lookup.stamp)
-            return decoded
+            return await stateCache.enrich(decoded)
         }
         let data = try await invoke(["thread", "show", id, "--messages", "0", "--json"])
         return try JSONDecoder().decode(Response.self, from: data).thread
@@ -256,10 +256,16 @@ struct T3Client: T3Serving, Sendable {
             let walSize: Int64
         }
 
+        struct ThreadVisit: Equatable, Sendable {
+            let lastVisitedAt: String?
+            let lastRunAt: String?
+        }
+
         struct Snapshot: Sendable {
             let projects: [DeckProject]
             let projectStamps: [String: String]
             let threadStamps: [String: String]
+            let threadVisits: [String: ThreadVisit]
         }
 
         private let databasePath: String
@@ -334,6 +340,40 @@ struct T3Client: T3Serving, Sendable {
         func storeDetail(_ thread: T3Thread, for threadID: String, stamp: String?) {
             guard let stamp else { return }
             detailCache[threadID] = (stamp, thread)
+        }
+
+        func enrich(_ threads: [T3Thread]) -> [T3Thread] {
+            guard let visits = snapshot?.threadVisits, !visits.isEmpty else { return threads }
+            return threads.map { enrich($0, visits: visits) }
+        }
+
+        func enrich(_ thread: T3Thread) -> T3Thread {
+            guard let visits = snapshot?.threadVisits else { return thread }
+            return enrich(thread, visits: visits)
+        }
+
+        private func enrich(_ thread: T3Thread, visits: [String: ThreadVisit]) -> T3Thread {
+            guard let visit = visits[thread.id] else { return thread }
+            var copy = thread
+            if let seen = visit.lastVisitedAt { copy.lastVisitedAt = seen }
+            if let runAt = visit.lastRunAt { copy.lastRunAt = runAt }
+            return copy
+        }
+
+        private static func latestTimestamp(iso rawISO: String, epochMs: Int64) -> String? {
+            let isoDate = DeckSession.parseISO8601(rawISO)
+            let openedDate: Date? = epochMs > 0 ? Date(timeIntervalSince1970: Double(epochMs) / 1000.0) : nil
+            let style = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+            switch (isoDate, openedDate) {
+            case let (a?, b?):
+                return a >= b ? rawISO : style.format(b)
+            case (_?, nil):
+                return rawISO
+            case (nil, let b?):
+                return style.format(b)
+            case (nil, nil):
+                return nil
+            }
         }
 
         private static func normalizePath(_ raw: String) -> String {
@@ -446,7 +486,13 @@ struct T3Client: T3Serving, Sendable {
               COALESCE((SELECT COUNT(*) || ':' || COALESCE(SUM(CASE WHEN req.status = 'pending' THEN 1 ELSE 0 END), 0) || ':' ||
                                COALESCE(MAX(req.created_at), '') || ':' || COALESCE(MAX(req.resolved_at), '')
                         FROM orchestration_v2_projection_runtime_requests req
-                        WHERE req.thread_id = t.thread_id), '')
+                        WHERE req.thread_id = t.thread_id), ''),
+              COALESCE(json_extract(t.payload_json, '$.lastVisitedAt'), ''),
+              COALESCE(CAST(json_extract(t.payload_json, '$.opens.openedAt') AS INTEGER), 0),
+              COALESCE((SELECT COALESCE(r.completed_at, r.requested_at)
+                        FROM orchestration_v2_projection_runs r
+                        WHERE r.thread_id = t.thread_id
+                        ORDER BY r.ordinal DESC LIMIT 1), '')
             FROM orchestration_v2_projection_threads t
             WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
             """
@@ -455,13 +501,22 @@ struct T3Client: T3Serving, Sendable {
             defer { sqlite3_finalize(threadStmt) }
 
             var threadStamps: [String: String] = [:]
+            var threadVisits: [String: ThreadVisit] = [:]
             while sqlite3_step(threadStmt) == SQLITE_ROW {
                 let tid = colText(threadStmt, 0)
                 guard !tid.isEmpty else { continue }
                 threadStamps[tid] = "\(globalWaitTag)|\(colText(threadStmt, 1))"
+                let rawVisited = colText(threadStmt, 2)
+                let openedMs = sqlite3_column_int64(threadStmt, 3)
+                let rawRunAt = colText(threadStmt, 4)
+                let bestSeen = latestTimestamp(iso: rawVisited, epochMs: openedMs)
+                let lastRunAt = rawRunAt.isEmpty ? nil : rawRunAt
+                if bestSeen != nil || lastRunAt != nil {
+                    threadVisits[tid] = ThreadVisit(lastVisitedAt: bestSeen, lastRunAt: lastRunAt)
+                }
             }
 
-            return Snapshot(projects: projects, projectStamps: projectStamps, threadStamps: threadStamps)
+            return Snapshot(projects: projects, projectStamps: projectStamps, threadStamps: threadStamps, threadVisits: threadVisits)
         }
     }
 }

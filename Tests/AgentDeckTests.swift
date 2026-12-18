@@ -900,6 +900,56 @@ private func check(_ condition: Bool, _ description: String) throws {
         _ = try await cachedClient.list(project: cachedProj)
         _ = try await cachedClient.detail(id: "t-cache-1")
         try check(try cliCallCount() == 6, "Forced refresh bypasses SQLite cache and runs fresh CLI calls")
+
+        // 5. Unseen failure tracking: errorCount & ambient ignore settled OR already-visited failures
+        let unseenFailed = DeckSession(
+            thread: T3Thread(threadId: "err-unseen", projectId: "p", title: "Unseen Err", link: nil,
+                             status: "failed", model: nil, providerInstanceId: nil,
+                             updatedAt: "2026-12-18T10:00:05Z", pinned: false, settled: false,
+                             blockedOnThreadWait: false, pendingRequestCount: 0, archived: false,
+                             lastVisitedAt: "2026-12-18T09:50:00Z", lastRunAt: "2026-12-18T10:00:00Z"),
+            project: proj
+        )
+        let seenFailed = DeckSession(
+            thread: T3Thread(threadId: "err-seen", projectId: "p", title: "Seen Err", link: nil,
+                             status: "failed", model: nil, providerInstanceId: nil,
+                             updatedAt: "2026-12-18T10:00:05Z", pinned: false, settled: false,
+                             blockedOnThreadWait: false, pendingRequestCount: 0, archived: false,
+                             lastVisitedAt: "2026-12-18T10:01:00Z", lastRunAt: "2026-12-18T10:00:00Z"),
+            project: proj
+        )
+        let settledUnvisitedFailed = DeckSession(
+            thread: T3Thread(threadId: "err-settled", projectId: "p", title: "Settled Err", link: nil,
+                             status: "failed", model: nil, providerInstanceId: nil,
+                             updatedAt: "2026-12-18T10:00:05Z", pinned: false, settled: true,
+                             blockedOnThreadWait: false, pendingRequestCount: 0, archived: false,
+                             lastVisitedAt: "2026-12-18T09:00:00Z", lastRunAt: "2026-12-18T10:00:00Z"),
+            project: proj
+        )
+        var errBoard = SessionBoard()
+        errBoard.replace([unseenFailed, seenFailed, settledUnvisitedFailed], favorites: [])
+        try check(unseenFailed.hasUnseenError && !seenFailed.hasUnseenError && !settledUnvisitedFailed.hasUnseenError
+            && errBoard.errorCount == 1,
+            "errorCount counts only currently failed, unsettled sessions not yet visited since failure")
+
+        var seenAmbientEngine = Made90AmbientEngine()
+        seenAmbientEngine.observe(sessions: [seenFailed, settledUnvisitedFailed], now: 1.0)
+        try check(seenAmbientEngine.activeState(at: 1.0, config: .standard) == .idle,
+                  "Already-visited and settled failures do not trigger red ambient lighting")
+
+        // Updating only lastVisitedAt in SQLite enriches cached threads without re-invoking the CLI
+        try execSQL("""
+            UPDATE orchestration_v2_projection_threads
+            SET payload_json = '{"lastVisitedAt":"2026-12-18T00:05:00.000Z"}'
+            WHERE thread_id = 't-cache-1';
+        """)
+        let callsBeforeVisit = try cliCallCount()
+        await cachedClient.prepareRefresh(force: false)
+        let enriched = try await cachedClient.list(project: cachedProj)
+        try check(try cliCallCount() == callsBeforeVisit
+            && enriched.first?.lastVisitedAt == "2026-12-18T00:05:00.000Z"
+            && enriched.first?.lastRunAt == "2026-12-18T00:00:01Z",
+            "Viewing a thread in SQLite refreshes lastVisitedAt on cached threads with zero CLI calls")
     }
 }
 

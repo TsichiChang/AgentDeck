@@ -85,7 +85,7 @@ struct Made90AmbientEngine: Sendable {
         var currentRunning = Set<String>()
         for session in sessions where !session.stale {
             switch session.state {
-            case .error where session.thread.settled != true:
+            case .error where session.hasUnseenError:
                 currentErrors.insert(session.id)
             case .waiting:
                 currentWaiting.insert(session.id)

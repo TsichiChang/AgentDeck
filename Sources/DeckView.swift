@@ -254,7 +254,7 @@ struct DeckView: View {
                     telemetryCounter(
                         hex: store.preferences.lighting.rule(for: .error).color,
                         count: store.errorCount,
-                        tooltip: "\(store.errorCount) 个失败会话",
+                        tooltip: "\(store.errorCount) 个未查看的失败会话",
                         pulse: false,
                         emphasize: true
                     )

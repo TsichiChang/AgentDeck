@@ -39,7 +39,7 @@ struct SessionBoard: Equatable, Sendable {
     var selection: DeckSession? { slots.compactMap { $0 }.first { $0.id == selectedID } }
     var pendingCount: Int { sessions.filter { !$0.stale && $0.state == .waiting }.count }
     var runningCount: Int { sessions.filter { !$0.stale && $0.state == .running }.count }
-    var errorCount: Int { sessions.filter { !$0.stale && $0.state == .error }.count }
+    var errorCount: Int { sessions.filter(\.hasUnseenError).count }
 
     mutating func replace(_ incoming: [DeckSession], favorites: Set<String>, autoSort: Bool = false) {
         // Prefer fresh data to a cached duplicate, then preserve caller's deterministic project order.
@@ -94,7 +94,7 @@ struct SessionBoard: Equatable, Sendable {
         if follow == Self.dynamicAmbient {
             var built = DeckFrame.make(slots, follow: -1, colors: colors)
             let active = sessions.filter { !$0.stale }
-            if active.contains(where: { $0.state == .error && $0.thread.settled != true }) {
+            if active.contains(where: \.hasUnseenError) {
                 built.ambient = colors[DeckState.error.rawValue] ?? "FF1E28"
             } else if active.contains(where: { $0.state == .waiting }) {
                 built.ambient = colors[DeckState.waiting.rawValue] ?? "FFB800"
