@@ -768,12 +768,44 @@ private func check(_ condition: Bool, _ description: String) throws {
     }
 
     @MainActor private static func testPerformanceOptimizations(dir: URL) async throws {
-        // 1. Fast ASCII hex validator
+        // 1. Canonical fast ASCII hex validator & RGB parser
         try check(AmbientStateRule.validHex(" #a1b2C3 ") == "A1B2C3"
             && AmbientStateRule.validHex("ff00ee") == "FF00EE"
             && AmbientStateRule.validHex("#12345") == nil
-            && AmbientStateRule.validHex("GGGGGG") == nil,
-            "Fast ASCII validHex trims #/space, uppercases, and rejects invalid hex")
+            && AmbientStateRule.validHex("GGGGGG") == nil
+            && DeckFrame.rgbValue(" #a1b2C3 ") == 0xA1B2C3
+            && DeckFrame.rgbValue("##123456") == nil
+            && DeckFrame.rgbBytes("102030").map({ $0.0 == 0x10 && $0.1 == 0x20 && $0.2 == 0x30 }) == true,
+            "Canonical fast ASCII hex parser handles trimming, casing, bytes, and rejects malformed inputs")
+
+        // 1b. Fast RFC3339 / ISO-8601 parser matches Foundation ISO8601DateFormatter exactly
+        let refFrac = ISO8601DateFormatter()
+        refFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let refStd = ISO8601DateFormatter()
+        refStd.formatOptions = [.withInternetDateTime]
+        let isoSamples = [
+            "1970-01-01T00:00:00Z",
+            "2000-02-29T23:59:59Z",
+            "2026-12-18T10:00:05.123Z",
+            "2026-12-18T10:00:05.5Z",
+            "2026-12-18T10:00:05.123456+08:00",
+            "2026-07-04T00:30:15-05:00",
+            "2024-02-29T12:00:00.000z"
+        ]
+        for sample in isoSamples {
+            let parsed = DeckSession.parseISO8601(sample)
+            let expected = refFrac.date(from: sample) ?? refStd.date(from: sample)
+            guard let parsed, let expected, abs(parsed.timeIntervalSince(expected)) < 0.0005 else {
+                throw Failure(description: "Fast ISO-8601 mismatch for \(sample)")
+            }
+        }
+        try check(DeckSession.parseISO8601("2026-02-30T00:00:00Z") == nil
+            && DeckSession.parseISO8601("2025-02-29T00:00:00Z") == nil
+            && DeckSession.parseISO8601("2026-12-18T25:00:00Z") == nil
+            && DeckSession.parseISO8601("2026-12-18T10:00:00.Z") == nil
+            && DeckSession.parseISO8601("") == nil
+            && DeckSession.parseISO8601("not-a-date") == nil,
+            "Fast ISO-8601 parser matches Foundation reference and rejects invalid calendar dates")
 
         // 2. needsAnimation pauses TimelineView / hardware timer when static
         let proj = DeckProject(path: dir.path)

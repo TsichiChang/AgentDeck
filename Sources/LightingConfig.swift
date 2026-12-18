@@ -137,28 +137,7 @@ struct AmbientStateRule: Codable, Equatable, Sendable {
     }
 
     static func validHex(_ raw: String) -> String? {
-        let utf8 = raw.utf8
-        var start = utf8.startIndex
-        var end = utf8.endIndex
-        while start < end && (utf8[start] == 0x23 || utf8[start] == 0x20) {
-            start = utf8.index(after: start)
-        }
-        while end > start {
-            let prev = utf8.index(before: end)
-            if utf8[prev] == 0x23 || utf8[prev] == 0x20 { end = prev } else { break }
-        }
-        guard utf8.distance(from: start, to: end) == 6 else { return nil }
-        var bytes: [UInt8] = []
-        bytes.reserveCapacity(6)
-        var cursor = start
-        while cursor < end {
-            var b = utf8[cursor]
-            if b >= 97 && b <= 102 { b -= 32 } // a-f -> A-F
-            guard (48...57).contains(b) || (65...70).contains(b) else { return nil }
-            bytes.append(b)
-            cursor = utf8.index(after: cursor)
-        }
-        return String(decoding: bytes, as: UTF8.self)
+        DeckFrame.normalizedHex(raw)
     }
 }
 

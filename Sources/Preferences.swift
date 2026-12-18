@@ -238,8 +238,7 @@ struct PreferenceStore {
     }
     private static func normalizedPath(_ path: String) -> String { URL(fileURLWithPath: (path as NSString).expandingTildeInPath).standardizedFileURL.path }
     private static func validColor(_ raw: String) -> String? {
-        let color = raw.trimmingCharacters(in: CharacterSet(charactersIn: "#")).uppercased()
-        return color.utf8.count == 6 && color.utf8.allSatisfy { (48...57).contains($0) || (65...70).contains($0) } ? color : nil
+        DeckFrame.normalizedHex(raw)
     }
     private static func normalizedColors(_ colors: [String: String]) -> [String: String] {
         Dictionary(uniqueKeysWithValues: DeckState.allCases.compactMap { state in colors[state.rawValue].flatMap(validColor).map { (state.rawValue, $0) } })

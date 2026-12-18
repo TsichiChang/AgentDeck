@@ -79,7 +79,7 @@ extension Color {
     }
 
     var deckHex: String {
-        guard let rgb = NSColor(self).usingColorSpace(.deviceRGB) else { return "51565F" }
+        guard let rgb = NSColor(self).usingColorSpace(.sRGB) ?? NSColor(self).usingColorSpace(.deviceRGB) else { return "51565F" }
         return String(
             format: "%02X%02X%02X",
             Int((rgb.redComponent * 255).rounded()),
@@ -89,8 +89,7 @@ extension Color {
     }
 
     static func deckRGBComponents(_ hex: String) -> (Double, Double, Double) {
-        let clean = hex.trimmingCharacters(in: CharacterSet(charactersIn: "# "))
-        let value = UInt32(clean, radix: 16) ?? 0x51565F
+        let value = DeckFrame.rgbValue(hex) ?? 0x51565F
         return (
             Double((value >> 16) & 255) / 255.0,
             Double((value >> 8) & 255) / 255.0,
@@ -381,19 +380,7 @@ struct BrandEmblem: View {
 
 // MARK: - Timestamp Formatter
 
-enum DeckTimeFormatter {
-    private static let isoFractional: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f
-    }()
-
-    private static let isoStandard: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime]
-        return f
-    }()
-
+@MainActor enum DeckTimeFormatter {
     private static let clockFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm"
@@ -406,9 +393,8 @@ enum DeckTimeFormatter {
         return f
     }()
 
-    static func parse(_ raw: String?) -> Date? {
-        guard let raw, !raw.isEmpty else { return nil }
-        return isoFractional.date(from: raw) ?? isoStandard.date(from: raw)
+    nonisolated static func parse(_ raw: String?) -> Date? {
+        DeckSession.parseISO8601(raw)
     }
 
     static func compact(_ raw: String?, now: Date = Date()) -> String {
