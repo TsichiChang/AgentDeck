@@ -153,7 +153,7 @@ import Foundation
         }
         let projects = allProjects
         do {
-            let result = try await synchronizer.refresh(projects: projects, previous: board, favorites: preferences.favorites)
+            let result = try await synchronizer.refresh(projects: projects, previous: board, favorites: preferences.favorites, autoSort: preferences.liveSlotOrder)
             guard !Task.isCancelled else { return }
             // Preserve user selection/page changes made while the I/O was in flight.
             let stillConfigured = Set(allProjects.map(\.id))

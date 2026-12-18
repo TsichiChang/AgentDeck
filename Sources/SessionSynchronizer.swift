@@ -16,7 +16,7 @@ actor SessionSynchronizer {
 
     init(client: any T3Serving) { self.client = client }
 
-    func refresh(projects: [DeckProject], previous: SessionBoard, favorites: Set<String>) async throws -> SessionRefresh {
+    func refresh(projects: [DeckProject], previous: SessionBoard, favorites: Set<String>, autoSort: Bool = false) async throws -> SessionRefresh {
         struct ProjectRead: Sendable {
             let project: DeckProject
             let threads: [T3Thread]?
@@ -39,7 +39,7 @@ actor SessionSynchronizer {
             }
         }
         // SessionBoard consistently chooses fresh duplicates and retains visible positions.
-        var preview = previous; preview.replace(rows, favorites: favorites)
+        var preview = previous; preview.replace(rows, favorites: favorites, autoSort: autoSort)
         let visible = preview.slots.compactMap { $0 }.filter { !$0.stale }
         let visibleIDs = Set(visible.map(\.id))
         let background = preview.sessions.filter { !$0.stale && !visibleIDs.contains($0.id) && [.running, .waiting, .unknown].contains($0.state) }
@@ -65,30 +65,53 @@ actor SessionSynchronizer {
             guard !session.stale, let detail = byID[session.id] else { return session }
             guard detail.archived != true else { return nil }
             var merged = detail
-            // `t3 thread show` omits list-only fields like `waitingForInput` and `pendingBackgroundTasks`.
+            // `t3 thread show` omits list-only / SQLite-enriched fields.
             if merged.waitingForInput == nil { merged.waitingForInput = session.thread.waitingForInput }
             if merged.pendingBackgroundTasks == nil { merged.pendingBackgroundTasks = session.thread.pendingBackgroundTasks }
             if merged.blockedOnThreadWait == nil { merged.blockedOnThreadWait = session.thread.blockedOnThreadWait }
+            if merged.lastVisitedAt == nil { merged.lastVisitedAt = session.thread.lastVisitedAt }
+            if merged.lastRunAt == nil { merged.lastRunAt = session.thread.lastRunAt }
             var row = session; row.thread = merged; return row
         }
         return SessionRefresh(sessions: enriched, projectErrors: errors, detailFailures: details.filter { $0.detail == nil }.count)
     }
 
-    // Keep the order of inputs independent of completion order; limit simultaneous CLI processes.
-    private func boundedMap<Input: Sendable, Output: Sendable>(_ inputs: [Input], transform: @escaping @Sendable (Input) async -> Output) async throws -> [Output] {
-        var output: [Output] = []
-        for start in stride(from: 0, to: inputs.count, by: parallelism) {
-            try Task.checkCancellation()
-            let batch = Array(inputs[start..<min(start + parallelism, inputs.count)])
-            let part = await withTaskGroup(of: (Int, Output).self) { group in
-                for (index, input) in batch.enumerated() { group.addTask { (index, await transform(input)) } }
-                var results: [(Int, Output)] = []
-                for await result in group { results.append(result) }
-                return results.sorted { $0.0 < $1.0 }.map(\.1)
-            }
-            output += part
-        }
+    // Keep output order deterministic while maintaining up to `parallelism` concurrent tasks
+    // without stalling an entire batch behind a single slow CLI subprocess.
+    private func boundedMap<Input: Sendable, Output: Sendable>(
+        _ inputs: [Input],
+        transform: @escaping @Sendable (Input) async -> Output
+    ) async throws -> [Output] {
+        guard !inputs.isEmpty else { return [] }
         try Task.checkCancellation()
-        return output
+        return try await withThrowingTaskGroup(of: (Int, Output).self) { group in
+            var results = Array<Output?>(repeating: nil, count: inputs.count)
+            var nextIndex = 0
+            let initialCount = min(parallelism, inputs.count)
+            while nextIndex < initialCount {
+                let index = nextIndex
+                let input = inputs[index]
+                nextIndex += 1
+                group.addTask {
+                    try Task.checkCancellation()
+                    return (index, await transform(input))
+                }
+            }
+            while let (index, value) = try await group.next() {
+                results[index] = value
+                if nextIndex < inputs.count {
+                    try Task.checkCancellation()
+                    let next = nextIndex
+                    let input = inputs[next]
+                    nextIndex += 1
+                    group.addTask {
+                        try Task.checkCancellation()
+                        return (next, await transform(input))
+                    }
+                }
+            }
+            try Task.checkCancellation()
+            return results.compactMap { $0 }
+        }
     }
 }

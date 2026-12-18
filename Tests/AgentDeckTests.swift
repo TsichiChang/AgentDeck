@@ -137,6 +137,24 @@ private func check(_ condition: Bool, _ description: String) throws {
         let peak = await syncClient.peak
         try check(peak <= 4, "Refresh caps parallel detail subprocesses")
         try check(firstRefresh.detailFailures == 1 && firstRefresh.sessions.first(where: { $0.id == "00" })?.thread.pendingRequestCount == nil, "Mismatched detail response never updates another session")
+        let mergeClient = MergeAndWindowSyncFake()
+        let mergeSync = SessionSynchronizer(client: mergeClient)
+        var mergeBoard = SessionBoard()
+        // Populate 6 older completed sessions first so a newly promoted running session would miss slot 0-5 without autoSort.
+        let initialSeed = (0..<6).map { i in
+            DeckSession(thread: T3Thread(threadId: "old-\(i)", projectId: "project", title: "Old \(i)", link: nil, status: "completed", model: "m", providerInstanceId: nil, updatedAt: "2026-12-18T00:0\(i):00Z", pinned: false, settled: true, blockedOnThreadWait: false, pendingRequestCount: 0, archived: false), project: project)
+        }
+        mergeBoard.replace(initialSeed, favorites: [], autoSort: true)
+        let mergedRefresh = try await mergeSync.refresh(projects: [project], previous: mergeBoard, favorites: [], autoSort: true)
+        let promoted = mergedRefresh.sessions.first { $0.id == "fresh-run" }
+        let overlappedWhileSlow = await mergeClient.laterStartedWhileSlowInFlight
+        let mergePeak = await mergeClient.peak
+        try check(promoted?.thread.lastVisitedAt == "2026-12-18T09:00:00Z"
+            && promoted?.thread.lastRunAt == "2026-12-18T10:00:00Z"
+            && promoted?.thread.pendingRequestCount == 2,
+            "Detail merge preserves lastVisitedAt and lastRunAt while prioritizing autoSort-promoted slots")
+        try check(overlappedWhileSlow && mergePeak <= 4,
+            "Sliding-window concurrency pool starts subsequent tasks while a slow task is still in flight")
         var transitions = SessionTransitions()
         let running = DeckSession(thread: thread("transition", status: "running", pending: 0), project: project)
         let waiting = DeckSession(thread: thread("transition", status: "running", pending: 1), project: project)
@@ -1166,6 +1184,49 @@ private actor CodexRuntimeFake: T3Serving {
     func detail(id: String) async throws -> T3Thread { row(Int(id.split(separator: "-").last!)!) }
     func perform(_ intent: ActionIntent) async throws { writes += 1 }
     func openProject(_ project: DeckProject) async throws { writes += 1 }
+}
+
+private actor MergeAndWindowSyncFake: T3Serving {
+    private var active = 0
+    private(set) var peak = 0
+    private var slowInFlight = false
+    private(set) var laterStartedWhileSlowInFlight = false
+
+    func list(project: DeckProject) async throws -> [T3Thread] {
+        var list: [T3Thread] = (0..<6).map { i in
+            T3Thread(threadId: "old-\(i)", projectId: "project", title: "Old \(i)", link: nil, status: "completed", model: "m", providerInstanceId: nil, updatedAt: "2026-12-18T00:0\(i):00Z", pinned: false, settled: true, blockedOnThreadWait: false, pendingRequestCount: 0, archived: false)
+        }
+        // New running thread promoted into slot 0 under autoSort=true + 6 extra running threads to exceed parallelism=4.
+        var fresh = T3Thread(threadId: "fresh-run", projectId: "project", title: "Fresh", link: nil, status: "running", model: "m", providerInstanceId: nil, updatedAt: "2026-12-18T10:00:00Z", pinned: false, settled: false, blockedOnThreadWait: false, pendingRequestCount: nil, archived: false)
+        fresh.lastVisitedAt = "2026-12-18T09:00:00Z"
+        fresh.lastRunAt = "2026-12-18T10:00:00Z"
+        list.append(fresh)
+        for j in 0..<6 {
+            list.append(T3Thread(threadId: "bg-\(j)", projectId: "project", title: "BG \(j)", link: nil, status: "running", model: "m", providerInstanceId: nil, updatedAt: "2026-12-18T01:0\(j):00Z", pinned: false, settled: false, blockedOnThreadWait: false, pendingRequestCount: nil, archived: false))
+        }
+        return list
+    }
+
+    func detail(id: String) async throws -> T3Thread {
+        active += 1
+        peak = max(peak, active)
+        defer { active -= 1 }
+        if id == "fresh-run" {
+            slowInFlight = true
+            defer { slowInFlight = false }
+            try await Task.sleep(for: .milliseconds(80))
+            // Omit lastVisitedAt / lastRunAt just like real `t3 thread show`.
+            return T3Thread(threadId: id, projectId: "project", title: "Fresh", link: nil, status: "running", model: "m", providerInstanceId: nil, updatedAt: "2026-12-18T10:00:00Z", pinned: false, settled: false, blockedOnThreadWait: false, pendingRequestCount: 2, archived: false)
+        }
+        if id.hasPrefix("bg-"), slowInFlight {
+            laterStartedWhileSlowInFlight = true
+        }
+        try await Task.sleep(for: .milliseconds(3))
+        return T3Thread(threadId: id, projectId: "project", title: id, link: nil, status: "running", model: "m", providerInstanceId: nil, updatedAt: "2026-12-18T01:00:00Z", pinned: false, settled: false, blockedOnThreadWait: false, pendingRequestCount: 0, archived: false)
+    }
+
+    func perform(_ intent: ActionIntent) async throws {}
+    func openProject(_ project: DeckProject) async throws {}
 }
 
 private actor SyncFake: T3Serving {
