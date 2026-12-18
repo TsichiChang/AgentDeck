@@ -35,6 +35,9 @@ struct T3Thread: Decodable, Identifiable, Hashable, Sendable {
     /// Timestamp of the thread's latest run completion/request (ISO-8601 UTC), used to
     /// distinguish failures that occurred after the user last viewed the thread.
     var lastRunAt: String? = nil
+
+    var isSubagent: Bool { threadId.hasPrefix("thread:subagent:") }
+    var isDisplayable: Bool { archived != true && !isSubagent }
 }
 
 struct DeckSession: Identifiable, Hashable, Sendable {

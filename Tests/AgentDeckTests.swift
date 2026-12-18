@@ -730,12 +730,24 @@ private func check(_ condition: Bool, _ description: String) throws {
         try check(desktop.openedThreads == ["projA-thread"] && desktop.shortcuts.count == shortcutCountBeforeBind,
                   "Bound A1 jumps directly to its project's T3 thread")
 
-        // Bound A2 with empty project -> opens project in T3 to create a new session
+        // Bound A2 with empty project (only internal subagent threads) -> ignores subagents and opens project to start new session
         store.activateSlot(1)
         try await Task.sleep(for: .milliseconds(80))
         let openedProjects = await multiT3.openedProjects
-        try check(openedProjects == [projB.path] && desktop.activateCount >= 1,
-                  "Bound A2 with no sessions opens that project in T3 to create a new session")
+        try check(openedProjects == [projB.path] && desktop.activateCount >= 1 && !desktop.openedThreads.contains(where: { $0.hasPrefix("thread:subagent:") }),
+                  "Bound A2 with no user threads ignores subagents and opens project in T3 to create a new session")
+
+        // Bound slot prefers favorited session in that project
+        var favBoard = SessionBoard()
+        let runInA = DeckSession(thread: thread("a-run", status: "running"), project: projA)
+        let doneInA = DeckSession(thread: thread("a-fav", status: "completed"), project: projA)
+        favBoard.setSlotProjects([0: projA.id])
+        favBoard.replace([runInA, doneInA], favorites: ["a-fav"])
+        try check(favBoard.slots[0]?.id == "a-fav" && favBoard.selectedSlotIndex == 0 && favBoard.selection?.id == "a-fav",
+                  "Bound slot respects favorites and keeps cached selection/slot index synchronized")
+        favBoard.setFavorites([])
+        try check(favBoard.slots[0]?.id == "a-run" && favBoard.runningCount == 1,
+                  "Clearing favorites updates bound slot and cached counts cleanly")
 
         // Unbinding A1 restores Cmd+1 consistency
         store.bindSlot(0, to: nil)
@@ -1115,7 +1127,12 @@ private actor SlotBindingT3Fake: T3Serving {
     private(set) var openedProjects: [String] = []
     init(activePath: String) { self.activePath = activePath }
     func list(project: DeckProject) async throws -> [T3Thread] {
-        guard project.path == activePath else { return [] }
+        guard project.path == activePath else {
+            return [T3Thread(threadId: "thread:subagent:internal-1", projectId: "projB", title: "Subagent",
+                             link: "https://app.t3.codes/threads/env/thread:subagent:internal-1", status: "running",
+                             model: "test", providerInstanceId: "claudeAgent", updatedAt: "2026-12-18T00:00:00Z",
+                             pinned: false, settled: nil, blockedOnThreadWait: false, pendingRequestCount: 0, archived: false)]
+        }
         return [T3Thread(threadId: "projA-thread", projectId: "projA", title: "Active A",
                          link: "https://app.t3.codes/threads/env/projA-thread", status: "running",
                          model: "test", providerInstanceId: "claudeAgent", updatedAt: "2026-12-18T00:00:00Z",

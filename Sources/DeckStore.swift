@@ -46,6 +46,7 @@ import Foundation
         let loaded = persistence.load(defaultProject: defaultProject)
         preferences = loaded.value
         message = loaded.warning
+        board.setFavorites(preferences.favorites)
         board.setSlotProjects(preferences.indexedSlotProjects)
     }
 
@@ -66,8 +67,7 @@ import Foundation
     var slots: [DeckSession?] { board.slots }
     var selection: DeckSession? { board.selection }
     var selectedSlotNumber: Int? {
-        guard let selectedID, let index = slots.firstIndex(where: { $0?.id == selectedID }) else { return nil }
-        return index + 1
+        board.selectedSlotIndex.map { $0 + 1 }
     }
     var frame: DeckFrame {
         let effectiveColors = preferences.lighting.effectiveKeyColors(overrides: preferences.colors)
@@ -228,6 +228,7 @@ import Foundation
         let activeIDs = Set(allProjects.map(\.id))
         let removed = Set(previous.projects.map(\.id)).subtracting(activeIDs)
         for id in removed { board.removeProject(id); transitions.discardProject(id) }
+        board.setFavorites(preferences.favorites)
         board.setSlotProjects(preferences.indexedSlotProjects)
         if !removed.isEmpty || previous.slotProjects != preferences.slotProjects || previous.lighting != preferences.lighting || previous.colors != preferences.colors {
             publishBoardUpdate()
@@ -289,7 +290,7 @@ import Foundation
         Task {
             do {
                 let live = try await client.list(project: project)
-                    .filter { $0.archived != true }
+                    .filter(\.isDisplayable)
                     .map { DeckSession(thread: $0, project: project) }
                 var probe = SessionBoard()
                 probe.replace(live, favorites: preferences.favorites)
