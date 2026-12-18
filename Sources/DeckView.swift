@@ -40,6 +40,7 @@ private enum DeckTab: Int, CaseIterable, Identifiable {
 }
 
 struct DeckView: View {
+    @Environment(\.colorScheme) private var scheme
     @ObservedObject var store: DeckStore
     @ObservedObject var ui: DeckViewState
     @ObservedObject var visibility: DeckWindowVisibility
@@ -160,23 +161,17 @@ struct DeckView: View {
         .padding(.leading, 78)
         .padding(.trailing, 14)
         .frame(height: 52)
-        .background(DeckPalette.chrome)
+        .background(
+            ZStack {
+                DeckPalette.chrome
+                DeckPalette.surfaceSheen(for: scheme)
+            }
+        )
     }
 
     private var brandCluster: some View {
-        HStack(spacing: 8) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                    .fill(DeckPalette.surfaceRecessed)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                            .strokeBorder(DeckPalette.borderStrong, lineWidth: 0.75)
-                    )
-                Image(systemName: "command")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(DeckPalette.textPrimary)
-            }
-            .frame(width: 26, height: 26)
+        HStack(spacing: 9) {
+            BrandEmblem(size: 26)
 
             Text("AgentDeck")
                 .font(.system(size: 14, weight: .semibold))
@@ -208,14 +203,16 @@ struct DeckView: View {
                     .padding(.vertical, 6)
                     .background {
                         if active {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(DeckPalette.surfaceElevated)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .strokeBorder(DeckPalette.borderStrong, lineWidth: 0.8)
-                                )
-                                .shadow(color: Color.black.opacity(0.08), radius: 3, x: 0, y: 1)
-                                .matchedGeometryEffect(id: "activeDeckTab", in: tabNamespace)
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(DeckPalette.surfaceElevated)
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(DeckPalette.surfaceSheen(for: scheme, elevated: true))
+                            }
+                            .overlay(SpecularRimBorder(cornerRadius: 8, lineWidth: 0.85, emphasis: 1.25))
+                            .shadow(color: DeckPalette.contactShadow(for: scheme).opacity(0.65), radius: 1.2, x: 0, y: 1)
+                            .shadow(color: DeckPalette.cardShadow(for: scheme), radius: 3.5, x: 0, y: 1.5)
+                            .matchedGeometryEffect(id: "activeDeckTab", in: tabNamespace)
                         } else if hovered {
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .fill(DeckPalette.surfaceElevated.opacity(0.45))
@@ -230,10 +227,32 @@ struct DeckView: View {
             }
         }
         .padding(3.5)
-        .background(DeckPalette.surfaceRecessed, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .background(
+            ZStack {
+                RoundedRectangle(cornerRadius: 11.5, style: .continuous)
+                    .fill(DeckPalette.surfaceRecessed)
+                RoundedRectangle(cornerRadius: 11.5, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color.black.opacity(scheme == .dark ? 0.22 : 0.045), Color.clear],
+                            startPoint: .top,
+                            endPoint: .center
+                        )
+                    )
+            }
+        )
         .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(DeckPalette.border, lineWidth: 1)
+            RoundedRectangle(cornerRadius: 11.5, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: scheme == .dark
+                            ? [Color.black.opacity(0.30), Color.white.opacity(0.10)]
+                            : [Color.black.opacity(0.10), Color.white.opacity(0.75)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.9
+                )
         )
     }
 
@@ -286,15 +305,7 @@ struct DeckView: View {
             Button {
                 appearanceRaw = appearance.next.rawValue
             } label: {
-                Image(systemName: appearance.icon)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(DeckPalette.textSecondary)
-                    .frame(width: 28, height: 28)
-                    .background(DeckPalette.surfaceElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(DeckPalette.border, lineWidth: 1)
-                    )
+                toolbarSquareIcon(systemName: appearance.icon, foreground: DeckPalette.textSecondary)
             }
             .buttonStyle(TactilePadStyle(scale: 0.94))
             .help("外观：\(appearance.title)（点击切换）")
@@ -308,18 +319,18 @@ struct DeckView: View {
                         ProgressView()
                             .controlSize(.mini)
                             .scaleEffect(0.72)
+                            .frame(width: 28, height: 28)
+                            .background(toolbarButtonBackground)
+                            .overlay(SpecularRimBorder(cornerRadius: 8, lineWidth: 0.85, emphasis: 1.1))
+                            .shadow(color: DeckPalette.contactShadow(for: scheme).opacity(0.5), radius: 1, x: 0, y: 0.8)
                     } else {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(store.isRefreshing ? DeckPalette.accent : DeckPalette.textPrimary)
+                        toolbarSquareIcon(
+                            systemName: "arrow.clockwise",
+                            foreground: store.isRefreshing ? DeckPalette.accent : DeckPalette.textPrimary,
+                            weight: .semibold
+                        )
                     }
                 }
-                .frame(width: 28, height: 28)
-                .background(DeckPalette.surfaceElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(DeckPalette.border, lineWidth: 1)
-                )
             }
             .buttonStyle(TactilePadStyle(scale: 0.94))
             .disabled(store.isRefreshing)
@@ -330,15 +341,7 @@ struct DeckView: View {
                 onOpenSettings(missingPermissionCount > 0 ? .permissions : .general)
             } label: {
                 ZStack(alignment: .topTrailing) {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(DeckPalette.textSecondary)
-                        .frame(width: 28, height: 28)
-                        .background(DeckPalette.surfaceElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(DeckPalette.border, lineWidth: 1)
-                        )
+                    toolbarSquareIcon(systemName: "gearshape", foreground: DeckPalette.textSecondary)
                     if missingPermissionCount > 0 {
                         Circle()
                             .fill(DeckPalette.signalAmber)
@@ -351,6 +354,25 @@ struct DeckView: View {
             .buttonStyle(TactilePadStyle(scale: 0.94))
             .help(missingPermissionCount > 0 ? "打开设置（有 \(missingPermissionCount) 项权限待处理 · ⌘,）" : "打开设置窗口 (⌘,)")
         }
+    }
+
+    private var toolbarButtonBackground: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(DeckPalette.surfaceElevated)
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(DeckPalette.surfaceSheen(for: scheme, elevated: true))
+        }
+    }
+
+    private func toolbarSquareIcon(systemName: String, foreground: Color, weight: Font.Weight = .medium) -> some View {
+        Image(systemName: systemName)
+            .font(.system(size: 12, weight: weight))
+            .foregroundStyle(foreground)
+            .frame(width: 28, height: 28)
+            .background(toolbarButtonBackground)
+            .overlay(SpecularRimBorder(cornerRadius: 8, lineWidth: 0.85, emphasis: 1.1))
+            .shadow(color: DeckPalette.contactShadow(for: scheme).opacity(0.5), radius: 1, x: 0, y: 0.8)
     }
 
     private func telemetryCounter(label: String, dotColor: Color, count: Int, tooltip: String, action: @escaping () -> Void) -> some View {
@@ -367,13 +389,19 @@ struct DeckView: View {
                     .contentTransition(.numericText())
                     .foregroundStyle(DeckPalette.textPrimary)
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 8.5)
             .padding(.vertical, 4.5)
-            .background(DeckPalette.surfaceElevated, in: Capsule())
+            .background(
+                ZStack {
+                    Capsule().fill(DeckPalette.surfaceElevated)
+                    Capsule().fill(DeckPalette.surfaceSheen(for: scheme, elevated: true))
+                }
+            )
             .overlay(
                 Capsule()
-                    .strokeBorder(DeckPalette.border, lineWidth: 0.85)
+                    .strokeBorder(DeckPalette.specularStroke(for: scheme, emphasis: 1.05), lineWidth: 0.85)
             )
+            .shadow(color: DeckPalette.contactShadow(for: scheme).opacity(0.45), radius: 1, x: 0, y: 0.8)
         }
         .buttonStyle(TactilePadStyle(scale: 0.96))
         .help(tooltip)

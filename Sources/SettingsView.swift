@@ -16,18 +16,22 @@ struct CommandsView: View {
                 HStack(alignment: .center, spacing: 12) {
                     ZStack {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(DeckPalette.accentSoft)
+                            .fill(DeckPalette.surfaceElevated)
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(DeckPalette.surfaceSheen(for: scheme, elevated: true))
                         Image(systemName: "command")
-                            .font(.system(size: 16, weight: .bold))
-                            .foregroundStyle(DeckPalette.accent)
+                            .font(.system(size: 15.5, weight: .semibold))
+                            .foregroundStyle(DeckPalette.textPrimary)
                     }
                     .frame(width: 36, height: 36)
+                    .overlay(SpecularRimBorder(cornerRadius: 10, lineWidth: 0.9, emphasis: 1.15))
+                    .shadow(color: DeckPalette.contactShadow(for: scheme).opacity(0.5), radius: 1.5, x: 0, y: 1)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("自定义命令键")
-                            .font(.system(size: 17, weight: .bold))
+                        Text("快捷命令键")
+                            .font(.system(size: 16.5, weight: .bold))
                             .foregroundStyle(DeckPalette.textPrimary)
-                        Text("配置 7 个高频 Prompt 宏键（C1–C7）；触发后仅准备草稿，需二次确认才发送至 T3。")
+                        Text("配置 7 个高频 Prompt 宏键（C1–C7），触发后先确认草稿再发送。")
                             .font(.system(size: 12))
                             .foregroundStyle(DeckPalette.textSecondary)
                     }
@@ -40,10 +44,10 @@ struct CommandsView: View {
                         HStack(spacing: 5) {
                             Image(systemName: "arrow.counterclockwise")
                                 .font(.system(size: 11, weight: .semibold))
-                            Text("恢复默认命令")
+                            Text("恢复默认")
                         }
                     }
-                    .buttonStyle(DeckSecondaryButtonStyle())
+                    .buttonStyle(DeckSecondaryButtonStyle(compact: true))
                 }
 
                 // Symmetric 4x2 Grid (C1–C7 + Quick Guide Card)
@@ -122,43 +126,42 @@ struct CommandsView: View {
             .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 1))
 
             HStack {
-                Text("自动保存")
-                    .font(.system(size: 10))
-                    .foregroundStyle(DeckPalette.textTertiary)
                 Spacer()
-                Text("\(currentPrompt.count) 字符")
+                Text("\(currentPrompt.count) 字")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(DeckPalette.textTertiary)
             }
         }
         .padding(14)
-        .background(DeckPalette.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 1))
+        .background(
+            ZStack {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(DeckPalette.surface)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(DeckPalette.surfaceSheen(for: scheme))
+            }
+        )
+        .overlay(SpecularRimBorder(cornerRadius: 14, lineWidth: 0.9, emphasis: 1.0))
+        .shadow(color: DeckPalette.contactShadow(for: scheme).opacity(0.5), radius: 1, x: 0, y: 0.6)
         .shadow(color: DeckPalette.cardShadow(for: scheme), radius: scheme == .dark ? 8 : 5, x: 0, y: 2)
     }
 
     private var commandGuideCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(DeckPalette.accentSoft)
-                    Image(systemName: "keyboard.badge.ellipsis")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(DeckPalette.accent)
-                }
-                .frame(width: 28, height: 28)
-
-                Text("触发方式与安全边界")
-                    .font(.system(size: 13.5, weight: .semibold))
+                Image(systemName: "keyboard")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(DeckPalette.textSecondary)
+                Text("触发方式")
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(DeckPalette.textPrimary)
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                guideBullet(icon: "hand.tap", text: "在「控制台」底部 4×2 宏键区直接点击触发")
-                guideBullet(icon: "command", text: "开启全局快捷键后，按 ⌃⌥⌘ + Q/W/E/R/T/Y/U 呼出对应草稿")
-                guideBullet(icon: "keyboard", text: "连接 MADE90 时，可将 ACT06–ACT12 功能键映射至 C1–C7")
-                guideBullet(icon: "checkmark.shield", text: "所有触发方式均只生成确认草稿，绝不静默发送或自动审批")
+                guideBullet(icon: "hand.tap", text: "控制台底部宏键区与菜单栏指令抽屉")
+                guideBullet(icon: "command", text: "全局快捷键 ⌃⌥⌘ + Q–U 随时呼出草稿")
+                guideBullet(icon: "keyboard", text: "MADE90 实体功能键 ACT06–ACT12 映射")
+                guideBullet(icon: "checkmark.shield", text: "所有方式均只准备草稿，需确认后发送")
             }
 
             Spacer(minLength: 0)
@@ -167,11 +170,11 @@ struct CommandsView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(DeckPalette.surfaceRecessed.opacity(scheme == .dark ? 0.65 : 0.60))
+                .fill(DeckPalette.surfaceRecessed.opacity(scheme == .dark ? 0.58 : 0.55))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(DeckPalette.borderStrong, style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+                .strokeBorder(DeckPalette.border, style: StrokeStyle(lineWidth: 0.9, dash: [4, 3]))
         )
     }
 
@@ -179,7 +182,7 @@ struct CommandsView: View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: icon)
                 .font(.system(size: 11))
-                .foregroundStyle(DeckPalette.accent)
+                .foregroundStyle(DeckPalette.textTertiary)
                 .frame(width: 15)
                 .padding(.top, 2)
             Text(text)
@@ -485,14 +488,29 @@ struct SettingsWindowView: View {
             .padding(.horizontal, 9)
             .padding(.vertical, 7)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(
-                        selected
-                            ? (scheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.07))
-                            : (hovered ? (scheme == .dark ? Color.white.opacity(0.05) : Color.black.opacity(0.035)) : Color.clear)
-                    )
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                        .fill(
+                            selected
+                                ? (scheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.07))
+                                : (hovered ? (scheme == .dark ? Color.white.opacity(0.05) : Color.black.opacity(0.035)) : Color.clear)
+                        )
+                    if selected {
+                        RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: scheme == .dark
+                                        ? [Color.white.opacity(0.16), Color.white.opacity(0.04)]
+                                        : [Color.white.opacity(0.65), Color.black.opacity(0.06)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 0.75
+                            )
+                    }
+                }
             )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 8.5, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { isHovering in
@@ -918,13 +936,26 @@ struct SettingsWindowView: View {
             .padding(8)
             .frame(maxWidth: .infinity)
             .background(
-                RoundedRectangle(cornerRadius: 10.5, style: .continuous)
-                    .fill(selected ? DeckPalette.surfaceElevated : DeckPalette.surfaceRecessed.opacity(0.65))
+                ZStack {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(selected ? DeckPalette.surfaceElevated : DeckPalette.surfaceRecessed.opacity(0.62))
+                    if selected {
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(DeckPalette.surfaceSheen(for: scheme, elevated: true))
+                    }
+                }
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 10.5, style: .continuous)
-                    .strokeBorder(selected ? DeckPalette.accent : DeckPalette.border, lineWidth: selected ? 1.5 : 0.8)
+                Group {
+                    if selected {
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(DeckPalette.accent, lineWidth: 1.5)
+                    } else {
+                        SpecularRimBorder(cornerRadius: 11, lineWidth: 0.8, emphasis: 0.9)
+                    }
+                }
             )
+            .shadow(color: selected ? DeckPalette.accent.opacity(scheme == .dark ? 0.22 : 0.14) : .clear, radius: 7, x: 0, y: 2)
         }
         .buttonStyle(TactilePadStyle(scale: 0.98))
     }
@@ -1028,13 +1059,26 @@ struct SettingsWindowView: View {
             .padding(8.5)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(
-                RoundedRectangle(cornerRadius: 10.5, style: .continuous)
-                    .fill(selected ? DeckPalette.surfaceElevated : DeckPalette.surfaceRecessed.opacity(0.65))
+                ZStack {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(selected ? DeckPalette.surfaceElevated : DeckPalette.surfaceRecessed.opacity(0.62))
+                    if selected {
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(DeckPalette.surfaceSheen(for: scheme, elevated: true))
+                    }
+                }
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 10.5, style: .continuous)
-                    .strokeBorder(selected ? DeckPalette.accent : DeckPalette.border, lineWidth: selected ? 1.5 : 0.8)
+                Group {
+                    if selected {
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(DeckPalette.accent, lineWidth: 1.5)
+                    } else {
+                        SpecularRimBorder(cornerRadius: 11, lineWidth: 0.8, emphasis: 0.9)
+                    }
+                }
             )
+            .shadow(color: selected ? DeckPalette.accent.opacity(scheme == .dark ? 0.22 : 0.14) : .clear, radius: 7, x: 0, y: 2)
         }
         .buttonStyle(TactilePadStyle(scale: 0.98))
     }
@@ -1834,12 +1878,26 @@ struct SettingsWindowView: View {
                     }
                 }
             }
-            .padding(14)
-            .background(DeckPalette.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(highlightGlow(["perm-tcc-reset"]) == .clear ? DeckPalette.border : highlightGlow(["perm-tcc-reset"]), lineWidth: highlightGlow(["perm-tcc-reset"]) == .clear ? 1 : 2)
+            .padding(16)
+            .background(
+                ZStack {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(DeckPalette.surface)
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(DeckPalette.surfaceSheen(for: scheme))
+                }
             )
+            .overlay(
+                Group {
+                    if highlightGlow(["perm-tcc-reset"]) != .clear {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(highlightGlow(["perm-tcc-reset"]), lineWidth: 2)
+                    } else {
+                        SpecularRimBorder(cornerRadius: 14, lineWidth: 0.9, emphasis: 1.0)
+                    }
+                }
+            )
+            .shadow(color: DeckPalette.contactShadow(for: scheme).opacity(0.55), radius: 1, x: 0, y: 0.5)
             .shadow(color: DeckPalette.cardShadow(for: scheme), radius: scheme == .dark ? 8 : 5, x: 0, y: 2)
         }
     }
@@ -1862,84 +1920,105 @@ struct SettingsWindowView: View {
             : (req.needsAttention ? DeckPalette.signalAmber : DeckPalette.textTertiary.opacity(0.5))
         let statusColor: Color = req.needsAttention ? DeckPalette.signalAmber : DeckPalette.textSecondary
 
-        return HStack(alignment: .center, spacing: 11) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                    .fill(DeckPalette.surface)
-                Image(systemName: req.kind.icon)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(req.needsAttention ? DeckPalette.textPrimary : DeckPalette.textSecondary)
+        return HStack(spacing: 0) {
+            if req.needsAttention {
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(DeckPalette.signalAmber)
+                    .frame(width: 2.5)
+                    .padding(.vertical, 10)
+                    .padding(.leading, 9)
             }
-            .frame(width: 30, height: 30)
-            .overlay(
-                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                    .strokeBorder(DeckPalette.border, lineWidth: 0.75)
-            )
 
-            VStack(alignment: .leading, spacing: 2.5) {
-                HStack(spacing: 8) {
-                    Text(req.kind.title)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(DeckPalette.textPrimary)
+            HStack(alignment: .center, spacing: 11) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                        .fill(DeckPalette.surface)
+                    Image(systemName: req.kind.icon)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(req.needsAttention ? DeckPalette.textPrimary : DeckPalette.textSecondary)
+                }
+                .frame(width: 30, height: 30)
+                .overlay(SpecularRimBorder(cornerRadius: 7.5, lineWidth: 0.75, emphasis: 0.9))
 
-                    QuietStatusLabel(title: req.status.badgeTitle, dotColor: dotColor, textColor: statusColor)
+                VStack(alignment: .leading, spacing: 2.5) {
+                    HStack(spacing: 8) {
+                        Text(req.kind.title)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(DeckPalette.textPrimary)
+
+                        QuietStatusLabel(title: req.status.badgeTitle, dotColor: dotColor, textColor: statusColor)
+
+                        if req.needsAttention {
+                            Text("· \(req.reasonBadge)")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(DeckPalette.textTertiary)
+                                .lineLimit(1)
+                        }
+                    }
 
                     if req.needsAttention {
-                        Text("· \(req.reasonBadge)")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(DeckPalette.textTertiary)
-                            .lineLimit(1)
+                        Text(req.kind.scopeSummary)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(DeckPalette.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        if req.kind.requiresRestartAfterGrant {
+                            Text("勾选授权后需点击下方「安全重启」生效")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(DeckPalette.signalAmber)
+                        }
                     }
                 }
+
+                Spacer(minLength: 8)
 
                 if req.needsAttention {
-                    Text(req.kind.scopeSummary)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(DeckPalette.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    if req.kind.requiresRestartAfterGrant {
-                        Text("勾选授权后需点击下方「安全重启」生效")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(DeckPalette.signalAmber)
+                    Button {
+                        permissions.requestOrOpen(req.kind) {
+                            store.preferencesChanged?()
+                        }
+                    } label: {
+                        Text(req.primaryActionTitle)
                     }
+                    .buttonStyle(DeckProminentButtonStyle(tint: DeckPalette.accent, compact: true))
+                    .help(req.kind.settingsPathHint)
+                } else {
+                    Button {
+                        permissions.requestOrOpen(req.kind) {
+                            store.preferencesChanged?()
+                        }
+                    } label: {
+                        Text(req.status.isGranted ? "管理" : "前往设置")
+                    }
+                    .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                    .help("\(req.kind.scopeSummary)（\(req.kind.settingsPathHint)）")
                 }
             }
-
-            Spacer(minLength: 8)
-
-            if req.needsAttention {
-                Button {
-                    permissions.requestOrOpen(req.kind) {
-                        store.preferencesChanged?()
-                    }
-                } label: {
-                    Text(req.primaryActionTitle)
-                }
-                .buttonStyle(DeckProminentButtonStyle(tint: DeckPalette.accent, compact: true))
-                .help(req.kind.settingsPathHint)
-            } else {
-                Button {
-                    permissions.requestOrOpen(req.kind) {
-                        store.preferencesChanged?()
-                    }
-                } label: {
-                    Text(req.status.isGranted ? "管理" : "前往设置")
-                }
-                .buttonStyle(DeckSecondaryButtonStyle(compact: true))
-                .help("\(req.kind.scopeSummary)（\(req.kind.settingsPathHint)）")
-            }
+            .padding(.leading, req.needsAttention ? 9 : 12)
+            .padding(.trailing, 12)
+            .padding(.vertical, req.needsAttention ? 10.5 : 8.5)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, req.needsAttention ? 10.5 : 8.5)
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(req.needsAttention ? DeckPalette.surfaceElevated : DeckPalette.surfaceRecessed.opacity(0.55))
+            ZStack {
+                RoundedRectangle(cornerRadius: 10.5, style: .continuous)
+                    .fill(req.needsAttention ? DeckPalette.surfaceElevated : DeckPalette.surfaceRecessed.opacity(0.55))
+                if req.needsAttention {
+                    RoundedRectangle(cornerRadius: 10.5, style: .continuous)
+                        .fill(DeckPalette.surfaceSheen(for: scheme, elevated: true))
+                }
+            }
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(req.needsAttention ? DeckPalette.borderStrong : DeckPalette.border, lineWidth: 0.85)
+            Group {
+                if req.needsAttention {
+                    SpecularRimBorder(cornerRadius: 10.5, lineWidth: 0.9, emphasis: 1.1)
+                } else {
+                    RoundedRectangle(cornerRadius: 10.5, style: .continuous)
+                        .strokeBorder(DeckPalette.border, lineWidth: 0.75)
+                }
+            }
         )
+        .shadow(color: req.needsAttention ? DeckPalette.contactShadow(for: scheme).opacity(0.45) : .clear, radius: 1.5, x: 0, y: 1)
         .help(req.needsAttention ? "" : req.kind.scopeSummary)
     }
 }

@@ -273,14 +273,27 @@ struct MenuBarPopoverView: View {
         .background(
             ZStack {
                 StudioVisualEffectView(material: .popover, blendingMode: .behindWindow, state: .active)
-                (scheme == .dark ? Color(red: 0.11, green: 0.11, blue: 0.12).opacity(0.74) : Color(red: 0.97, green: 0.97, blue: 0.98).opacity(0.70))
+                (scheme == .dark ? Color(red: 0.11, green: 0.11, blue: 0.12).opacity(0.76) : Color(red: 0.965, green: 0.968, blue: 0.978).opacity(0.72))
+                LinearGradient(
+                    colors: scheme == .dark
+                        ? [Color.white.opacity(0.045), Color.clear, Color.black.opacity(0.10)]
+                        : [Color.white.opacity(0.55), Color.clear, Color.black.opacity(0.02)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
             }
         )
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .strokeBorder(
-                    scheme == .dark ? Color.white.opacity(0.13) : Color.black.opacity(0.10),
+                    LinearGradient(
+                        colors: scheme == .dark
+                            ? [Color.white.opacity(0.22), Color.white.opacity(0.08), Color.white.opacity(0.05)]
+                            : [Color.white.opacity(0.90), Color.black.opacity(0.08), Color.black.opacity(0.12)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
                     lineWidth: 1
                 )
         )
@@ -292,17 +305,10 @@ struct MenuBarPopoverView: View {
 
     private var headerSection: some View {
         let status = headerStatusSummary
-        return HStack(spacing: 9) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(scheme == .dark ? Color.white.opacity(0.09) : Color.black.opacity(0.07))
-                Image(systemName: "command")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(DeckPalette.textPrimary)
-            }
-            .frame(width: 25, height: 25)
+        return HStack(spacing: 10) {
+            BrandEmblem(size: 26)
 
-            VStack(alignment: .leading, spacing: 1) {
+            VStack(alignment: .leading, spacing: 1.5) {
                 HStack(spacing: 5.5) {
                     Text("AgentDeck")
                         .font(.system(size: 13.5, weight: .semibold))
@@ -350,7 +356,7 @@ struct MenuBarPopoverView: View {
         .padding(.vertical, 9.5)
     }
 
-    // MARK: - Ultra-Slim Ambient Optical Strip
+    // MARK: - Ultra-Slim Luminous Ambient Optical Strip
 
     private var ambientHairlineStrip: some View {
         Button(action: onOpenLighting) {
@@ -360,12 +366,13 @@ struct MenuBarPopoverView: View {
                 sessions: store.sessions,
                 followSlot: store.preferences.followSlot,
                 fallbackHex: store.frame.ambient,
-                height: 3.5,
-                showBezel: false
+                height: 4,
+                showBezel: false,
+                ambientGlow: true
             )
             .clipShape(Capsule())
             .padding(.horizontal, 14)
-            .padding(.bottom, 7)
+            .padding(.bottom, 8)
         }
         .buttonStyle(.plain)
         .help("点击打开 201-LED 灯光工作室")
@@ -926,7 +933,7 @@ struct MenuBarPopoverView: View {
             && savedLighting == store.preferences.lighting.normalized()
     }
 
-    /// Authentic macOS Control Center tile: neutral frosted container, unified System Blue circular badge when ON.
+    /// Authentic macOS Control Center tile: top-lit frosted glass container, unified System Blue luminous orb when ON.
     private func controlCenterModule(
         icon: String,
         title: String,
@@ -934,15 +941,42 @@ struct MenuBarPopoverView: View {
         active: Bool,
         hasChevron: Bool
     ) -> some View {
-        HStack(spacing: 7.5) {
+        HStack(spacing: 8) {
             ZStack {
                 Circle()
-                    .fill(active ? DeckPalette.accent : (scheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.08)))
+                    .fill(
+                        active
+                            ? LinearGradient(
+                                colors: [DeckPalette.accent, DeckPalette.accent.opacity(0.86)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                            : LinearGradient(
+                                colors: scheme == .dark
+                                    ? [Color.white.opacity(0.13), Color.white.opacity(0.08)]
+                                    : [Color.black.opacity(0.09), Color.black.opacity(0.06)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                    )
+                    .overlay(
+                        Circle()
+                            .strokeBorder(
+                                Color.white.opacity(active ? 0.28 : (scheme == .dark ? 0.10 : 0.45)),
+                                lineWidth: 0.7
+                            )
+                    )
+                    .shadow(
+                        color: active ? DeckPalette.accent.opacity(scheme == .dark ? 0.36 : 0.25) : .clear,
+                        radius: 4,
+                        x: 0,
+                        y: 1.5
+                    )
                 Image(systemName: icon)
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(active ? Color.white : DeckPalette.textSecondary)
             }
-            .frame(width: 23, height: 23)
+            .frame(width: 24, height: 24)
 
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 2) {
@@ -963,14 +997,19 @@ struct MenuBarPopoverView: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6.5)
+        .padding(.horizontal, 8.5)
+        .padding(.vertical, 7)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(neutralCardFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(DeckPalette.border, lineWidth: 0.7)
+        .background(
+            ZStack {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(neutralCardFill)
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(DeckPalette.surfaceSheen(for: scheme))
+            }
         )
+        .overlay(SpecularRimBorder(cornerRadius: 11, lineWidth: 0.75, emphasis: 0.95))
+        .shadow(color: DeckPalette.contactShadow(for: scheme).opacity(0.45), radius: 1.5, x: 0, y: 1)
     }
 
     // MARK: - Footer
@@ -1039,7 +1078,14 @@ struct MenuBarPopoverView: View {
                 }
             }
             .frame(width: 26, height: 26)
-            .background(active ? DeckPalette.accentSoft : neutralTrackFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .background(active ? DeckPalette.accentSoft : neutralTrackFill, in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                    .strokeBorder(
+                        active ? DeckPalette.accent.opacity(0.35) : Color.white.opacity(scheme == .dark ? 0.08 : 0.4),
+                        lineWidth: 0.7
+                    )
+            )
         }
         .buttonStyle(TactilePadStyle(scale: 0.94))
         .help(help)
@@ -1201,12 +1247,33 @@ private struct PopoverSessionRow: View {
                 .transition(.opacity)
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, isCompactQuietRow ? 6 : 7.5)
-        .background(rowBackground, in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+        .padding(.horizontal, 9)
+        .padding(.vertical, isCompactQuietRow ? 6 : 8)
+        .background(
+            ZStack {
+                RoundedRectangle(cornerRadius: 10.5, style: .continuous)
+                    .fill(rowBackground)
+                if emphasized || focused {
+                    RoundedRectangle(cornerRadius: 10.5, style: .continuous)
+                        .fill(DeckPalette.surfaceSheen(for: scheme, elevated: focused))
+                }
+            }
+        )
         .overlay(
-            RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                .strokeBorder(rowBorder, lineWidth: focused ? 1.15 : 0.7)
+            Group {
+                if focused {
+                    RoundedRectangle(cornerRadius: 10.5, style: .continuous)
+                        .strokeBorder(DeckPalette.accent.opacity(0.80), lineWidth: 1.2)
+                } else if emphasized {
+                    SpecularRimBorder(cornerRadius: 10.5, lineWidth: 0.8, emphasis: 1.0)
+                }
+            }
+        )
+        .shadow(
+            color: (emphasized || focused) ? DeckPalette.contactShadow(for: scheme).opacity(0.45) : .clear,
+            radius: focused ? 4 : 2,
+            x: 0,
+            y: 1
         )
         .onHover { hovered = $0 }
         .contextMenu {
@@ -1228,20 +1295,44 @@ private struct PopoverSessionRow: View {
             Text("A\(slotNumber)")
                 .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                 .foregroundStyle(focused ? .white : (emphasized ? DeckPalette.textPrimary : DeckPalette.textTertiary))
-                .frame(width: 24, height: 19)
+                .frame(width: 25, height: 20)
                 .background(
-                    focused
-                        ? DeckPalette.accent
-                        : (emphasized
-                            ? (scheme == .dark ? Color.white.opacity(0.09) : Color.black.opacity(0.06))
-                            : (scheme == .dark ? Color.white.opacity(0.045) : Color.black.opacity(0.035))),
-                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                            .fill(
+                                focused
+                                    ? DeckPalette.accent
+                                    : (emphasized
+                                        ? (scheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.06))
+                                        : (scheme == .dark ? Color.white.opacity(0.045) : Color.black.opacity(0.035)))
+                            )
+                        if emphasized || focused {
+                            RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                                .fill(
+                                    LinearGradient(
+                                        colors: [Color.white.opacity(focused ? 0.22 : (scheme == .dark ? 0.08 : 0.55)), Color.clear],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                        }
+                    }
                 )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                        .strokeBorder(
+                            focused
+                                ? Color.white.opacity(0.28)
+                                : (emphasized ? Color.white.opacity(scheme == .dark ? 0.14 : 0.5) : Color.clear),
+                            lineWidth: 0.7
+                        )
+                )
+                .shadow(color: emphasized || focused ? DeckPalette.contactShadow(for: scheme).opacity(0.45) : .clear, radius: 0.5, x: 0, y: 0.8)
         } else {
             Circle()
                 .fill(signalDotColor)
                 .frame(width: 6.5, height: 6.5)
-                .frame(width: 24)
+                .frame(width: 25)
         }
     }
 

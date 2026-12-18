@@ -118,37 +118,45 @@ struct LightingView: View {
                     localPreview: localPreview,
                     height: 36,
                     showFallbackLabel: true,
-                    showBezel: false
+                    showBezel: false,
+                    ambientGlow: true
                 )
 
                 HStack {
-                    Text("MELGEEK MADE90 · 201-LED (68 + 65 + 68) 顶部光学阵列")
+                    Text("MELGEEK MADE90 · 201-LED OPTICAL ARRAY")
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .tracking(0.6)
-                        .foregroundStyle(Color.white.opacity(0.45))
+                        .tracking(0.8)
+                        .foregroundStyle(Color.white.opacity(0.42))
                     Spacer()
-                    Text("整体亮度 \(Int((lighting.brightness * 100).rounded()))%")
+                    Text("亮度 \(Int((lighting.brightness * 100).rounded()))%")
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(Color.white.opacity(0.60))
+                        .foregroundStyle(Color.white.opacity(0.58))
                 }
             }
-            .padding(16)
+            .padding(18)
             .background(
                 ZStack {
                     DeckPalette.hardwareStage
                     LinearGradient(
-                        colors: [Color.white.opacity(0.05), .clear],
+                        colors: [Color.white.opacity(0.065), Color.clear, Color.black.opacity(0.24)],
                         startPoint: .top,
-                        endPoint: .center
+                        endPoint: .bottom
                     )
                 }
-                .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.11), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.22), Color.white.opacity(0.06)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 1
+                    )
             )
-            .shadow(color: Color.black.opacity(scheme == .dark ? 0.5 : 0.16), radius: 12, x: 0, y: 4)
+            .shadow(color: Color.black.opacity(scheme == .dark ? 0.55 : 0.20), radius: 14, x: 0, y: 5)
 
             // 3 Rich Scenario Preset Cards
             HStack(spacing: 10) {
@@ -220,14 +228,30 @@ struct LightingView: View {
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(isActive ? DeckPalette.accentSoft.opacity(scheme == .dark ? 0.75 : 0.65) : DeckPalette.surface)
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12.5, style: .continuous)
+                        .fill(isActive ? DeckPalette.surfaceElevated : DeckPalette.surface)
+                    RoundedRectangle(cornerRadius: 12.5, style: .continuous)
+                        .fill(DeckPalette.surfaceSheen(for: scheme, elevated: isActive))
+                }
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(isActive ? DeckPalette.accent : DeckPalette.border, lineWidth: isActive ? 1.5 : 1)
+                Group {
+                    if isActive {
+                        RoundedRectangle(cornerRadius: 12.5, style: .continuous)
+                            .strokeBorder(DeckPalette.accent, lineWidth: 1.5)
+                    } else {
+                        SpecularRimBorder(cornerRadius: 12.5, lineWidth: 0.9, emphasis: 1.0)
+                    }
+                }
             )
-            .shadow(color: DeckPalette.cardShadow(for: scheme), radius: isActive ? 6 : 3, x: 0, y: 1.5)
+            .shadow(color: DeckPalette.contactShadow(for: scheme).opacity(0.55), radius: 1, x: 0, y: 0.8)
+            .shadow(
+                color: isActive ? DeckPalette.accent.opacity(scheme == .dark ? 0.20 : 0.14) : DeckPalette.cardShadow(for: scheme),
+                radius: isActive ? 8 : 4,
+                x: 0,
+                y: 2
+            )
         }
         .buttonStyle(TactilePadStyle())
     }
@@ -247,24 +271,22 @@ struct LightingView: View {
             subtitle: store.ambientMessage,
             icon: "dial.medium.fill",
             trailing: {
-                HStack(spacing: 5) {
-                    let activeHardware = store.preferences.nativeAmbient && store.ambientLive.snapshot.hardwareActive
-                    Circle()
-                        .fill(activeHardware ? Color(deckHex: "22C55E") : DeckPalette.textTertiary.opacity(0.5))
-                        .frame(width: 6.5, height: 6.5)
-                    Text(store.preferences.nativeAmbient ? (activeHardware ? "0xFF60 已接管" : "等待键盘") : "硬件未启用")
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .foregroundStyle(DeckPalette.textSecondary)
-                }
+                let activeHardware = store.preferences.nativeAmbient && store.ambientLive.snapshot.hardwareActive
+                QuietStatusLabel(
+                    title: store.preferences.nativeAmbient ? (activeHardware ? "光幕已接管" : "等待键盘") : "未启用",
+                    dotColor: activeHardware ? DeckPalette.signalGreen : (store.preferences.nativeAmbient ? DeckPalette.signalAmber : DeckPalette.textTertiary.opacity(0.45)),
+                    textColor: DeckPalette.textSecondary
+                )
                 .padding(.horizontal, 9)
                 .padding(.vertical, 4)
                 .background(DeckPalette.surfaceRecessed, in: Capsule())
+                .overlay(Capsule().strokeBorder(DeckPalette.border, lineWidth: 0.75))
             }
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 StudioToggleRow(
-                    title: "启用 MADE90 顶部 201 颗氛围灯（0xFF60）",
-                    subtitle: "仅接管顶部光幕灯区，不影响按键背光与 Codex 六键；关闭或退出时自动交还原厂灯效。",
+                    title: "启用顶部 201 颗氛围光幕",
+                    subtitle: "仅接管顶部光学灯区，关闭或退出时自动交还原厂灯效",
                     isOn: Binding(
                         get: { store.preferences.nativeAmbient },
                         set: { store.edit(.nativeAmbient($0)) }
@@ -285,7 +307,7 @@ struct LightingView: View {
                             Text("全局状态动效（推荐）").tag(SessionBoard.dynamicAmbient)
                             Text("跟随当前选中槽位").tag(SessionBoard.followSelected)
                             ForEach(0..<SessionBoard.size, id: \.self) { i in Text("固定跟随 A\(i + 1)").tag(i) }
-                            Text("关闭（交还原生灯效）").tag(-1)
+                            Text("关闭（还原原厂）").tag(-1)
                         }
                         .labelsHidden()
                         .frame(width: 210)
@@ -302,7 +324,7 @@ struct LightingView: View {
                             ), in: 0.25...1.0, step: 0.05)
                             Image(systemName: "sun.max.fill")
                                 .font(.system(size: 12))
-                                .foregroundStyle(DeckPalette.accent)
+                                .foregroundStyle(DeckPalette.textSecondary)
                             Text("\(Int((lighting.brightness * 100).rounded()))%")
                                 .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(DeckPalette.textPrimary)
@@ -423,20 +445,33 @@ struct LightingView: View {
             VStack(spacing: 2) {
                 Text(title)
                     .font(.system(size: 12, weight: active ? .semibold : .medium))
-                    .foregroundStyle(active ? DeckPalette.accent : DeckPalette.textPrimary)
+                    .foregroundStyle(active ? DeckPalette.textPrimary : DeckPalette.textSecondary)
                 Text(detail)
                     .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(active ? DeckPalette.accent.opacity(0.8) : DeckPalette.textTertiary)
+                    .foregroundStyle(active ? DeckPalette.textSecondary : DeckPalette.textTertiary)
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 8)
             .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(active ? DeckPalette.accentSoft : DeckPalette.surfaceRecessed.opacity(0.7))
+                ZStack {
+                    RoundedRectangle(cornerRadius: 9.5, style: .continuous)
+                        .fill(active ? DeckPalette.surfaceElevated : DeckPalette.surfaceRecessed.opacity(0.65))
+                    if active {
+                        RoundedRectangle(cornerRadius: 9.5, style: .continuous)
+                            .fill(DeckPalette.surfaceSheen(for: scheme, elevated: true))
+                    }
+                }
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(active ? DeckPalette.accent : DeckPalette.border, lineWidth: active ? 1.25 : 1)
+                Group {
+                    if active {
+                        RoundedRectangle(cornerRadius: 9.5, style: .continuous)
+                            .strokeBorder(DeckPalette.accent, lineWidth: 1.35)
+                    } else {
+                        RoundedRectangle(cornerRadius: 9.5, style: .continuous)
+                            .strokeBorder(DeckPalette.border, lineWidth: 0.85)
+                    }
+                }
             )
         }
         .buttonStyle(TactilePadStyle(scale: 0.98))
@@ -653,10 +688,11 @@ private struct AmbientStateRuleCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                // Left Vertical LED Accent Bar
-                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                // Left Vertical LED Accent Bar with micro glow
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
                     .fill(accentBarColor)
-                    .frame(width: 4, height: 28)
+                    .frame(width: 3, height: 28)
+                    .shadow(color: rule.enabled && rule.style != .releaseNative ? accentBarColor.opacity(0.45) : .clear, radius: 3, x: 0, y: 0)
 
                 // Rank & Reorder controls
                 HStack(spacing: 4) {
@@ -870,12 +906,13 @@ private struct AmbientStateRuleCard: View {
         } label: {
             Text(label)
                 .font(.system(size: 10.5, weight: active ? .semibold : .medium))
-                .foregroundStyle(active ? DeckPalette.accent : DeckPalette.textSecondary)
+                .foregroundStyle(active ? DeckPalette.textPrimary : DeckPalette.textSecondary)
                 .frame(width: 28, height: 20)
                 .background(
-                    active ? DeckPalette.accentSoft : Color.clear,
+                    active ? DeckPalette.surfaceElevated : Color.clear,
                     in: RoundedRectangle(cornerRadius: 5.5, style: .continuous)
                 )
+                .shadow(color: active ? Color.black.opacity(scheme == .dark ? 0.25 : 0.08) : .clear, radius: 1, x: 0, y: 0.5)
         }
         .buttonStyle(.plain)
     }
@@ -999,15 +1036,27 @@ private struct AmbientLivePreviewHeader: View {
                         .font(.system(size: 11.5, weight: .semibold))
                 }
                 .foregroundStyle(.white)
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 10.5)
                 .padding(.vertical, 5.5)
                 .background(
-                    Color(red: 0.24, green: 0.50, blue: 0.98).opacity(canDemo ? 0.9 : 0.3),
-                    in: RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                            .fill(DeckPalette.accent.opacity(canDemo ? 1.0 : 0.35))
+                        if canDemo {
+                            RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                .fill(
+                                    LinearGradient(
+                                        colors: [Color.white.opacity(0.18), Color.clear],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                        }
+                    }
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8)
+                        .strokeBorder(Color.white.opacity(canDemo ? 0.28 : 0.10), lineWidth: 0.8)
                 )
             }
             .buttonStyle(TactilePadStyle(scale: 0.96))
@@ -1045,6 +1094,7 @@ struct AmbientLightBarView: View {
     var height: CGFloat = 22
     var showFallbackLabel: Bool = false
     var showBezel: Bool = true
+    var ambientGlow: Bool = false
 
     @StateObject private var fallbackSimulator = LocalAmbientPreviewModel()
 
@@ -1094,6 +1144,7 @@ struct AmbientLightBarView: View {
 
     private func opticalBar(rgb: [UInt8], overlayLabel: String?) -> some View {
         let uniform = Self.uniformColor(rgb)
+        let bloomColor = uniform ?? Self.averageColor(rgb)
         let inner = ZStack {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .fill(Color(red: 0.05, green: 0.06, blue: 0.09))
@@ -1116,10 +1167,10 @@ struct AmbientLightBarView: View {
                 .fill(
                     LinearGradient(
                         colors: [
-                            Color.white.opacity(0.28),
-                            Color.white.opacity(0.05),
+                            Color.white.opacity(0.32),
+                            Color.white.opacity(0.06),
                             Color.clear,
-                            Color.black.opacity(0.20)
+                            Color.black.opacity(0.22)
                         ],
                         startPoint: .top,
                         endPoint: .bottom
@@ -1127,7 +1178,14 @@ struct AmbientLightBarView: View {
                 )
 
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.8)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.30), Color.white.opacity(0.08)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.75
+                )
 
             if let overlayLabel, showFallbackLabel {
                 Text(overlayLabel)
@@ -1136,15 +1194,28 @@ struct AmbientLightBarView: View {
             }
         }
         .frame(height: height)
+        .shadow(
+            color: ambientGlow ? bloomColor.opacity(height > 18 ? 0.42 : 0.34) : .clear,
+            radius: height > 18 ? 14 : 6,
+            x: 0,
+            y: height > 18 ? 4 : 2
+        )
 
         return Group {
             if showBezel {
                 inner
-                    .padding(3.5)
-                    .background(DeckPalette.hardwareStage, in: RoundedRectangle(cornerRadius: cornerRadius + 3.5, style: .continuous))
+                    .padding(3)
+                    .background(DeckPalette.hardwareStage, in: RoundedRectangle(cornerRadius: cornerRadius + 3, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: cornerRadius + 3.5, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.8)
+                        RoundedRectangle(cornerRadius: cornerRadius + 3, style: .continuous)
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [Color.black.opacity(0.40), Color.white.opacity(0.14)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 0.85
+                            )
                     )
             } else {
                 inner
@@ -1226,6 +1297,24 @@ struct AmbientLightBarView: View {
             i += 3
         }
         return Color(red: Double(r) / 255.0, green: Double(g) / 255.0, blue: Double(b) / 255.0)
+    }
+
+    private static func averageColor(_ rgb: [UInt8]) -> Color {
+        guard rgb.count >= 3 else { return .clear }
+        let count = rgb.count / 3
+        var rSum = 0, gSum = 0, bSum = 0
+        var idx = 0
+        while idx + 2 < rgb.count {
+            rSum += Int(rgb[idx])
+            gSum += Int(rgb[idx + 1])
+            bSum += Int(rgb[idx + 2])
+            idx += 3
+        }
+        return Color(
+            red: Double(rSum) / (Double(count) * 255.0),
+            green: Double(gSum) / (Double(count) * 255.0),
+            blue: Double(bSum) / (Double(count) * 255.0)
+        )
     }
 
     private static func makeOpticalImage(rgb: [UInt8]) -> CGImage? {

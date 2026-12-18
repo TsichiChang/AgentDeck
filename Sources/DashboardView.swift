@@ -99,11 +99,16 @@ struct DashboardView: View {
                 }
                 .padding(.horizontal, 11)
                 .padding(.vertical, 6.5)
-                .background(DeckPalette.surfaceElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .strokeBorder(DeckPalette.borderStrong, lineWidth: 1)
+                .background(
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(DeckPalette.surfaceElevated)
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(DeckPalette.surfaceSheen(for: scheme, elevated: true))
+                    }
                 )
+                .overlay(SpecularRimBorder(cornerRadius: 9, lineWidth: 0.9, emphasis: 1.15))
+                .shadow(color: DeckPalette.contactShadow(for: scheme).opacity(0.5), radius: 1, x: 0, y: 0.8)
             }
             .menuStyle(.button)
             .buttonStyle(.plain)
@@ -170,7 +175,7 @@ struct DashboardView: View {
         return project.name
     }
 
-    // MARK: - SUPERDOCK Console Stage
+    // MARK: - Machined Concentric Console Stage
 
     private var superdockStage: some View {
         VStack(alignment: .leading, spacing: 11) {
@@ -181,8 +186,9 @@ struct DashboardView: View {
                     sessions: store.sessions,
                     followSlot: store.preferences.followSlot,
                     fallbackHex: store.frame.ambient,
-                    height: 8,
-                    showBezel: true
+                    height: 9,
+                    showBezel: true,
+                    ambientGlow: true
                 )
             }
 
@@ -221,14 +227,38 @@ struct DashboardView: View {
                 }
             }
         }
-        .padding(14)
+        .padding(12)
         .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(scheme == .dark ? DeckPalette.surfaceRecessed : DeckPalette.surfaceRecessed.opacity(0.68))
+            ZStack {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(scheme == .dark ? DeckPalette.surfaceRecessed : DeckPalette.surfaceRecessed.opacity(0.75))
+                // Subtle recessed tray inner top shadow
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color.black.opacity(scheme == .dark ? 0.24 : 0.045),
+                                Color.clear,
+                                Color.white.opacity(scheme == .dark ? 0.015 : 0.25)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+            }
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(DeckPalette.border, lineWidth: 1)
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: scheme == .dark
+                            ? [Color.black.opacity(0.32), Color.white.opacity(0.09)]
+                            : [Color.black.opacity(0.10), Color.white.opacity(0.80)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.95
+                )
         )
     }
 
@@ -331,8 +361,33 @@ struct DashboardView: View {
             .help("切换到新建 T3 会话模式 (⌘N)")
         }
         .padding(3)
-        .background(DeckPalette.surfaceRecessed, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 1))
+        .background(
+            ZStack {
+                RoundedRectangle(cornerRadius: 10.5, style: .continuous)
+                    .fill(DeckPalette.surfaceRecessed)
+                RoundedRectangle(cornerRadius: 10.5, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color.black.opacity(scheme == .dark ? 0.22 : 0.045), Color.clear],
+                            startPoint: .top,
+                            endPoint: .center
+                        )
+                    )
+            }
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10.5, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: scheme == .dark
+                            ? [Color.black.opacity(0.28), Color.white.opacity(0.09)]
+                            : [Color.black.opacity(0.09), Color.white.opacity(0.75)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.9
+                )
+        )
     }
 
     private func inspectorModePill(title: String, icon: String, active: Bool, action: @escaping () -> Void) -> some View {
@@ -346,15 +401,18 @@ struct DashboardView: View {
             .foregroundStyle(active ? DeckPalette.textPrimary : DeckPalette.textSecondary)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 6)
-            .background(
-                active ? DeckPalette.surfaceElevated : Color.clear,
-                in: RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                    .strokeBorder(active ? DeckPalette.borderStrong : .clear, lineWidth: 0.75)
-            )
-            .shadow(color: active ? Color.black.opacity(0.06) : .clear, radius: 2, x: 0, y: 1)
+            .background {
+                if active {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                            .fill(DeckPalette.surfaceElevated)
+                        RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                            .fill(DeckPalette.surfaceSheen(for: scheme, elevated: true))
+                    }
+                    .overlay(SpecularRimBorder(cornerRadius: 7.5, lineWidth: 0.85, emphasis: 1.2))
+                    .shadow(color: DeckPalette.contactShadow(for: scheme).opacity(0.55), radius: 1.2, x: 0, y: 1)
+                }
+            }
         }
         .buttonStyle(.plain)
     }
@@ -488,28 +546,43 @@ struct DashboardView: View {
     }
 
     private func inspectorCallout(icon: String, iconColor: Color, title: String, detail: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: icon)
-                .font(.system(size: 11.5))
-                .foregroundStyle(iconColor)
-                .padding(.top, 2)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(DeckPalette.textPrimary)
-                Text(detail)
-                    .font(.system(size: 11))
-                    .foregroundStyle(DeckPalette.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
+        HStack(spacing: 0) {
+            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                .fill(iconColor)
+                .frame(width: 2.5)
+                .padding(.vertical, 9)
+                .padding(.leading, 9)
+
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: icon)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(iconColor)
+                    .padding(.top, 2)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(DeckPalette.textPrimary)
+                    Text(detail)
+                        .font(.system(size: 11))
+                        .foregroundStyle(DeckPalette.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
+            .padding(.leading, 9)
+            .padding(.trailing, 11)
+            .padding(.vertical, 10)
         }
-        .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(DeckPalette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(DeckPalette.borderStrong, lineWidth: 0.85)
+        .background(
+            ZStack {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(DeckPalette.surface)
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(DeckPalette.surfaceSheen(for: scheme))
+            }
         )
+        .overlay(SpecularRimBorder(cornerRadius: 11, lineWidth: 0.85, emphasis: 1.05))
+        .shadow(color: DeckPalette.contactShadow(for: scheme).opacity(0.45), radius: 1.5, x: 0, y: 1)
     }
 
     private var newSessionCard: some View {
@@ -623,8 +696,33 @@ struct DashboardView: View {
                     .padding(6)
                     .frame(minHeight: 108, maxHeight: 150)
             }
-            .background(DeckPalette.inputWell, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(DeckPalette.borderStrong, lineWidth: 1))
+            .background(
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10.5, style: .continuous)
+                        .fill(DeckPalette.inputWell)
+                    RoundedRectangle(cornerRadius: 10.5, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [Color.black.opacity(scheme == .dark ? 0.22 : 0.035), Color.clear],
+                                startPoint: .top,
+                                endPoint: .center
+                            )
+                        )
+                }
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10.5, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: scheme == .dark
+                                ? [Color.black.opacity(0.32), Color.white.opacity(0.11)]
+                                : [Color.black.opacity(0.13), Color.black.opacity(0.06)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.95
+                    )
+            )
 
             Button {
                 if newMode, let project = store.allProjects.first(where: { $0.id == newProject }) {
@@ -842,22 +940,36 @@ private struct SlotPadCard: View {
                     }
                 }
 
-                // Bottom Recessed Hardware LED Bar (sole hardware keycap color line)
+                // Bottom Recessed Hardware LED Bar (sole hardware keycap color line with subtle optical glow)
                 Capsule()
                     .fill(statusBarFill)
                     .frame(height: 2.5)
-                    .opacity(session != nil ? 0.88 : 0.35)
+                    .opacity(session != nil ? 0.92 : 0.25)
+                    .shadow(
+                        color: session != nil ? statusBarFill.opacity(scheme == .dark ? 0.50 : 0.30) : .clear,
+                        radius: 3.5,
+                        x: 0,
+                        y: -1
+                    )
             }
-            .padding(10.5)
-            .frame(maxWidth: .infinity, minHeight: 124, alignment: .leading)
+            .padding(11.5)
+            .frame(maxWidth: .infinity, minHeight: 126, alignment: .leading)
             .background(cardBackground)
             .clipShape(RoundedRectangle(cornerRadius: 11.5, style: .continuous))
             .overlay(cardBorder)
             .shadow(
-                color: DeckPalette.cardShadow(for: scheme),
-                radius: selected ? 6 : (isHovered ? 4 : 2),
+                color: session != nil ? DeckPalette.contactShadow(for: scheme).opacity(0.65) : .clear,
+                radius: 1.2,
                 x: 0,
-                y: selected ? 2 : 1
+                y: 0.8
+            )
+            .shadow(
+                color: selected
+                    ? DeckPalette.accent.opacity(scheme == .dark ? 0.22 : 0.16)
+                    : (session != nil ? DeckPalette.cardShadow(for: scheme) : .clear),
+                radius: selected ? 9 : (isHovered ? 6 : 3),
+                x: 0,
+                y: selected ? 2.5 : 1.5
             )
         }
         .buttonStyle(TactilePadStyle())
@@ -869,9 +981,12 @@ private struct SlotPadCard: View {
     @ViewBuilder
     private var cardBackground: some View {
         if session != nil {
-            selected ? DeckPalette.surfaceElevated : DeckPalette.surface
+            ZStack {
+                selected ? DeckPalette.surfaceElevated : DeckPalette.surface
+                DeckPalette.surfaceSheen(for: scheme, elevated: selected || isHovered)
+            }
         } else {
-            DeckPalette.surface.opacity(scheme == .dark ? 0.50 : 0.65)
+            DeckPalette.surface.opacity(scheme == .dark ? 0.42 : 0.58)
         }
     }
 
@@ -881,14 +996,13 @@ private struct SlotPadCard: View {
             RoundedRectangle(cornerRadius: 11.5, style: .continuous)
                 .strokeBorder(
                     isHovered ? DeckPalette.borderStrong : DeckPalette.border,
-                    style: StrokeStyle(lineWidth: 1, dash: [4, 3])
+                    style: StrokeStyle(lineWidth: 0.9, dash: [4, 3])
                 )
-        } else {
+        } else if selected {
             RoundedRectangle(cornerRadius: 11.5, style: .continuous)
-                .strokeBorder(
-                    selected ? DeckPalette.accent : (isHovered ? DeckPalette.borderStrong : DeckPalette.border),
-                    lineWidth: selected ? 1.5 : 0.9
-                )
+                .strokeBorder(DeckPalette.accent, lineWidth: 1.5)
+        } else {
+            SpecularRimBorder(cornerRadius: 11.5, lineWidth: 0.9, emphasis: isHovered ? 1.35 : 1.0)
         }
     }
 }
@@ -929,23 +1043,36 @@ private struct CommandMacroPad: View {
                     .foregroundStyle(disabled ? DeckPalette.textTertiary : DeckPalette.textPrimary)
                     .lineLimit(1)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 9)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 9.5)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 10.5, style: .continuous)
-                    .fill(isHovered && !disabled ? DeckPalette.surfaceElevated : DeckPalette.surface)
+                ZStack {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(isHovered && !disabled ? DeckPalette.surfaceElevated : DeckPalette.surface)
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(DeckPalette.surfaceSheen(for: scheme, elevated: isHovered && !disabled))
+                }
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 10.5, style: .continuous)
-                    .strokeBorder(
-                        isHovered && !disabled ? DeckPalette.accent.opacity(0.45) : DeckPalette.border,
-                        lineWidth: 1
-                    )
+                Group {
+                    if isHovered && !disabled {
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(DeckPalette.accent.opacity(0.55), lineWidth: 1.05)
+                    } else {
+                        SpecularRimBorder(cornerRadius: 11, lineWidth: 0.9, emphasis: 1.0)
+                    }
+                }
+            )
+            .shadow(
+                color: disabled ? .clear : DeckPalette.contactShadow(for: scheme).opacity(0.55),
+                radius: 1,
+                x: 0,
+                y: 0.8
             )
             .shadow(
                 color: disabled ? .clear : DeckPalette.cardShadow(for: scheme),
-                radius: isHovered ? 5 : 2.5,
+                radius: isHovered ? 6 : 3,
                 x: 0,
                 y: 1.5
             )

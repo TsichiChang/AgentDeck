@@ -263,7 +263,119 @@ enum DeckPalette {
     static let hardwareKeyDish = Color(red: 0.165, green: 0.172, blue: 0.188)
 
     static func cardShadow(for scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color.black.opacity(0.28) : Color.black.opacity(0.045)
+        scheme == .dark ? Color.black.opacity(0.32) : Color.black.opacity(0.055)
+    }
+
+    static func contactShadow(for scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.black.opacity(0.42) : Color.black.opacity(0.07)
+    }
+
+    /// Overhead-lit directional rim stroke (Linear / Things 3 / Apple Control Center craft).
+    static func specularStroke(for scheme: ColorScheme, emphasis: Double = 1.0) -> LinearGradient {
+        if scheme == .dark {
+            return LinearGradient(
+                colors: [
+                    Color.white.opacity(min(0.28, 0.14 * emphasis)),
+                    Color.white.opacity(min(0.14, 0.065 * emphasis)),
+                    Color.white.opacity(min(0.10, 0.045 * emphasis))
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        } else {
+            return LinearGradient(
+                colors: [
+                    Color.black.opacity(min(0.14, 0.065 * emphasis)),
+                    Color.black.opacity(min(0.16, 0.085 * emphasis)),
+                    Color.black.opacity(min(0.20, 0.115 * emphasis))
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        }
+    }
+
+    /// Subtle overhead surface luminance wash giving elevated cards physical mass.
+    static func surfaceSheen(for scheme: ColorScheme, elevated: Bool = false) -> LinearGradient {
+        if scheme == .dark {
+            return LinearGradient(
+                colors: [
+                    Color.white.opacity(elevated ? 0.055 : 0.032),
+                    Color.clear,
+                    Color.black.opacity(elevated ? 0.06 : 0.04)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        } else {
+            return LinearGradient(
+                colors: [
+                    Color.white.opacity(elevated ? 0.70 : 0.45),
+                    Color.clear,
+                    Color.black.opacity(elevated ? 0.018 : 0.012)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        }
+    }
+}
+
+/// Directional overhead-lit specular border overlay for cards, panels, and tactile controls.
+struct SpecularRimBorder: View {
+    @Environment(\.colorScheme) private var scheme
+    var cornerRadius: CGFloat = 14
+    var lineWidth: CGFloat = 1
+    var emphasis: Double = 1.0
+
+    var body: some View {
+        ZStack {
+            if scheme == .light {
+                // Crisp subtle white inner top rim on light cards (Things 3 / Apple craft)
+                RoundedRectangle(cornerRadius: max(0, cornerRadius - 0.5), style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.85), Color.clear],
+                            startPoint: .top,
+                            endPoint: .center
+                        ),
+                        lineWidth: 0.8
+                    )
+                    .padding(0.5)
+            }
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .strokeBorder(DeckPalette.specularStroke(for: scheme, emphasis: emphasis), lineWidth: lineWidth)
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+/// Shared precision-machined AgentDeck brand emblem squircle.
+struct BrandEmblem: View {
+    @Environment(\.colorScheme) private var scheme
+    var size: CGFloat = 26
+
+    private var radius: CGFloat { (size * 0.29).rounded() }
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: scheme == .dark
+                            ? [Color(red: 0.22, green: 0.225, blue: 0.245), Color(red: 0.145, green: 0.15, blue: 0.165)]
+                            : [Color.white, Color(red: 0.92, green: 0.93, blue: 0.95)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+            Image(systemName: "command")
+                .font(.system(size: size * 0.46, weight: .semibold))
+                .foregroundStyle(DeckPalette.textPrimary)
+        }
+        .frame(width: size, height: size)
+        .overlay(SpecularRimBorder(cornerRadius: radius, lineWidth: 0.85, emphasis: 1.25))
+        .shadow(color: DeckPalette.contactShadow(for: scheme), radius: 1.5, x: 0, y: 1)
     }
 }
 
@@ -376,14 +488,16 @@ struct StudioSectionCard<Trailing: View, Content: View>: View {
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(DeckPalette.surface)
+            ZStack {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(DeckPalette.surface)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(DeckPalette.surfaceSheen(for: scheme))
+            }
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(DeckPalette.border, lineWidth: 0.9)
-        )
-        .shadow(color: DeckPalette.cardShadow(for: scheme), radius: scheme == .dark ? 6 : 3, x: 0, y: 1)
+        .overlay(SpecularRimBorder(cornerRadius: 14, lineWidth: 0.9, emphasis: 1.0))
+        .shadow(color: DeckPalette.contactShadow(for: scheme).opacity(0.55), radius: 1, x: 0, y: 0.5)
+        .shadow(color: DeckPalette.cardShadow(for: scheme), radius: scheme == .dark ? 8 : 5, x: 0, y: 2)
     }
 }
 
@@ -546,7 +660,7 @@ struct StatusLEDOrb: View {
     }
 }
 
-/// Miniature tactile hardware keycap legend pill (e.g. A1, C1, ⌘1, ⌃⌥⌘Q).
+/// Miniature sculpted hardware keycap legend pill (e.g. A1, C1, ⌘1, ⌃⌥⌘Q).
 struct KeycapBadge: View {
     @Environment(\.colorScheme) private var scheme
     let text: String
@@ -561,33 +675,66 @@ struct KeycapBadge: View {
             .foregroundStyle(foreground)
             .padding(.horizontal, 6.5)
             .padding(.vertical, 3)
-            .background(background, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .background(
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(background)
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(highlighted ? 0.18 : (scheme == .dark || darkSurface ? 0.08 : 0.70)),
+                                    Color.clear,
+                                    Color.black.opacity(highlighted ? 0.12 : (scheme == .dark || darkSurface ? 0.16 : 0.04))
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                }
+            )
             .overlay(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(border, lineWidth: 1)
+                    .strokeBorder(borderGradient, lineWidth: 0.85)
             )
             .shadow(
-                color: darkSurface ? .black.opacity(0.45) : Color.black.opacity(scheme == .dark ? 0.35 : 0.07),
-                radius: 0.5, x: 0, y: 1
+                color: darkSurface ? .black.opacity(0.55) : Color.black.opacity(scheme == .dark ? 0.42 : 0.09),
+                radius: 0.5, x: 0, y: 1.2
             )
     }
 
     private var foreground: Color {
         if highlighted { return .white }
-        if darkSurface { return Color.white.opacity(0.88) }
+        if darkSurface { return Color.white.opacity(0.90) }
         return DeckPalette.textPrimary
     }
 
     private var background: Color {
         if highlighted { return accent }
-        if darkSurface { return Color.white.opacity(0.10) }
-        return scheme == .dark ? Color.white.opacity(0.08) : Color(red: 0.94, green: 0.95, blue: 0.97)
+        if darkSurface { return Color(red: 0.19, green: 0.20, blue: 0.22) }
+        return scheme == .dark ? Color(red: 0.20, green: 0.205, blue: 0.225) : Color(red: 0.945, green: 0.95, blue: 0.965)
     }
 
-    private var border: Color {
-        if highlighted { return Color.white.opacity(0.22) }
-        if darkSurface { return Color.white.opacity(0.16) }
-        return scheme == .dark ? Color.white.opacity(0.14) : Color(red: 0.10, green: 0.14, blue: 0.22).opacity(0.12)
+    private var borderGradient: LinearGradient {
+        if highlighted {
+            return LinearGradient(
+                colors: [Color.white.opacity(0.34), Color.white.opacity(0.08)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        }
+        if darkSurface || scheme == .dark {
+            return LinearGradient(
+                colors: [Color.white.opacity(0.20), Color.white.opacity(0.05)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        }
+        return LinearGradient(
+            colors: [Color.black.opacity(0.08), Color.black.opacity(0.16)],
+            startPoint: .top,
+            endPoint: .bottom
+        )
     }
 }
 
@@ -661,7 +808,7 @@ struct TactilePadStyle: ButtonStyle {
     }
 }
 
-/// Crisp, high-contrast primary action button that remains unmistakable even in inactive windows.
+/// Crisp, top-lit macOS primary action button that stays unmistakable in active & inactive windows.
 struct DeckProminentButtonStyle: ButtonStyle {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.isEnabled) private var isEnabled
@@ -670,39 +817,68 @@ struct DeckProminentButtonStyle: ButtonStyle {
     var compact: Bool = false
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
+        let radius: CGFloat = compact ? 7.5 : 8.5
+        return configuration.label
             .font(.system(size: compact ? 12 : 13, weight: .semibold))
             .foregroundStyle(isEnabled ? Color.white : DeckPalette.textTertiary)
-            .padding(.horizontal, compact ? 11 : 14)
+            .padding(.horizontal, compact ? 11.5 : 14)
             .padding(.vertical, compact ? 6 : 8)
             .frame(maxWidth: fullWidth ? .infinity : nil)
             .background(
-                RoundedRectangle(cornerRadius: compact ? 7.5 : 8.5, style: .continuous)
-                    .fill(
-                        isEnabled
-                            ? tint
-                            : (scheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.06))
-                    )
+                ZStack {
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .fill(
+                            isEnabled
+                                ? tint
+                                : (scheme == .dark ? Color.white.opacity(0.075) : Color.black.opacity(0.055))
+                        )
+                    if isEnabled {
+                        RoundedRectangle(cornerRadius: radius, style: .continuous)
+                            .fill(
+                                LinearGradient(
+                                    colors: [
+                                        Color.white.opacity(configuration.isPressed ? 0.04 : 0.17),
+                                        Color.clear,
+                                        Color.black.opacity(0.10)
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                    }
+                }
             )
             .overlay(
-                RoundedRectangle(cornerRadius: compact ? 7.5 : 8.5, style: .continuous)
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
                     .strokeBorder(
-                        isEnabled ? Color.white.opacity(0.16) : DeckPalette.border,
-                        lineWidth: 0.75
+                        isEnabled
+                            ? LinearGradient(
+                                colors: [Color.white.opacity(0.32), Color.white.opacity(0.06)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                            : DeckPalette.specularStroke(for: scheme, emphasis: 0.8),
+                        lineWidth: 0.85
                     )
             )
             .shadow(
-                color: isEnabled ? Color.black.opacity(configuration.isPressed ? 0.08 : 0.14) : .clear,
-                radius: configuration.isPressed ? 1 : 2.5,
+                color: isEnabled ? Color.black.opacity(configuration.isPressed ? 0.08 : 0.18) : .clear,
+                radius: configuration.isPressed ? 1 : 2,
                 x: 0,
                 y: 1
             )
-            .scaleEffect(configuration.isPressed ? 0.98 : 1.0)
+            .shadow(
+                color: isEnabled && !configuration.isPressed ? tint.opacity(scheme == .dark ? 0.24 : 0.20) : .clear,
+                radius: 6,
+                x: 0,
+                y: 2.5
+            )
+            .scaleEffect(configuration.isPressed ? 0.982 : 1.0)
             .animation(.spring(response: 0.18, dampingFraction: 0.78), value: configuration.isPressed)
     }
 }
 
-/// Crisp secondary button with subtle surface elevation and clean hover feedback.
+/// Tactile machined secondary button with top specular edge and subtle contact shadow.
 struct DeckSecondaryButtonStyle: ButtonStyle {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.isEnabled) private var isEnabled
@@ -710,28 +886,44 @@ struct DeckSecondaryButtonStyle: ButtonStyle {
     var destructive: Bool = false
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
+        let radius: CGFloat = compact ? 7.5 : 8.5
+        return configuration.label
             .font(.system(size: compact ? 11.5 : 12.5, weight: .medium))
             .foregroundStyle(
                 !isEnabled
                     ? DeckPalette.textTertiary
-                    : (destructive ? Color.red : DeckPalette.textPrimary)
+                    : (destructive ? DeckPalette.signalRed : DeckPalette.textPrimary)
             )
             .padding(.horizontal, compact ? 10 : 12)
             .padding(.vertical, compact ? 5.5 : 7)
             .background(
-                RoundedRectangle(cornerRadius: compact ? 7.5 : 8.5, style: .continuous)
-                    .fill(configuration.isPressed ? DeckPalette.surfaceRecessed : DeckPalette.surfaceElevated)
+                ZStack {
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .fill(configuration.isPressed ? DeckPalette.surfaceRecessed : DeckPalette.surfaceElevated)
+                    if !configuration.isPressed {
+                        RoundedRectangle(cornerRadius: radius, style: .continuous)
+                            .fill(DeckPalette.surfaceSheen(for: scheme, elevated: true))
+                    }
+                }
             )
             .overlay(
-                RoundedRectangle(cornerRadius: compact ? 7.5 : 8.5, style: .continuous)
-                    .strokeBorder(
-                        destructive ? Color.red.opacity(0.28) : DeckPalette.borderStrong,
-                        lineWidth: 1
-                    )
+                Group {
+                    if destructive {
+                        RoundedRectangle(cornerRadius: radius, style: .continuous)
+                            .strokeBorder(DeckPalette.signalRed.opacity(0.32), lineWidth: 0.9)
+                    } else {
+                        SpecularRimBorder(cornerRadius: radius, lineWidth: 0.9, emphasis: 1.15)
+                    }
+                }
             )
-            .opacity(isEnabled ? 1 : 0.58)
-            .scaleEffect(configuration.isPressed ? 0.98 : 1.0)
+            .shadow(
+                color: isEnabled && !configuration.isPressed ? DeckPalette.contactShadow(for: scheme).opacity(0.65) : .clear,
+                radius: 1.2,
+                x: 0,
+                y: 1
+            )
+            .opacity(isEnabled ? 1 : 0.56)
+            .scaleEffect(configuration.isPressed ? 0.982 : 1.0)
             .animation(.spring(response: 0.18, dampingFraction: 0.78), value: configuration.isPressed)
     }
 }
@@ -768,20 +960,41 @@ struct StudioSwitch: View {
                     .fill(
                         isOn
                             ? tint
-                            : (scheme == .dark ? Color.white.opacity(0.14) : Color(red: 0.80, green: 0.83, blue: 0.89))
+                            : (scheme == .dark ? Color.white.opacity(0.14) : Color(red: 0.80, green: 0.82, blue: 0.86))
+                    )
+                    .overlay(
+                        Capsule()
+                            .fill(
+                                LinearGradient(
+                                    colors: [
+                                        Color.black.opacity(isOn ? 0.08 : 0.10),
+                                        Color.clear,
+                                        Color.white.opacity(isOn ? 0.08 : 0.04)
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
                     )
                     .overlay(
                         Capsule()
                             .strokeBorder(
-                                isOn ? Color.white.opacity(0.18) : DeckPalette.border,
+                                isOn ? Color.white.opacity(0.20) : DeckPalette.border,
                                 lineWidth: 0.75
                             )
                     )
 
                 Circle()
-                    .fill(Color.white)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color.white, Color(red: 0.94, green: 0.95, blue: 0.97)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
                     .frame(width: knobSize, height: knobSize)
-                    .shadow(color: Color.black.opacity(0.22), radius: 1.5, x: 0, y: 1)
+                    .overlay(Circle().strokeBorder(Color.black.opacity(0.08), lineWidth: 0.5))
+                    .shadow(color: Color.black.opacity(0.26), radius: 1.8, x: 0, y: 1)
                     .padding(2)
             }
             .frame(width: width, height: height)
