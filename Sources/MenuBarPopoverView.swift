@@ -71,30 +71,33 @@ final class PopoverInteractionModel: ObservableObject {
         return false
     }
 
-    func matchesProject(_ session: DeckSession) -> Bool {
-        guard let selectedProjectID else { return true }
-        return session.project.id == selectedProjectID
+    func effectiveProjectID(in store: DeckStore) -> UUID? {
+        guard let selectedProjectID else { return nil }
+        return store.allProjects.contains(where: { $0.id == selectedProjectID }) ? selectedProjectID : nil
     }
 
-    func attentionSessions(in store: DeckStore) -> [DeckSession] {
-        guard filter != .running else { return [] }
-        return store.attentionSessions.filter { matchesProject($0) }
-    }
-
-    func secondarySessions(in store: DeckStore) -> [DeckSession] {
-        let attentionIDs = Set(attentionSessions(in: store).map(\.id))
+    func partitionSessions(in store: DeckStore) -> (attention: [DeckSession], secondary: [DeckSession]) {
+        let activeProjectID = effectiveProjectID(in: store)
+        func matches(_ session: DeckSession) -> Bool {
+            activeProjectID == nil || session.project.id == activeProjectID
+        }
+        let attention: [DeckSession] = filter == .running ? [] : store.attentionSessions.filter(matches)
+        let secondary: [DeckSession]
         switch filter {
         case .attention:
-            return []
+            secondary = []
         case .running:
-            return store.sessions.filter { !$0.stale && $0.state == .running && matchesProject($0) }
+            secondary = store.sessions.filter { !$0.stale && $0.state == .running && matches($0) }
         case .all:
-            return store.slots.compactMap { $0 }.filter { !attentionIDs.contains($0.id) && matchesProject($0) }
+            let attentionIDs = Set(attention.map(\.id))
+            secondary = store.slots.compactMap { $0 }.filter { !attentionIDs.contains($0.id) && matches($0) }
         }
+        return (attention, secondary)
     }
 
     func visibleSessions(in store: DeckStore) -> [DeckSession] {
-        attentionSessions(in: store) + secondarySessions(in: store)
+        let parts = partitionSessions(in: store)
+        return parts.attention + parts.secondary
     }
 
     func moveFocus(by delta: Int, store: DeckStore) {
@@ -134,6 +137,7 @@ struct MenuBarPopoverView: View {
     let onPrepareCommand: (DeckSession, String) -> Void
     let onOpenSettings: (SettingsPane) -> Void
     let onOpenLighting: () -> Void
+    let onDismissIfUnpinned: () -> Void
     let onQuit: () -> Void
 
     private var appearance: DeckAppearance {
@@ -150,26 +154,18 @@ struct MenuBarPopoverView: View {
         missingPermissions.count
     }
 
-    private var attentionSessions: [DeckSession] {
-        interaction.attentionSessions(in: store)
-    }
-
-    private var secondarySessions: [DeckSession] {
-        interaction.secondarySessions(in: store)
-    }
-
     private struct BoundEmptySlot: Identifiable {
         let index: Int
         let project: DeckProject
         var id: String { "bound-empty-\(index)" }
     }
 
-    private var boundEmptySlots: [BoundEmptySlot] {
+    private func boundEmptySlots(slots: [DeckSession?], activeProjectID: UUID?) -> [BoundEmptySlot] {
         guard interaction.filter == .all, store.page == 0 else { return [] }
         var out: [BoundEmptySlot] = []
         for index in 0..<SessionBoard.size {
-            if store.slots[index] == nil, let bound = store.preferences.slotProject(at: index) {
-                if interaction.selectedProjectID == nil || interaction.selectedProjectID == bound.id {
+            if slots[index] == nil, let bound = store.preferences.slotProject(at: index) {
+                if activeProjectID == nil || activeProjectID == bound.id {
                     out.append(BoundEmptySlot(index: index, project: bound))
                 }
             }
@@ -177,13 +173,8 @@ struct MenuBarPopoverView: View {
         return out
     }
 
-    private func slotNumber(for sessionID: String) -> Int? {
-        guard let idx = store.slots.firstIndex(where: { $0?.id == sessionID }) else { return nil }
-        return idx + 1
-    }
-
     private var activeProjectName: String {
-        guard let id = interaction.selectedProjectID,
+        guard let id = interaction.effectiveProjectID(in: store),
               let project = store.allProjects.first(where: { $0.id == id }) else {
             return "全部工程"
         }
@@ -299,6 +290,12 @@ struct MenuBarPopoverView: View {
         )
         .environment(\.deckWindowVisible, visibility.isVisible)
         .preferredColorScheme(appearance.colorScheme)
+        .onChange(of: store.allProjects) { _, projects in
+            if let selected = interaction.selectedProjectID,
+               !projects.contains(where: { $0.id == selected }) {
+                interaction.selectedProjectID = nil
+            }
+        }
     }
 
     // MARK: - Header (Single-Focus Contextual Summary)
@@ -596,39 +593,50 @@ struct MenuBarPopoverView: View {
     // MARK: - Progressive Two-Tier Session List
 
     private var sessionListSection: some View {
-        let hasAnyVisible = !attentionSessions.isEmpty || !secondarySessions.isEmpty || !boundEmptySlots.isEmpty
+        let activeProjectID = interaction.effectiveProjectID(in: store)
+        let currentSlots = store.slots
+        var slotNumbers: [String: Int] = [:]
+        slotNumbers.reserveCapacity(SessionBoard.size)
+        for (index, slot) in currentSlots.enumerated() {
+            if let id = slot?.id { slotNumbers[id] = index + 1 }
+        }
+        let partitioned = interaction.partitionSessions(in: store)
+        let attention = partitioned.attention
+        let secondary = partitioned.secondary
+        let emptyBound = boundEmptySlots(slots: currentSlots, activeProjectID: activeProjectID)
+        let hasAnyVisible = !attention.isEmpty || !secondary.isEmpty || !emptyBound.isEmpty
         let showContextualBar = interaction.focusedSessionID != nil
             || interaction.filter != .all
-            || interaction.selectedProjectID != nil
+            || activeProjectID != nil
 
         return VStack(spacing: 0) {
-            if store.sessions.isEmpty && boundEmptySlots.isEmpty {
+            if store.sessions.isEmpty && emptyBound.isEmpty {
                 emptyPopoverState
             } else if !hasAnyVisible {
                 filteredEmptyState
             } else {
                 ScrollView(.vertical, showsIndicators: true) {
                     VStack(alignment: .leading, spacing: 9) {
-                        if !attentionSessions.isEmpty {
+                        if !attention.isEmpty {
                             VStack(alignment: .leading, spacing: 4) {
-                                sectionCaption(title: "需要处理", count: attentionSessions.count)
+                                sectionCaption(title: "需要处理", count: attention.count)
                                 VStack(spacing: 4) {
-                                    ForEach(attentionSessions) { session in
-                                        sessionItemWithDrawer(session: session, emphasized: true)
+                                    ForEach(attention) { session in
+                                        sessionItemWithDrawer(session: session, slotNumber: slotNumbers[session.id], emphasized: true)
                                     }
                                 }
                             }
                         }
 
-                        if !secondarySessions.isEmpty || !boundEmptySlots.isEmpty {
+                        if !secondary.isEmpty || !emptyBound.isEmpty {
                             VStack(alignment: .leading, spacing: 3) {
-                                if !attentionSessions.isEmpty || store.pageCount > 1 || interaction.filter == .running {
+                                if !attention.isEmpty || store.pageCount > 1 || interaction.filter == .running {
                                     HStack {
                                         sectionCaption(
                                             title: interaction.filter == .running
                                                 ? "工作中"
-                                                : (attentionSessions.isEmpty ? "会话" : "其他"),
-                                            count: secondarySessions.count + boundEmptySlots.count
+                                                : (attention.isEmpty ? "会话" : "其他"),
+                                            count: secondary.count + emptyBound.count
                                         )
                                         if store.pageCount > 1 && store.allProjects.count > 1 && interaction.filter == .all {
                                             pageControlPill
@@ -636,14 +644,17 @@ struct MenuBarPopoverView: View {
                                     }
                                 }
                                 VStack(spacing: 2) {
-                                    ForEach(secondarySessions) { session in
-                                        sessionItemWithDrawer(session: session, emphasized: false)
+                                    ForEach(secondary) { session in
+                                        sessionItemWithDrawer(session: session, slotNumber: slotNumbers[session.id], emphasized: false)
                                     }
-                                    ForEach(boundEmptySlots) { slot in
+                                    ForEach(emptyBound) { slot in
                                         PopoverBoundEmptySlotRow(
                                             slotNumber: slot.index + 1,
                                             project: slot.project,
-                                            onActivate: { store.activateSlot(slot.index) }
+                                            onActivate: {
+                                                store.activateSlot(slot.index)
+                                                onDismissIfUnpinned()
+                                            }
                                         )
                                     }
                                 }
@@ -667,7 +678,7 @@ struct MenuBarPopoverView: View {
                                 .foregroundStyle(DeckPalette.textTertiary)
                         }
                         Spacer()
-                        if interaction.filter != .all || interaction.selectedProjectID != nil {
+                        if interaction.filter != .all || activeProjectID != nil {
                             Button("重置筛选") {
                                 withAnimation(.easeInOut(duration: 0.14)) {
                                     interaction.filter = .all
@@ -686,8 +697,7 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    private func sessionItemWithDrawer(session: DeckSession, emphasized: Bool) -> some View {
-        let slotNum = slotNumber(for: session.id)
+    private func sessionItemWithDrawer(session: DeckSession, slotNumber slotNum: Int?, emphasized: Bool) -> some View {
         let isFocused = interaction.focusedSessionID == session.id
         let isExpanded = interaction.quickCommandSessionID == session.id
         let isPinnedFav = store.preferences.favorites.contains(session.id) || session.thread.pinned == true
@@ -707,6 +717,7 @@ struct MenuBarPopoverView: View {
                     } else {
                         store.openSession(session)
                     }
+                    onDismissIfUnpinned()
                 },
                 onToggleQuickCommands: {
                     withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
@@ -1331,12 +1342,6 @@ private struct PopoverSessionRow: View {
         if emphasized {
             return scheme == .dark ? Color.white.opacity(0.05) : Color.white.opacity(0.78)
         }
-        return Color.clear
-    }
-
-    private var rowBorder: Color {
-        if focused { return DeckPalette.accent.opacity(0.78) }
-        if emphasized { return DeckPalette.border.opacity(0.9) }
         return Color.clear
     }
 }

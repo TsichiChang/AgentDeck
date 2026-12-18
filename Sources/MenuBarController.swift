@@ -179,6 +179,8 @@ final class MenuBarController: NSObject {
     private var localEventMonitor: Any?
     private var workspaceObserver: NSObjectProtocol?
     private var panelOpenDate: Date = .distantPast
+    private var panelAnimationToken = 0
+    var onVisibilityChanged: ((Bool) -> Void)?
     var isPinned: Bool { interaction.isPinned }
 
     init(store: DeckStore, permissions: DeckPermissionsMonitor, actions: Actions) {
@@ -258,7 +260,10 @@ final class MenuBarController: NSObject {
 
         permissions.refresh()
         visibility.update(true)
+        onVisibilityChanged?(true)
         panelOpenDate = Date()
+        panelAnimationToken &+= 1
+        let token = panelAnimationToken
 
         let size = currentPreferredSize()
         let targetFrame = anchoredFrame(for: size, relativeTo: button)
@@ -271,23 +276,31 @@ final class MenuBarController: NSObject {
         panel.makeKey()
         button.highlight(true)
 
-        NSAnimationContext.runAnimationGroup { ctx in
+        NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.16
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
             panel.animator().alphaValue = 1
             panel.animator().setFrame(targetFrame, display: true)
-        }
+        }, completionHandler: { [weak self, weak panel] in
+            Task { @MainActor [weak self, weak panel] in
+                guard let self, let panel, self.panelAnimationToken == token, panel.isVisible else { return }
+                panel.alphaValue = 1
+            }
+        })
 
         installDismissMonitors()
     }
 
     func closePanel() {
+        panelAnimationToken &+= 1
         removeDismissMonitors()
         statusItem.button?.highlight(false)
         visibility.update(false)
         interaction.resetTransientOnClose()
         guard let panel, panel.isVisible else { return }
         panel.orderOut(nil)
+        panel.alphaValue = 1
+        onVisibilityChanged?(false)
     }
 
     func shutdown() {
@@ -324,6 +337,10 @@ final class MenuBarController: NSObject {
             onOpenLighting: { [weak self] in
                 self?.closePanel()
                 self?.actions.openLighting()
+            },
+            onDismissIfUnpinned: { [weak self] in
+                guard let self, !self.isPinned else { return }
+                self.closePanel()
             },
             onQuit: { [weak self] in
                 self?.closePanel()
@@ -370,10 +387,12 @@ final class MenuBarController: NSObject {
         let buttonRectInWindow = button.convert(button.bounds, to: nil)
         let buttonRectOnScreen = button.window?.convertToScreen(buttonRectInWindow) ?? .zero
 
-        let screen = button.window?.screen
+        guard let screen = button.window?.screen
             ?? NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
             ?? NSScreen.main
-            ?? NSScreen.screens[0]
+            ?? NSScreen.screens.first else {
+            return NSRect(origin: .zero, size: size)
+        }
 
         let visible = screen.visibleFrame
         let full = screen.frame
@@ -406,7 +425,9 @@ final class MenuBarController: NSObject {
         localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { [weak self] event in
             guard let self, self.isPanelVisible else { return event }
             if event.type == .keyDown {
-                let isEditingText = (self.panel?.firstResponder is NSTextView)
+                // Never hijack keystrokes destined for Dashboard or Settings when the popover is pinned.
+                guard let panel = self.panel, event.window === panel else { return event }
+                let isEditingText = (panel.firstResponder is NSTextView)
                 let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
 
                 // Escape: layered dismissal (drawer -> filter -> popover)
