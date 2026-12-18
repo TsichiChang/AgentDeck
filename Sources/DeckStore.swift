@@ -4,8 +4,13 @@ import Foundation
 
 @MainActor final class DeckStore: ObservableObject {
     @Published private(set) var preferences: DeckPreferences
+    @Published private(set) var discoveredProjects: [DeckProject] = []
     @Published private var board = SessionBoard()
-    var filter: UUID? { get { board.filter } set { board.setFilter(newValue); didUpdate?() } }
+    /// Immutable snapshot of the 6 displayed slots captured whenever the board
+    /// updates so key presses remain bound to what was visible even if a poll
+    /// re-orders slots concurrently.
+    private(set) var activeSlotSnapshot: [DeckSession?] = Array(repeating: nil, count: SessionBoard.size)
+    var filter: UUID? { get { board.filter } set { board.setFilter(newValue); publishBoardUpdate() } }
     var page: Int { board.page }
     var selectedID: String? { board.selectedID }
     var sessions: [DeckSession] { board.sessions }
@@ -19,7 +24,10 @@ import Foundation
     @Published var hotkeyMessage: String?
     @Published var hardwareMessage = "实体键盘接入未启用。"
     @Published var ambientMessage = "顶部氛围灯接入未启用。"
+    @Published private(set) var activePreview: AmbientPreviewRequest?
+    let ambientLive = AmbientLiveState()
     private let client: any T3Serving
+    private let desktop: any T3DesktopControlling
     private let synchronizer: SessionSynchronizer
     private let persistence: PreferenceStore
     private var polling: Task<Void, Never>?
@@ -28,13 +36,31 @@ import Foundation
     var didUpdate: (() -> Void)?
     var didTransition: ((DeckSession) -> Void)?
     var preferencesChanged: (() -> Void)?
+    var ambientPreviewRequested: ((AmbientPreviewRequest) -> Void)?
 
-    init(client: any T3Serving, persistence: PreferenceStore, defaultProject: String?) {
-        self.client = client; self.persistence = persistence
+    init(client: any T3Serving, persistence: PreferenceStore, defaultProject: String?,
+         desktop: any T3DesktopControlling = NoopT3DesktopController()) {
+        self.client = client; self.persistence = persistence; self.desktop = desktop
         synchronizer = SessionSynchronizer(client: client)
         let loaded = persistence.load(defaultProject: defaultProject)
         preferences = loaded.value
         message = loaded.warning
+        board.setSlotProjects(preferences.indexedSlotProjects)
+        activeSlotSnapshot = board.slots
+    }
+
+    private func publishBoardUpdate() {
+        activeSlotSnapshot = board.slots
+        didUpdate?()
+    }
+    var allProjects: [DeckProject] {
+        var result = preferences.projects
+        guard preferences.watchAllT3Projects else { return result }
+        var seen = Set(result.map(\.path))
+        for project in discoveredProjects where seen.insert(project.path).inserted {
+            result.append(project)
+        }
+        return result
     }
     var visible: [DeckSession] { board.visible }
     var pageCount: Int { board.pageCount }
@@ -44,9 +70,17 @@ import Foundation
         guard let selectedID, let index = slots.firstIndex(where: { $0?.id == selectedID }) else { return nil }
         return index + 1
     }
-    var frame: DeckFrame { board.frame(follow: preferences.followSlot, colors: preferences.colors) }
+    var frame: DeckFrame {
+        let effectiveColors = preferences.lighting.effectiveKeyColors(overrides: preferences.colors)
+        return board.frame(follow: preferences.followSlot, colors: effectiveColors)
+    }
+    func previewAmbient(_ request: AmbientPreviewRequest) {
+        activePreview = request
+        ambientPreviewRequested?(request)
+    }
     var pendingCount: Int { board.pendingCount }
     var runningCount: Int { board.runningCount }
+    var errorCount: Int { board.errorCount }
 
     func startPolling() {
         guard polling == nil else { return }
@@ -64,20 +98,28 @@ import Foundation
         guard !isRefreshing else { refreshRequested = true; return }
         isRefreshing = true
         defer {
-            isRefreshing = false; didUpdate?()
+            isRefreshing = false; publishBoardUpdate()
             let shouldRefresh = refreshRequested && !Task.isCancelled
             refreshRequested = false
             if shouldRefresh { Task { await refresh() } }
         }
-        let projects = preferences.projects
+        if preferences.watchAllT3Projects {
+            let found = await client.listProjects()
+            guard !Task.isCancelled else { return }
+            discoveredProjects = found
+        } else if !discoveredProjects.isEmpty {
+            discoveredProjects = []
+        }
+        let projects = allProjects
         do {
             let result = try await synchronizer.refresh(projects: projects, previous: board, favorites: preferences.favorites)
             guard !Task.isCancelled else { return }
             // Preserve user selection/page changes made while the I/O was in flight.
-            let stillConfigured = Set(preferences.projects.map(\.id))
+            let stillConfigured = Set(allProjects.map(\.id))
             let next = result.sessions.filter { stillConfigured.contains($0.project.id) }
-            board.replace(next, favorites: preferences.favorites)
-            errors = preferences.projects.compactMap { result.projectErrors[$0.id] }
+            board.replace(next, favorites: preferences.favorites, autoSort: preferences.liveSlotOrder)
+            activeSlotSnapshot = board.slots
+            errors = allProjects.compactMap { result.projectErrors[$0.id] }
             if result.detailFailures > 0 { errors.append("\(result.detailFailures) 个会话的请求详情暂未获取") }
             lastRefresh = Date()
             for session in transitions.observe(board.sessions) { didTransition?(session) }
@@ -86,27 +128,43 @@ import Foundation
     }
     func input(_ input: DeckInput) {
         switch input {
-        case .slot(let index): board.selectSlot(index); didUpdate?()
-        case .nextPage: board.movePage(1); didUpdate?()
-        case .previousPage: board.movePage(-1); didUpdate?()
+        case .slot(let index): board.selectSlot(index); publishBoardUpdate()
+        case .nextPage: board.movePage(1); publishBoardUpdate()
+        case .previousPage: board.movePage(-1); publishBoardUpdate()
         case .command(let index): if preferences.commands.indices.contains(index) { prepareSend(preferences.commands[index].prompt) }
         case .refresh: Task { await refresh() }
         }
     }
-    func prioritize() { board.prioritize(favorites: preferences.favorites); didUpdate?() }
+    func prioritize() { board.prioritize(favorites: preferences.favorites); publishBoardUpdate() }
     func toggleFavorite(_ session: DeckSession) { edit(.toggleFavorite(session.id)) }
     @discardableResult
     func addProject(_ path: String) -> Bool { edit(.addProject(path)) }
     func removeProject(_ id: UUID) { edit(.removeProject(id)) }
+    func bindSlot(_ index: Int, to project: DeckProject?) {
+        guard let project else { _ = edit(.bindSlotProject(index, nil)); return }
+        if let existing = preferences.projects.first(where: { $0.path == project.path }) {
+            _ = edit(.bindSlotProject(index, existing.id))
+            return
+        }
+        guard edit(.addProject(project.path)),
+              let added = preferences.projects.first(where: { $0.path == project.path }) else { return }
+        _ = edit(.bindSlotProject(index, added.id))
+    }
     @discardableResult
     func edit(_ edit: PreferenceEdit) -> Bool {
         let previous = preferences
         do { preferences = try persistence.apply(edit, to: previous) }
         catch { message = "配置未保存：\(error.localizedDescription)"; return false }
-        let removed = Set(previous.projects.map(\.id)).subtracting(preferences.projects.map(\.id))
+        let activeIDs = Set(allProjects.map(\.id))
+        let removed = Set(previous.projects.map(\.id)).subtracting(activeIDs)
         for id in removed { board.removeProject(id); transitions.discardProject(id) }
-        if !removed.isEmpty { didUpdate?() }
-        if previous.projects != preferences.projects { Task { await refresh() } }
+        board.setSlotProjects(preferences.indexedSlotProjects)
+        if !removed.isEmpty || previous.slotProjects != preferences.slotProjects || previous.lighting != preferences.lighting || previous.colors != preferences.colors {
+            publishBoardUpdate()
+        }
+        if previous.projects != preferences.projects || previous.watchAllT3Projects != preferences.watchAllT3Projects || previous.liveSlotOrder != preferences.liveSlotOrder {
+            Task { await refresh() }
+        }
         preferencesChanged?()
         return true
     }
@@ -115,13 +173,13 @@ import Foundation
         catch { message = error.localizedDescription }
     }
     func prepareNew(project: DeckProject, prompt: String) {
-        do { try commands.prepareNew(project: project, prompt: prompt, projects: preferences.projects) }
+        do { try commands.prepareNew(project: project, prompt: prompt, projects: allProjects) }
         catch { message = error.localizedDescription }
     }
     func cancelIntent() { commands.cancel() }
     func confirm(_ pending: ActionIntent) {
         do {
-            guard let confirmed = try commands.confirm(pending.id, sessions: sessions, projects: preferences.projects) else { return }
+            guard let confirmed = try commands.confirm(pending.id, sessions: sessions, projects: allProjects) else { return }
             Task {
                 defer { commands.finish(confirmed.id) }
                 do { try await client.perform(confirmed); message = "T3 已接受操作。若会话正在运行，消息可能进入下一轮。"; await refresh() }
@@ -129,12 +187,76 @@ import Foundation
             }
         } catch { message = error.localizedDescription }
     }
+    /// Activates physical/direct slot A1–A6:
+    /// - Bound project: jump directly to that project's session in T3, or open
+    ///   that project in T3 to create a new session when none exist yet.
+    /// - Unbound slot: jump directly to the slot's T3 thread link when populated
+    ///   (no Accessibility permission needed); fall back to T3 + Cmd+1..6 only
+    ///   when the slot is empty.
+    func activateSlot(_ index: Int) {
+        guard (0..<SessionBoard.size).contains(index) else { return }
+        let snapshotSession = activeSlotSnapshot.indices.contains(index) ? activeSlotSnapshot[index] : nil
+        guard let project = preferences.slotProject(at: index) else {
+            if let snapshotSession {
+                board.selectSession(snapshotSession.id)
+                publishBoardUpdate()
+                Task { await openInT3(session: snapshotSession) }
+            } else {
+                board.selectSlot(index)
+                publishBoardUpdate()
+                Task {
+                    if let warning = await desktop.activateAndSelectShortcut(index + 1) {
+                        message = warning
+                    }
+                }
+            }
+            return
+        }
+        if let existing = board.bestSession(forProject: project.id, favorites: preferences.favorites) {
+            board.selectSession(existing.id)
+            publishBoardUpdate()
+            Task { await openInT3(session: existing) }
+            return
+        }
+        Task {
+            do {
+                let live = try await client.list(project: project)
+                    .filter { $0.archived != true }
+                    .map { DeckSession(thread: $0, project: project) }
+                var probe = SessionBoard()
+                probe.replace(live, favorites: preferences.favorites)
+                if let existing = probe.bestSession(forProject: project.id, favorites: preferences.favorites) {
+                    await openInT3(session: existing)
+                } else {
+                    try await client.openProject(project)
+                    _ = await desktop.activateApp()
+                    message = "「\(project.name)」暂无会话，已在 T3 打开该项目准备新建会话。"
+                }
+                await refresh()
+            } catch {
+                do {
+                    try await client.openProject(project)
+                    _ = await desktop.activateApp()
+                    message = "「\(project.name)」会话列表暂不可读，已直接在 T3 打开该项目。"
+                } catch {
+                    message = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func openInT3(session: DeckSession) async {
+        if await desktop.openThread(session) { return }
+        do {
+            try await client.openProject(session.project)
+            _ = await desktop.activateApp()
+        } catch {
+            message = error.localizedDescription
+        }
+    }
+
     func openSelection() {
         guard let session = selection else { return }
-        if let raw = session.thread.link, let url = URL(string: raw), url.scheme == "https", url.host == "app.t3.codes" {
-            NSWorkspace.shared.open(url)
-        } else {
-            Task { do { try await client.openProject(session.project) } catch { message = error.localizedDescription } }
-        }
+        Task { await openInT3(session: session) }
     }
 }

@@ -30,7 +30,7 @@ actor SessionSynchronizer {
         var rows: [DeckSession] = [], errors: [UUID: String] = [:]
         for read in reads {
             if let threads = read.threads {
-                rows += threads.filter { $0.archived != true }.map { DeckSession(thread: $0, project: read.project) }
+                rows += threads.filter { $0.archived != true && !$0.threadId.hasPrefix("thread:subagent:") }.map { DeckSession(thread: $0, project: read.project) }
             } else {
                 errors[read.project.id] = "\(read.project.name): \(read.error ?? "读取失败")"
                 rows += previous.sessions.filter { $0.project.id == read.project.id }.map { session in

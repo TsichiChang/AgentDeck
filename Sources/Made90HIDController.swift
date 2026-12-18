@@ -82,7 +82,10 @@ import Foundation
 
     func start(store: DeckStore, bindActions: Bool) {
         start(frame: { [weak store] in store?.frame ?? DeckFrame.make(Array(repeating: nil, count: 6), follow: -1, colors: [:]) },
-              input: { [weak store] in store?.input($0) },
+              input: { [weak store] input in
+                  if case .slot(let index) = input { store?.activateSlot(index) }
+                  else { store?.input(input) }
+              },
               status: { [weak store] in store?.hardwareMessage = $0 }, bindActions: bindActions, statusLights: true)
     }
 
@@ -172,15 +175,6 @@ import Foundation
             publish("检测到多个 MADE90 Codex 接口；请只连接一把键盘。"); return
         }
         guard candidate != blockedDevice else { return }
-        if IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) != kIOHIDAccessTypeGranted {
-            if !requestedPermission {
-                requestedPermission = true
-                _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
-            }
-            guard IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted else {
-                publish("请在系统设置 → 隐私与安全性 → 输入监控授权 AgentDeck，必要时重启应用。"); return
-            }
-        }
         open(candidate)
     }
 
@@ -257,6 +251,14 @@ import Foundation
         guard frameProvider != nil else { return }
         let result = IOHIDDeviceOpen(candidate, IOOptionBits(kIOHIDOptionsTypeNone))
         guard result == kIOReturnSuccess else {
+            if result == kIOReturnNotPermitted {
+                if !requestedPermission {
+                    requestedPermission = true
+                    _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+                }
+                publish("请在系统设置 → 隐私与安全性 → 输入监控授权 AgentDeck，必要时重启应用。")
+                return
+            }
             blockedDevice = candidate
             publish("无法打开 MADE90 Codex 接口（\(result)）。请关闭其他灯控程序并重新启用接入。")
             return

@@ -31,11 +31,11 @@ struct DeckSession: Identifiable, Hashable, Sendable {
     var state: DeckState {
         if (thread.pendingRequestCount ?? 0) > 0 { return .waiting }
         switch thread.status.lowercased() {
-        case "running", "active", "in_progress": return .running
+        case "running", "active", "in_progress", "starting", "preparing", "queued": return .running
         case "completed", "complete", "done": return .done
         case "failed", "error": return .error
         case "waiting", "awaiting_approval", "waiting_for_user", "blocked": return .waiting
-        case "idle", "created", "ready": return .idle
+        case "idle", "created", "ready", "interrupted", "cancelled", "rolled_back": return .idle
         default: return .unknown
         }
     }

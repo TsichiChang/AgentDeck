@@ -1,0 +1,1222 @@
+import SwiftUI
+
+/// Local software renderer that mirrors `Made90AmbientEngine` for smooth, real-time
+/// 201-LED previews even when no physical MADE90 keyboard is connected.
+@MainActor
+final class LocalAmbientPreviewModel: ObservableObject {
+    private var engine = Made90AmbientEngine()
+    private let origin = Date()
+    private var lastObservedSignature: String = ""
+
+    func trigger(_ request: AmbientPreviewRequest, config: AmbientLightingConfig) {
+        let now = Date().timeIntervalSince(origin)
+        engine.startPreview(request, at: now, config: config)
+        objectWillChange.send()
+    }
+
+    func renderFrame(at date: Date, sessions: [DeckSession], config: AmbientLightingConfig) -> Made90AmbientOutput {
+        let now = max(0, date.timeIntervalSince(origin))
+        let signature = sessions.map { "\($0.id):\($0.state.rawValue):\($0.stale):\($0.thread.settled ?? false)" }.joined(separator: "|")
+        if signature != lastObservedSignature {
+            lastObservedSignature = signature
+            engine.observe(sessions: sessions, now: now)
+        }
+        return engine.render(at: now, config: config)
+    }
+
+    var isPreviewActive: Bool { engine.isPreviewActive }
+}
+
+/// Dedicated lighting studio tab focused on low cognitive load & tactile optical feedback.
+struct LightingView: View {
+    @Environment(\.colorScheme) private var scheme
+    @ObservedObject var store: DeckStore
+    @StateObject private var localPreview = LocalAmbientPreviewModel()
+    @State private var showFineTransition = false
+    @State private var showKeyColors = false
+
+    private var lighting: AmbientLightingConfig { store.preferences.lighting }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                opticalPreviewStage
+                masterSection
+                if store.preferences.followSlot == SessionBoard.dynamicAmbient {
+                    stateRulesSection
+                    transitionSection
+                }
+                keypadColorsSection
+            }
+            .padding(20)
+        }
+    }
+
+    // MARK: - Hero Optical Lightbar Stage & Visual Presets
+
+    private var opticalPreviewStage: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // Anodized Hardware Lightbar Stage
+            VStack(alignment: .leading, spacing: 12) {
+                AmbientLivePreviewHeader(
+                    live: store.ambientLive,
+                    localActive: store.preferences.followSlot == SessionBoard.dynamicAmbient,
+                    onDemo: { triggerPreview(.transitionDemo()) },
+                    onReset: { store.edit(.resetLighting) },
+                    canDemo: store.preferences.followSlot == SessionBoard.dynamicAmbient
+                )
+
+                AmbientLightBarView(
+                    live: store.ambientLive,
+                    lightingConfig: lighting,
+                    sessions: store.sessions,
+                    followSlot: store.preferences.followSlot,
+                    fallbackHex: store.frame.ambient,
+                    localPreview: localPreview,
+                    height: 36,
+                    showFallbackLabel: true,
+                    showBezel: false
+                )
+
+                HStack {
+                    Text("MELGEEK MADE90 · 201-LED (68 + 65 + 68) 顶部光学阵列")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .tracking(0.6)
+                        .foregroundStyle(Color.white.opacity(0.45))
+                    Spacer()
+                    Text("整体亮度 \(Int((lighting.brightness * 100).rounded()))%")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Color.white.opacity(0.60))
+                }
+            }
+            .padding(16)
+            .background(
+                ZStack {
+                    DeckPalette.hardwareStage
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.05), .clear],
+                        startPoint: .top,
+                        endPoint: .center
+                    )
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.11), lineWidth: 1)
+            )
+            .shadow(color: Color.black.opacity(scheme == .dark ? 0.5 : 0.16), radius: 12, x: 0, y: 4)
+
+            // 3 Rich Scenario Preset Cards
+            HStack(spacing: 10) {
+                scenarioPresetCard(
+                    title: "默认动效",
+                    subtitle: "红闪 · 黄快呼 · 蓝往返 · 白柔呼",
+                    dots: ["FF1E28", "FFB800", "2484FF", "F5F8FF"],
+                    preset: .standard
+                )
+                scenarioPresetCard(
+                    title: "静谧专注",
+                    subtitle: "空闲归还原厂灯效 · 80% 柔亮",
+                    dots: ["FF1E28", "FFB800", "2484FF"],
+                    preset: .focus,
+                    nativeIdle: true
+                )
+                scenarioPresetCard(
+                    title: "极简纯色",
+                    subtitle: "稳态常亮 · 0.45s 柔和渐变",
+                    dots: ["FF1E28", "FFB800", "2484FF", "F5F8FF"],
+                    preset: .minimal
+                )
+            }
+        }
+    }
+
+    private func scenarioPresetCard(
+        title: String,
+        subtitle: String,
+        dots: [String],
+        preset: AmbientLightingConfig,
+        nativeIdle: Bool = false
+    ) -> some View {
+        let isActive = store.preferences.followSlot == SessionBoard.dynamicAmbient && lighting == preset
+        return Button {
+            applyPreset(preset)
+        } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    HStack(spacing: 4) {
+                        ForEach(Array(dots.enumerated()), id: \.offset) { _, hex in
+                            StatusLEDOrb(hex: hex, size: 7, active: true, pulse: false)
+                                .frame(width: 10, height: 10)
+                        }
+                        if nativeIdle {
+                            Image(systemName: "keyboard")
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(DeckPalette.textTertiary)
+                        }
+                    }
+                    Spacer()
+                    if isActive {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(DeckPalette.accent)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(DeckPalette.textPrimary)
+                    Text(subtitle)
+                        .font(.system(size: 11))
+                        .foregroundStyle(DeckPalette.textSecondary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(isActive ? DeckPalette.accentSoft.opacity(scheme == .dark ? 0.75 : 0.65) : DeckPalette.surface)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(isActive ? DeckPalette.accent : DeckPalette.border, lineWidth: isActive ? 1.5 : 1)
+            )
+            .shadow(color: DeckPalette.cardShadow(for: scheme), radius: isActive ? 6 : 3, x: 0, y: 1.5)
+        }
+        .buttonStyle(TactilePadStyle())
+    }
+
+    private func applyPreset(_ preset: AmbientLightingConfig) {
+        if store.preferences.followSlot != SessionBoard.dynamicAmbient {
+            store.edit(.followSlot(SessionBoard.dynamicAmbient))
+        }
+        store.edit(.updateLighting(preset))
+    }
+
+    // MARK: - Master Control
+
+    private var masterSection: some View {
+        StudioSectionCard(
+            "总控与工作模式",
+            subtitle: store.ambientMessage,
+            icon: "dial.medium.fill",
+            trailing: {
+                HStack(spacing: 5) {
+                    let activeHardware = store.preferences.nativeAmbient && store.ambientLive.snapshot.hardwareActive
+                    Circle()
+                        .fill(activeHardware ? Color(deckHex: "22C55E") : DeckPalette.textTertiary.opacity(0.5))
+                        .frame(width: 6.5, height: 6.5)
+                    Text(store.preferences.nativeAmbient ? (activeHardware ? "0xFF60 已接管" : "等待键盘") : "硬件未启用")
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(DeckPalette.textSecondary)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(DeckPalette.surfaceRecessed, in: Capsule())
+            }
+        ) {
+            VStack(alignment: .leading, spacing: 12) {
+                StudioToggleRow(
+                    title: "启用 MADE90 顶部 201 颗氛围灯（0xFF60）",
+                    subtitle: "仅接管顶部光幕灯区，不影响按键背光与 Codex 六键；关闭或退出时自动交还原厂灯效。",
+                    isOn: Binding(
+                        get: { store.preferences.nativeAmbient },
+                        set: { store.edit(.nativeAmbient($0)) }
+                    )
+                )
+
+                StudioDivider()
+
+                HStack(spacing: 18) {
+                    HStack(spacing: 8) {
+                        Text("工作模式")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(DeckPalette.textSecondary)
+                        Picker("", selection: Binding(
+                            get: { store.preferences.followSlot },
+                            set: { store.edit(.followSlot($0)) }
+                        )) {
+                            Text("全局状态动效（推荐）").tag(SessionBoard.dynamicAmbient)
+                            Text("跟随当前选中槽位").tag(SessionBoard.followSelected)
+                            ForEach(0..<SessionBoard.size, id: \.self) { i in Text("固定跟随 A\(i + 1)").tag(i) }
+                            Text("关闭（交还原生灯效）").tag(-1)
+                        }
+                        .labelsHidden()
+                        .frame(width: 210)
+                    }
+
+                    if store.preferences.followSlot == SessionBoard.dynamicAmbient {
+                        HStack(spacing: 8) {
+                            Image(systemName: "sun.min")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(DeckPalette.textTertiary)
+                            Slider(value: Binding(
+                                get: { lighting.brightness },
+                                set: { value in mutateLighting { $0.brightness = value } }
+                            ), in: 0.25...1.0, step: 0.05)
+                            Image(systemName: "sun.max.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(DeckPalette.accent)
+                            Text("\(Int((lighting.brightness * 100).rounded()))%")
+                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(DeckPalette.textPrimary)
+                                .frame(width: 38, alignment: .trailing)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Per-State Priority & Rules
+
+    private var stateRulesSection: some View {
+        StudioSectionCard(
+            "状态优先级与灯效",
+            subtitle: "多会话同时存在时按顺序取最高优先级；点击「试看」立刻在预览条（及已连接键盘）演示。",
+            icon: "list.number"
+        ) {
+            VStack(spacing: 9) {
+                ForEach(Array(lighting.priorityOrder.enumerated()), id: \.element) { rank, key in
+                    AmbientStateRuleCard(
+                        rank: rank + 1,
+                        total: lighting.priorityOrder.count,
+                        stateKey: key,
+                        rule: lighting.rule(for: key),
+                        onMoveUp: { mutateLighting { $0.movePriority(key, by: -1) } },
+                        onMoveDown: { mutateLighting { $0.movePriority(key, by: 1) } },
+                        onChange: { updated in mutateLighting { $0.setRule(updated, for: key) } },
+                        onPreview: { triggerPreview(.state(key)) }
+                    )
+                }
+            }
+        }
+    }
+
+    // MARK: - State Transitions
+
+    private var transitionSection: some View {
+        StudioSectionCard(
+            "状态切换过渡",
+            subtitle: "控制不同 Agent 状态切换时的 201 颗光幕交叉淡入淡出节奏",
+            icon: "waveform.path.ecg",
+            trailing: {
+                Button {
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                        showFineTransition.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(showFineTransition ? "收起微调" : "精确微调")
+                        Image(systemName: showFineTransition ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 9.5, weight: .bold))
+                    }
+                }
+                .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+            }
+        ) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    transitionPresetPill(index: 0, title: "立即切换", detail: "0s")
+                    transitionPresetPill(index: 1, title: "轻快", detail: "0.35s")
+                    transitionPresetPill(index: 2, title: "柔和", detail: "0.85s")
+                    transitionPresetPill(index: 3, title: "极柔", detail: "1.40s")
+                }
+
+                if showFineTransition {
+                    StudioDivider()
+                    VStack(alignment: .leading, spacing: 10) {
+                        sliderRow(
+                            title: "常规切换时长",
+                            value: Binding(
+                                get: { lighting.transitionSeconds },
+                                set: { value in mutateLighting { $0.transitionSeconds = value } }
+                            ),
+                            range: 0.0...2.0,
+                            step: 0.05,
+                            readout: String(format: "%.2fs", lighting.transitionSeconds)
+                        )
+                        sliderRow(
+                            title: "紧急闪烁切入",
+                            value: Binding(
+                                get: { lighting.urgentTransitionSeconds },
+                                set: { value in mutateLighting { $0.urgentTransitionSeconds = value } }
+                            ),
+                            range: 0.0...0.5,
+                            step: 0.02,
+                            readout: String(format: "%.2fs", lighting.urgentTransitionSeconds)
+                        )
+                        HStack {
+                            Text("缓动曲线")
+                                .font(.system(size: 12))
+                                .foregroundStyle(DeckPalette.textSecondary)
+                                .frame(width: 96, alignment: .leading)
+                            Picker("", selection: Binding(
+                                get: { lighting.transitionCurve },
+                                set: { value in mutateLighting { $0.transitionCurve = value } }
+                            )) {
+                                ForEach(TransitionCurve.allCases) { curve in
+                                    Text(curve.title).tag(curve)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(maxWidth: 240)
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+            }
+        }
+    }
+
+    private func transitionPresetPill(index: Int, title: String, detail: String) -> some View {
+        let active = transitionPresetIndex == index
+        return Button {
+            applyTransitionPreset(index)
+        } label: {
+            VStack(spacing: 2) {
+                Text(title)
+                    .font(.system(size: 12, weight: active ? .semibold : .medium))
+                    .foregroundStyle(active ? DeckPalette.accent : DeckPalette.textPrimary)
+                Text(detail)
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(active ? DeckPalette.accent.opacity(0.8) : DeckPalette.textTertiary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(active ? DeckPalette.accentSoft : DeckPalette.surfaceRecessed.opacity(0.7))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(active ? DeckPalette.accent : DeckPalette.border, lineWidth: active ? 1.25 : 1)
+            )
+        }
+        .buttonStyle(TactilePadStyle(scale: 0.98))
+    }
+
+    private var transitionPresetIndex: Int {
+        if lighting.transitionCurve == .none || lighting.transitionSeconds < 0.05 { return 0 }
+        if lighting.transitionSeconds < 0.6 { return 1 }
+        if lighting.transitionSeconds < 1.15 { return 2 }
+        return 3
+    }
+
+    private func applyTransitionPreset(_ idx: Int) {
+        mutateLighting { cfg in
+            switch idx {
+            case 0:
+                cfg.transitionSeconds = 0.0
+                cfg.urgentTransitionSeconds = 0.0
+                cfg.transitionCurve = .none
+            case 1:
+                cfg.transitionSeconds = 0.35
+                cfg.urgentTransitionSeconds = 0.10
+                cfg.transitionCurve = .smoothstep
+            case 2:
+                cfg.transitionSeconds = 0.85
+                cfg.urgentTransitionSeconds = 0.18
+                cfg.transitionCurve = .smootherstep
+            default:
+                cfg.transitionSeconds = 1.40
+                cfg.urgentTransitionSeconds = 0.25
+                cfg.transitionCurve = .smootherstep
+            }
+        }
+    }
+
+    // MARK: - 6-Key Status LEDs
+
+    private var keypadColorsSection: some View {
+        let effective = lighting.effectiveKeyColors(overrides: store.preferences.colors)
+        return StudioSectionCard(
+            "数字区 6 键状态灯",
+            subtitle: "MADE90 Codex 专用协议（0xFF00 · A1–A6）各状态键灯配色",
+            icon: "square.grid.3x2.fill",
+            trailing: {
+                Button {
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                        showKeyColors.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(showKeyColors ? "收起配色" : "自定义颜色")
+                        Image(systemName: showKeyColors ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 9.5, weight: .bold))
+                    }
+                }
+                .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+            }
+        ) {
+            VStack(alignment: .leading, spacing: 12) {
+                StudioToggleRow(
+                    title: "自动同步顶部光幕的四态配色（推荐）",
+                    subtitle: "失败、等待、工作中、空闲四态自动沿用上方光幕配置颜色。",
+                    isOn: Binding(
+                        get: { lighting.syncKeyColors },
+                        set: { value in mutateLighting { $0.syncKeyColors = value } }
+                    )
+                )
+
+                // Compact live swatch strip showing all states at a glance
+                HStack(spacing: 8) {
+                    ForEach([DeckState.running, .waiting, .done, .error, .idle, .unknown], id: \.rawValue) { state in
+                        let hex = effective[state.rawValue] ?? state.hex
+                        HStack(spacing: 5) {
+                            StatusLEDOrb(hex: hex, size: 7, active: true, pulse: false)
+                                .frame(width: 10, height: 10)
+                            Text(state.title)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(DeckPalette.textSecondary)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(DeckPalette.surfaceRecessed.opacity(0.8), in: Capsule())
+                        .overlay(Capsule().strokeBorder(DeckPalette.border, lineWidth: 0.75))
+                    }
+                    Spacer()
+                }
+
+                if showKeyColors {
+                    StudioDivider()
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 8) {
+                        ForEach(DeckState.allCases, id: \.rawValue) { state in
+                            let synced = lighting.syncKeyColors && AmbientStateKey.allCases.contains(where: { $0.deckState == state })
+                            let hex = effective[state.rawValue] ?? state.hex
+                            HStack(spacing: 8) {
+                                ColorPicker("", selection: Binding(
+                                    get: { Color(deckHex: hex) },
+                                    set: { value in
+                                        if synced, let key = AmbientStateKey.allCases.first(where: { $0.deckState == state }) {
+                                            mutateLighting { cfg in
+                                                var r = cfg.rule(for: key)
+                                                r.color = value.deckHex
+                                                cfg.setRule(r, for: key)
+                                            }
+                                        } else {
+                                            store.edit(.color(state, value.deckHex))
+                                        }
+                                    }
+                                ), supportsOpacity: false)
+                                .labelsHidden()
+
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(state.title)
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(DeckPalette.textPrimary)
+                                    Text(synced ? "同步光幕 · #\(hex)" : "#\(hex)")
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(DeckPalette.textTertiary)
+                                }
+                                Spacer()
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(DeckPalette.surfaceRecessed.opacity(0.65), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.75))
+                        }
+                    }
+
+                    HStack {
+                        Spacer()
+                        Button("恢复默认按键色") { store.edit(.resetColors) }
+                            .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                    }
+                }
+            }
+        }
+    }
+
+    private func sliderRow(title: String, value: Binding<Double>, range: ClosedRange<Double>, step: Double, readout: String) -> some View {
+        HStack(spacing: 10) {
+            Text(title)
+                .font(.system(size: 12))
+                .foregroundStyle(DeckPalette.textSecondary)
+                .frame(width: 96, alignment: .leading)
+            Slider(value: value, in: range, step: step)
+            Text(readout)
+                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(DeckPalette.textPrimary)
+                .frame(width: 48, alignment: .trailing)
+        }
+    }
+
+    private func mutateLighting(_ transform: (inout AmbientLightingConfig) -> Void) {
+        var next = lighting
+        transform(&next)
+        store.edit(.updateLighting(next))
+    }
+
+    private func triggerPreview(_ request: AmbientPreviewRequest) {
+        if store.preferences.followSlot != SessionBoard.dynamicAmbient {
+            store.edit(.followSlot(SessionBoard.dynamicAmbient))
+        }
+        // Always animate immediately on the local optical preview stage
+        localPreview.trigger(request, config: lighting)
+        // Mirror to physical MADE90 hardware when enabled
+        if store.preferences.nativeAmbient {
+            store.previewAmbient(request)
+        }
+    }
+}
+
+// MARK: - Studio Per-State Rule Card
+
+private struct AmbientStateRuleCard: View {
+    @Environment(\.colorScheme) private var scheme
+    let rank: Int
+    let total: Int
+    let stateKey: AmbientStateKey
+    let rule: AmbientStateRule
+    let onMoveUp: () -> Void
+    let onMoveDown: () -> Void
+    let onChange: (AmbientStateRule) -> Void
+    let onPreview: () -> Void
+    @State private var expanded = false
+
+    private var speedPresets: (slow: Double, medium: Double, fast: Double) {
+        switch rule.style {
+        case .pingPong, .flowRight: return (4.6, 3.4, 1.8)
+        default: return (4.4, 2.2, 0.95)
+        }
+    }
+
+    private var activeSpeedTag: Int {
+        let p = speedPresets
+        let dSlow = abs(rule.periodSeconds - p.slow)
+        let dMed = abs(rule.periodSeconds - p.medium)
+        let dFast = abs(rule.periodSeconds - p.fast)
+        if dFast <= dMed && dFast <= dSlow { return 2 }
+        if dMed <= dSlow { return 1 }
+        return 0
+    }
+
+    private var accentBarColor: Color {
+        if rule.style == .releaseNative || !rule.enabled {
+            return DeckPalette.textTertiary.opacity(0.35)
+        }
+        let (r, g, b) = Color.deckRGBComponents(rule.color)
+        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        if lum > 0.82 && scheme == .light {
+            return Color(red: 0.65, green: 0.71, blue: 0.80)
+        }
+        return Color(deckHex: rule.color)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                // Left Vertical LED Accent Bar
+                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                    .fill(accentBarColor)
+                    .frame(width: 4, height: 28)
+
+                // Rank & Reorder controls
+                HStack(spacing: 4) {
+                    Text("\(rank)")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundStyle(DeckPalette.textSecondary)
+                        .frame(width: 20, height: 20)
+                        .background(DeckPalette.surface, in: Circle())
+                        .overlay(Circle().strokeBorder(DeckPalette.border, lineWidth: 0.75))
+
+                    VStack(spacing: 2) {
+                        Button(action: onMoveUp) {
+                            Image(systemName: "chevron.up")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundStyle(rank == 1 ? DeckPalette.textTertiary.opacity(0.35) : DeckPalette.textSecondary)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(rank == 1)
+
+                        Button(action: onMoveDown) {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundStyle(rank == total ? DeckPalette.textTertiary.opacity(0.35) : DeckPalette.textSecondary)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(rank == total)
+                    }
+                }
+
+                StudioSwitch(
+                    isOn: Binding(
+                        get: { rule.enabled },
+                        set: { var next = rule; next.enabled = $0; onChange(next) }
+                    ),
+                    mini: true
+                )
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(stateKey.title)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(DeckPalette.textPrimary)
+                        .lineLimit(1)
+                    Text(rule.style == .releaseNative ? "交还原厂灯效" : "#\(rule.color)")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(DeckPalette.textTertiary)
+                }
+                .frame(width: 118, alignment: .leading)
+
+                if rule.style != .releaseNative {
+                    ColorPicker("", selection: Binding(
+                        get: { Color(deckHex: rule.color) },
+                        set: { var next = rule; next.color = $0.deckHex; onChange(next) }
+                    ), supportsOpacity: false)
+                    .labelsHidden()
+                    .frame(width: 30)
+                } else {
+                    Image(systemName: "keyboard")
+                        .font(.system(size: 13))
+                        .foregroundStyle(DeckPalette.textTertiary)
+                        .frame(width: 30)
+                }
+
+                Picker("", selection: Binding(
+                    get: { rule.style },
+                    set: { style in
+                        var next = rule
+                        next.style = style
+                        if style == .pingPong || style == .flowRight {
+                            next.periodSeconds = max(1.4, min(5.0, next.periodSeconds))
+                        }
+                        onChange(next)
+                    }
+                )) {
+                    ForEach(AmbientMotionStyle.options(for: stateKey)) { style in
+                        Text(style.title).tag(style)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 128)
+
+                quickControl
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 6) {
+                    Button(action: onPreview) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 9))
+                            Text("试看")
+                        }
+                    }
+                    .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                    .disabled(!rule.enabled)
+
+                    if rule.enabled && rule.style != .releaseNative {
+                        Button {
+                            withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
+                                expanded.toggle()
+                            }
+                        } label: {
+                            Image(systemName: expanded ? "chevron.up" : "slider.horizontal.3")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(expanded ? DeckPalette.accent : DeckPalette.textSecondary)
+                                .frame(width: 26, height: 26)
+                                .background(
+                                    expanded ? DeckPalette.accentSoft : DeckPalette.surface,
+                                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .strokeBorder(expanded ? DeckPalette.accent.opacity(0.4) : DeckPalette.border, lineWidth: 0.8)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help("展开参数微调")
+                    }
+                }
+            }
+
+            if expanded && rule.enabled && rule.style != .releaseNative {
+                StudioDivider()
+                fineControls
+                    .padding(.leading, 14)
+                    .padding(.top, 2)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .opacity(rule.enabled ? 1.0 : 0.56)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(DeckPalette.surfaceRecessed.opacity(scheme == .dark ? 0.72 : 0.60))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(DeckPalette.border, lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private var quickControl: some View {
+        if !rule.enabled || rule.style == .steady || rule.style == .releaseNative {
+            EmptyView()
+        } else if rule.style == .flash {
+            HStack(spacing: 6) {
+                HStack(spacing: 0) {
+                    Button {
+                        if rule.flashCount > 1 {
+                            var next = rule; next.flashCount -= 1; onChange(next)
+                        }
+                    } label: {
+                        Image(systemName: "minus")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .frame(width: 22, height: 22)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(rule.flashCount <= 1)
+
+                    Text("\(rule.flashCount) 次")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(DeckPalette.textPrimary)
+                        .frame(minWidth: 34)
+
+                    Button {
+                        if rule.flashCount < 10 {
+                            var next = rule; next.flashCount += 1; onChange(next)
+                        }
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .frame(width: 22, height: 22)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(rule.flashCount >= 10)
+                }
+                .padding(.horizontal, 2)
+                .background(DeckPalette.surface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.75))
+
+                Text(String(format: "%.2fs / %.2fs", rule.flashOnSeconds, rule.flashGapSeconds))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(DeckPalette.textTertiary)
+            }
+        } else {
+            HStack(spacing: 6) {
+                HStack(spacing: 2) {
+                    speedPill(tag: 0, label: "慢")
+                    speedPill(tag: 1, label: "中")
+                    speedPill(tag: 2, label: "快")
+                }
+                .padding(2)
+                .background(DeckPalette.surface, in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 7.5, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.75))
+
+                Text(String(format: "%.1fs", rule.periodSeconds))
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(DeckPalette.textTertiary)
+                    .frame(width: 30, alignment: .trailing)
+            }
+        }
+    }
+
+    private func speedPill(tag: Int, label: String) -> some View {
+        let active = activeSpeedTag == tag
+        return Button {
+            var next = rule
+            let p = speedPresets
+            next.periodSeconds = tag == 0 ? p.slow : tag == 1 ? p.medium : p.fast
+            onChange(next)
+        } label: {
+            Text(label)
+                .font(.system(size: 10.5, weight: active ? .semibold : .medium))
+                .foregroundStyle(active ? DeckPalette.accent : DeckPalette.textSecondary)
+                .frame(width: 28, height: 20)
+                .background(
+                    active ? DeckPalette.accentSoft : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private var fineControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if rule.style.usesPeriod {
+                fineSlider(
+                    title: "完整周期",
+                    value: Binding(
+                        get: { rule.periodSeconds },
+                        set: { var next = rule; next.periodSeconds = $0; onChange(next) }
+                    ),
+                    range: 0.4...6.0,
+                    step: 0.05,
+                    readout: String(format: "%.2fs", rule.periodSeconds)
+                )
+            }
+            if rule.style == .flash {
+                fineSlider(
+                    title: "亮灯时长",
+                    value: Binding(
+                        get: { rule.flashOnSeconds },
+                        set: { var next = rule; next.flashOnSeconds = $0; onChange(next) }
+                    ),
+                    range: 0.10...1.50,
+                    step: 0.05,
+                    readout: String(format: "%.2fs", rule.flashOnSeconds)
+                )
+                fineSlider(
+                    title: "灭灯间隔",
+                    value: Binding(
+                        get: { rule.flashGapSeconds },
+                        set: { var next = rule; next.flashGapSeconds = $0; onChange(next) }
+                    ),
+                    range: 0.10...1.00,
+                    step: 0.05,
+                    readout: String(format: "%.2fs", rule.flashGapSeconds)
+                )
+            }
+            if rule.style.usesPeriod {
+                fineSlider(
+                    title: "最低亮度",
+                    value: Binding(
+                        get: { rule.minBrightness },
+                        set: { var next = rule; next.minBrightness = $0; onChange(next) }
+                    ),
+                    range: 0.05...0.70,
+                    step: 0.05,
+                    readout: "\(Int((rule.minBrightness * 100).rounded()))%"
+                )
+            }
+            fineSlider(
+                title: rule.style == .steady ? "常亮亮度" : "最高亮度",
+                value: Binding(
+                    get: { rule.maxBrightness },
+                    set: { var next = rule; next.maxBrightness = $0; onChange(next) }
+                ),
+                range: 0.20...1.00,
+                step: 0.05,
+                readout: "\(Int((rule.maxBrightness * 100).rounded()))%"
+            )
+        }
+    }
+
+    private func fineSlider(title: String, value: Binding<Double>, range: ClosedRange<Double>, step: Double, readout: String) -> some View {
+        HStack(spacing: 10) {
+            Text(title)
+                .font(.system(size: 11.5))
+                .foregroundStyle(DeckPalette.textSecondary)
+                .frame(width: 72, alignment: .leading)
+            Slider(value: value, in: range, step: step)
+            Text(readout)
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .foregroundStyle(DeckPalette.textPrimary)
+                .frame(width: 44, alignment: .trailing)
+        }
+    }
+}
+
+// MARK: - Hardware-Synchronized + Live Software-Simulated 201-LED Preview Strip
+
+private struct AmbientLivePreviewHeader: View {
+    @ObservedObject var live: AmbientLiveState
+    let localActive: Bool
+    let onDemo: () -> Void
+    let onReset: () -> Void
+    let canDemo: Bool
+
+    var body: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                StatusLEDOrb(
+                    hex: live.snapshot.hardwareActive ? "22C55E" : (localActive ? "4C8DFF" : "9BA2AD"),
+                    size: 7.5,
+                    active: live.snapshot.hardwareActive || localActive,
+                    pulse: live.snapshot.hardwareActive
+                )
+                .frame(width: 12, height: 12)
+
+                Text("光幕实时预览")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(.white)
+
+                Text(live.snapshot.hardwareActive ? live.snapshot.label : (localActive ? "本地 201-LED 实时模拟" : live.snapshot.label))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.75))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.white.opacity(0.10), in: Capsule())
+            }
+
+            Spacer()
+
+            Button(action: onDemo) {
+                HStack(spacing: 5) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text("试切换渐变")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5.5)
+                .background(
+                    Color(red: 0.24, green: 0.50, blue: 0.98).opacity(canDemo ? 0.9 : 0.3),
+                    in: RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8)
+                )
+            }
+            .buttonStyle(TactilePadStyle(scale: 0.96))
+            .disabled(!canDemo)
+            .help("在顶部光幕预览条（及已启用的 MADE90 实体键盘）上演示各状态平滑渐变")
+
+            Button(action: onReset) {
+                Text("恢复默认")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.78))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5.5)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.8)
+                    )
+            }
+            .buttonStyle(TactilePadStyle(scale: 0.96))
+        }
+    }
+}
+
+/// Renders the exact 201-LED (3 rows: 68 + 65 + 68) optical diffuser lightbar.
+/// Displays the exact hardware RGB buffer when MADE90 0xFF60 is active, and seamlessly
+/// renders a live local `Made90AmbientEngine` simulation otherwise so the bar always feels alive.
+struct AmbientLightBarView: View {
+    @ObservedObject var live: AmbientLiveState
+    var lightingConfig: AmbientLightingConfig? = nil
+    var sessions: [DeckSession] = []
+    var followSlot: Int = SessionBoard.dynamicAmbient
+    var fallbackHex: String? = nil
+    var localPreview: LocalAmbientPreviewModel? = nil
+    var height: CGFloat = 22
+    var showFallbackLabel: Bool = false
+    var showBezel: Bool = true
+
+    @StateObject private var fallbackSimulator = LocalAmbientPreviewModel()
+
+    private var activeSimulator: LocalAmbientPreviewModel {
+        localPreview ?? fallbackSimulator
+    }
+
+    private var cornerRadius: CGFloat {
+        height > 20 ? 9 : (height > 12 ? 6.5 : 5)
+    }
+
+    var body: some View {
+        Group {
+            if let rgb = live.snapshot.rgb, rgb.count == Made90LightingPreview.ambientLampCount * 3 {
+                opticalBar(rgb: rgb, overlayLabel: nil)
+            } else if followSlot == SessionBoard.dynamicAmbient, let config = lightingConfig {
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                    let output = activeSimulator.renderFrame(at: context.date, sessions: sessions, config: config)
+                    switch output {
+                    case .frame(_, _, let rgb):
+                        opticalBar(rgb: rgb, overlayLabel: nil)
+                    case .releaseNative:
+                        nativeFallbackBar(label: output.statusLabel)
+                    }
+                }
+            } else if followSlot == -1 {
+                nativeFallbackBar(label: "已关闭 · 交还键盘原生灯效")
+            } else if let fallbackHex {
+                opticalBar(rgb: Self.solidRGB(fallbackHex), overlayLabel: nil)
+            } else {
+                nativeFallbackBar(label: live.snapshot.label)
+            }
+        }
+        .accessibilityLabel("顶部 201 颗氛围灯实时状态：\(live.snapshot.label)")
+    }
+
+    private func opticalBar(rgb: [UInt8], overlayLabel: String?) -> some View {
+        let glowColor = Self.averageColor(rgb)
+        let inner = ZStack {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(Color(red: 0.05, green: 0.06, blue: 0.09))
+
+            // Diffused 201-LED optical matrix
+            Canvas { ctx, size in
+                let cols = 68
+                let cellW = size.width / CGFloat(cols)
+                let rowH = size.height / 3.0
+
+                func colorAt(_ index: Int) -> Color {
+                    let base = index * 3
+                    return Color(
+                        red: Double(rgb[base]) / 255.0,
+                        green: Double(rgb[base + 1]) / 255.0,
+                        blue: Double(rgb[base + 2]) / 255.0
+                    )
+                }
+
+                // Row 0: 68 LEDs (0..<68)
+                for col in 0..<68 {
+                    ctx.fill(
+                        Path(CGRect(x: CGFloat(col) * cellW, y: 0, width: cellW + 0.7, height: rowH + 0.5)),
+                        with: .color(colorAt(col))
+                    )
+                }
+
+                // Row 1: 65 LEDs (index 68 -> col 0; indices 69..<133 -> cols 4...67)
+                // Softly bridge cols 1..3 like the real frosted acrylic diffuser over the bezel bridge.
+                ctx.fill(
+                    Path(CGRect(x: 0, y: rowH, width: cellW + 0.7, height: rowH + 0.5)),
+                    with: .color(colorAt(68))
+                )
+                let bridgeL = 68 * 3
+                let bridgeR = 69 * 3
+                for col in 1...3 {
+                    let t = Double(col) / 4.0
+                    let r = (Double(rgb[bridgeL]) * (1 - t) + Double(rgb[bridgeR]) * t) / 255.0
+                    let g = (Double(rgb[bridgeL + 1]) * (1 - t) + Double(rgb[bridgeR + 1]) * t) / 255.0
+                    let b = (Double(rgb[bridgeL + 2]) * (1 - t) + Double(rgb[bridgeR + 2]) * t) / 255.0
+                    ctx.fill(
+                        Path(CGRect(x: CGFloat(col) * cellW, y: rowH, width: cellW + 0.7, height: rowH + 0.5)),
+                        with: .color(Color(red: r, green: g, blue: b))
+                    )
+                }
+                for i in 1..<65 {
+                    let col = i + 3
+                    ctx.fill(
+                        Path(CGRect(x: CGFloat(col) * cellW, y: rowH, width: cellW + 0.7, height: rowH + 0.5)),
+                        with: .color(colorAt(68 + i))
+                    )
+                }
+
+                // Row 2: 68 LEDs (133..<201)
+                for col in 0..<68 {
+                    ctx.fill(
+                        Path(CGRect(x: CGFloat(col) * cellW, y: rowH * 2, width: cellW + 0.7, height: rowH + 0.5)),
+                        with: .color(colorAt(133 + col))
+                    )
+                }
+            }
+            .blur(radius: height > 20 ? 1.4 : 0.7)
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+
+            // Frosted acrylic specular sheen across top edge
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(0.28),
+                            Color.white.opacity(0.05),
+                            Color.clear,
+                            Color.black.opacity(0.20)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.8)
+
+            if let overlayLabel, showFallbackLabel {
+                Text(overlayLabel)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.85))
+            }
+        }
+        .frame(height: height)
+        .shadow(color: glowColor.opacity(height > 20 ? 0.50 : 0.34), radius: height > 20 ? 14 : 7, x: 0, y: 2)
+
+        return Group {
+            if showBezel {
+                inner
+                    .padding(3.5)
+                    .background(DeckPalette.hardwareStage, in: RoundedRectangle(cornerRadius: cornerRadius + 3.5, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: cornerRadius + 3.5, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.8)
+                    )
+            } else {
+                inner
+            }
+        }
+    }
+
+    private func nativeFallbackBar(label: String) -> some View {
+        let inner = ZStack {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.11, green: 0.13, blue: 0.18),
+                            Color(red: 0.08, green: 0.10, blue: 0.14)
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                )
+            if showFallbackLabel {
+                HStack(spacing: 6) {
+                    Image(systemName: "keyboard")
+                        .font(.system(size: 11))
+                    Text(label)
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .foregroundStyle(Color.white.opacity(0.55))
+            }
+        }
+        .frame(height: height)
+        .overlay(
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.8)
+        )
+
+        return Group {
+            if showBezel {
+                inner
+                    .padding(3.5)
+                    .background(DeckPalette.hardwareStage, in: RoundedRectangle(cornerRadius: cornerRadius + 3.5, style: .continuous))
+            } else {
+                inner
+            }
+        }
+    }
+
+    private static func solidRGB(_ hex: String) -> [UInt8] {
+        let value = DeckFrame.rgbValue(hex) ?? 0x51565F
+        let r = UInt8((value >> 16) & 0xFF)
+        let g = UInt8((value >> 8) & 0xFF)
+        let b = UInt8(value & 0xFF)
+        var out = [UInt8]()
+        out.reserveCapacity(Made90LightingPreview.ambientLampCount * 3)
+        for _ in 0..<Made90LightingPreview.ambientLampCount {
+            out.append(r); out.append(g); out.append(b)
+        }
+        return out
+    }
+
+    private static func averageColor(_ rgb: [UInt8]) -> Color {
+        guard rgb.count >= 3 else { return .clear }
+        var r = 0.0, g = 0.0, b = 0.0
+        let count = rgb.count / 3
+        let step = max(1, count / 24)
+        var samples = 0
+        var i = 0
+        while i < count {
+            r += Double(rgb[i * 3])
+            g += Double(rgb[i * 3 + 1])
+            b += Double(rgb[i * 3 + 2])
+            samples += 1
+            i += step
+        }
+        guard samples > 0 else { return .clear }
+        return Color(
+            red: r / (Double(samples) * 255.0),
+            green: g / (Double(samples) * 255.0),
+            blue: b / (Double(samples) * 255.0)
+        )
+    }
+}

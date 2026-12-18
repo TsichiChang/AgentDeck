@@ -2,11 +2,18 @@ import Foundation
 @preconcurrency import IOKit
 @preconcurrency import IOKit.hid
 
+enum Made90AmbientSource {
+    case off
+    case solid(String)
+    case dynamic(sessions: [DeckSession], config: AmbientLightingConfig)
+}
+
 /// Opt-in IOKit transport for the MADE90 201-LED top ambient light bar over
 /// MelGeek's Raw HID interface (`UsagePage 0xFF60 / Usage 0x61`).
 /// Only claims the ambient zone (`0x02`) so Codex A1-A6 key LEDs and ordinary
 /// key backlights remain untouched. Always releases takeover (`0x85 0x00`)
-/// when disabled, stopped, or when ambient follow is turned off.
+/// when disabled, stopped, when ambient follow is off, or when an active state
+/// is configured to `.releaseNative`.
 @MainActor final class Made90AmbientController {
     private var manager: IOHIDManager?
     private var device: IOHIDDevice?
@@ -24,8 +31,15 @@ import Foundation
     private var closing = false
     private var takenOver = false
     private var target: Made90LightingPreview.Target = .wired
-    private var lastColor: String?
+    private var lastSolidColor: String?
+    private var lastSentRGB: [UInt8]?
+    private var lastDynamicState: AmbientStateKey?
+    private var lastDisplayLabel: String?
+    private var lastFrameStart: ContinuousClock.Instant?
     private var lastWriteAt: ContinuousClock.Instant?
+    private var lastDiscoveryCheck: ContinuousClock.Instant?
+    private var animationOrigin = ContinuousClock.now
+    private var engine = Made90AmbientEngine()
     private final class WriteCancellation: @unchecked Sendable {
         private let lock = NSLock()
         private var cancelled = false
@@ -34,8 +48,9 @@ import Foundation
     }
     private var writeCancellation = WriteCancellation()
     private let writes = DispatchQueue(label: "AgentDeck.MADE90.Ambient")
-    private var colorProvider: (() -> String?)?
+    private var sourceProvider: (() -> Made90AmbientSource)?
     private var statusSink: ((String) -> Void)?
+    private var liveSink: ((AmbientLiveSnapshot) -> Void)?
     private var statusMessage = "顶部氛围灯接入未启用。"
     private var candidateCount = 0
     private var ackTakeoverCount = 0
@@ -49,7 +64,7 @@ import Foundation
         let candidateCount: Int
         let active: Bool
         let target: String?
-        let currentColor: String?
+        let currentMode: String?
         let ackTakeoverCount: Int
         let ackZonesCount: Int
         let ackFrameCount: Int
@@ -61,36 +76,59 @@ import Foundation
 
     func snapshot() -> Snapshot {
         Snapshot(candidateCount: candidateCount, active: device != nil && takenOver,
-                 target: device != nil ? target.label : nil, currentColor: lastColor,
+                 target: device != nil ? target.label : nil, currentMode: lastDisplayLabel,
                  ackTakeoverCount: ackTakeoverCount, ackZonesCount: ackZonesCount,
                  ackFrameCount: ackFrameCount, ackRejectedCount: ackRejectedCount,
                  framesSent: framesSent, writeFailures: writeFailures, message: statusMessage)
     }
 
     func start(store: DeckStore) {
-        start(color: { [weak store] in store?.frame.ambient },
-              status: { [weak store] in store?.ambientMessage = $0 })
+        start(source: { [weak store] in
+            guard let store else { return .off }
+            let follow = store.preferences.followSlot
+            if follow == -1 { return .off }
+            if follow == SessionBoard.dynamicAmbient {
+                return .dynamic(sessions: store.sessions, config: store.preferences.lighting)
+            }
+            return store.frame.ambient.map { .solid($0) } ?? .off
+        }, status: { [weak store] in store?.ambientMessage = $0 },
+        live: { [weak store] snapshot in store?.ambientLive.snapshot = snapshot })
     }
 
     func start(color: @escaping () -> String?, status: @escaping (String) -> Void) {
+        start(source: { color().map { .solid($0) } ?? .off }, status: status, live: nil)
+    }
+
+    func start(source: @escaping () -> Made90AmbientSource, status: @escaping (String) -> Void,
+               live: ((AmbientLiveSnapshot) -> Void)? = nil) {
         stop()
-        colorProvider = color
+        sourceProvider = source
         statusSink = status
+        liveSink = live
+        engine.reset()
+        animationOrigin = .now
+        lastDiscoveryCheck = nil
         candidateCount = 0; ackTakeoverCount = 0; ackZonesCount = 0; ackFrameCount = 0
         ackRejectedCount = 0; framesSent = 0; writeFailures = 0
         let next = Self.discoveryManager()
         IOHIDManagerScheduleWithRunLoop(next, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
         manager = next
-        let timer = Timer(timeInterval: 0.6, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.tick() }
+        let timer = Timer(timeInterval: 0.022, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tick(forceDiscovery: false) }
         }
         self.timer = timer
         RunLoop.main.add(timer, forMode: .common)
-        tick()
+        tick(forceDiscovery: true)
+    }
+
+    func triggerPreview(_ request: AmbientPreviewRequest, config: AmbientLightingConfig) {
+        let now = elapsedSeconds()
+        engine.startPreview(request, at: now, config: config)
+        tick(forceDiscovery: true)
     }
 
     func syncNow() {
-        tick()
+        tick(forceDiscovery: true)
     }
 
     func stop() {
@@ -98,8 +136,10 @@ import Foundation
         closeDevice(releaseLighting: true, waitSynchronously: false)
         if let manager { IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) }
         manager = nil; blockedDevice = nil
+        engine.reset()
         publish("顶部氛围灯接入未启用。")
-        colorProvider = nil; statusSink = nil
+        liveSink?(.inactive)
+        sourceProvider = nil; statusSink = nil; liveSink = nil
     }
 
     /// Best-effort synchronous release for application termination so the
@@ -109,7 +149,8 @@ import Foundation
         closeDevice(releaseLighting: true, waitSynchronously: true)
         if let manager { IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) }
         manager = nil; blockedDevice = nil
-        colorProvider = nil; statusSink = nil
+        engine.reset()
+        sourceProvider = nil; statusSink = nil; liveSink = nil
     }
 
     func stopAndWait() async -> Bool {
@@ -121,53 +162,143 @@ import Foundation
         return !closing
     }
 
+    private func elapsedSeconds() -> Double {
+        let d = animationOrigin.duration(to: .now)
+        return Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18
+    }
+
     private func publish(_ message: String) {
         guard message != statusMessage else { return }
         statusMessage = message
         statusSink?(message)
     }
 
-    private func tick() {
-        guard let manager, let colorProvider, !closing else { return }
-        let desiredColor = colorProvider()
-        guard let desiredColor else {
+    private func tick(forceDiscovery: Bool) {
+        guard let manager, let sourceProvider, !closing else { return }
+        let source = sourceProvider()
+        if case .off = source {
             if device != nil {
                 closeDevice(releaseLighting: true, waitSynchronously: false)
                 publish("氛围灯跟随已关闭；已交还键盘原生灯效。")
             } else {
                 publish("氛围灯跟随已关闭；已保持键盘原生灯效。")
             }
+            liveSink?(AmbientLiveSnapshot(rgb: nil, label: "已关闭 · 键盘原生灯效", hardwareActive: false))
             return
         }
-        let devices = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> ?? []
-        let candidates = devices.filter { Self.identity($0).matches }
-        candidateCount = candidates.count
-        if let blockedDevice, !devices.contains(blockedDevice) { self.blockedDevice = nil }
 
-        if let device {
-            guard devices.contains(device) else {
-                closeDevice(releaseLighting: false, waitSynchronously: false)
-                publish("MADE90 顶部氛围灯已断开，等待重新接入。")
+        let now = elapsedSeconds()
+        if case .dynamic(let sessions, _) = source {
+            engine.observe(sessions: sessions, now: now)
+        }
+
+        let discoveryInterval: Duration = device == nil ? .milliseconds(600) : .milliseconds(2000)
+        let shouldCheckDevices = forceDiscovery
+            || (lastDiscoveryCheck.map { $0.duration(to: .now) >= discoveryInterval } ?? true)
+        if shouldCheckDevices {
+            lastDiscoveryCheck = .now
+            let devices = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> ?? []
+            let candidates = devices.filter { Self.identity($0).matches }
+            candidateCount = candidates.count
+            if let blockedDevice, !devices.contains(blockedDevice) { self.blockedDevice = nil }
+
+            if let device {
+                if !devices.contains(device) {
+                    closeDevice(releaseLighting: false, waitSynchronously: false)
+                    publish("MADE90 顶部氛围灯已断开，等待重新接入。")
+                    liveSink?(AmbientLiveSnapshot(rgb: nil, label: "键盘已断开", hardwareActive: false))
+                    return
+                }
+            } else {
+                guard !candidates.isEmpty else {
+                    publish("等待 MADE90 顶部氛围灯接口（0xFF60，需有线或 2.4G）。")
+                    liveSink?(AmbientLiveSnapshot(rgb: nil, label: "等待 MADE90 接入", hardwareActive: false))
+                    return
+                }
+                guard candidates.count == 1, let candidate = candidates.first else {
+                    publish("检测到多个 MADE90 氛围灯接口；请只连接一把键盘。")
+                    return
+                }
+                guard candidate != blockedDevice else { return }
+                open(candidate, source: source, now: now)
                 return
             }
-            guard !writing else { return }
-            let needsKeepalive = lastWriteAt.map { $0.duration(to: .now) >= .milliseconds(550) } ?? true
-            if !takenOver || lastColor != desiredColor || needsKeepalive {
-                render(colorHex: desiredColor)
-            }
-            return
         }
 
-        guard !candidates.isEmpty else {
-            publish("等待 MADE90 顶部氛围灯接口（0xFF60，需有线或 2.4G）。")
+        guard device != nil, !writing else { return }
+        renderIfNeeded(source: source, now: now)
+    }
+
+    private func renderIfNeeded(source: Made90AmbientSource, now: Double) {
+        switch source {
+        case .off:
             return
+        case .solid(let colorHex):
+            let needsKeepalive = lastWriteAt.map { $0.duration(to: .now) >= .milliseconds(550) } ?? true
+            guard !takenOver || lastSolidColor != colorHex || lastDynamicState != nil || needsKeepalive else { return }
+            do {
+                let rgb = Self.solidRGBBytes(colorHex)
+                let packets = try Made90LightingPreview.ambientReports(colorHex: colorHex, target: target)
+                sendFrame(rgbPackets: packets, solidColor: colorHex, rgb: rgb, state: nil, displayLabel: "单色跟随 #\(colorHex.uppercased())")
+            } catch {
+                publish("生成 MADE90 顶部氛围灯数据失败。")
+            }
+        case .dynamic(_, let config):
+            let currentState = engine.activeState(at: now, config: config)
+            let frameInterval: Duration = target == .wired ? .milliseconds(18) : .milliseconds(65)
+            let due = lastFrameStart.map { $0.duration(to: .now) >= frameInterval } ?? true
+            guard !takenOver || lastDynamicState != currentState || due else { return }
+            let output = engine.render(at: now, config: config)
+            switch output {
+            case .releaseNative:
+                lastDynamicState = currentState
+                lastDisplayLabel = output.statusLabel
+                if takenOver {
+                    releaseTakeoverKeepingOpen(label: output.statusLabel)
+                } else {
+                    publish("顶部氛围灯（\(target.label) · \(output.statusLabel)）。")
+                    liveSink?(AmbientLiveSnapshot(rgb: nil, label: output.statusLabel, hardwareActive: false))
+                }
+            case .frame(let state, _, let rgb):
+                let keepaliveDue = lastWriteAt.map { $0.duration(to: .now) >= .milliseconds(700) } ?? true
+                if takenOver && lastDynamicState == state && lastSentRGB == rgb && !keepaliveDue {
+                    return
+                }
+                do {
+                    let packets = try Made90LightingPreview.ambientReports(rgb: rgb, target: target)
+                    let label = engine.isPreviewActive ? "预览 · \(output.statusLabel)" : output.statusLabel
+                    sendFrame(rgbPackets: packets, solidColor: nil, rgb: rgb, state: state, displayLabel: label)
+                } catch {
+                    publish("生成 MADE90 顶部氛围灯动效失败。")
+                }
+            }
         }
-        guard candidates.count == 1, let candidate = candidates.first else {
-            publish("检测到多个 MADE90 氛围灯接口；请只连接一把键盘。")
-            return
+    }
+
+    private func releaseTakeoverKeepingOpen(label: String) {
+        guard let device, takenOver, !writing else { return }
+        writing = true
+        let token = generation
+        let cancellation = writeCancellation
+        let releasePacket = Made90LightingPreview.takeover(false, target: target)
+        writes.async { [weak self] in
+            guard !cancellation.isCancelled else { return }
+            let result = releasePacket.withUnsafeBytes { raw in
+                IOHIDDeviceSetReport(device, kIOHIDReportTypeOutput, 0, raw.bindMemory(to: UInt8.self).baseAddress!, releasePacket.count)
+            }
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == token else { return }
+                self.writing = false
+                if result == kIOReturnSuccess {
+                    self.takenOver = false
+                    self.lastSentRGB = nil
+                    self.lastSolidColor = nil
+                    self.lastWriteAt = nil
+                    self.publish("顶部氛围灯（\(self.target.label) · \(label)）。")
+                    self.liveSink?(AmbientLiveSnapshot(rgb: nil, label: label, hardwareActive: false))
+                }
+            }
         }
-        guard candidate != blockedDevice else { return }
-        open(candidate, initialColor: desiredColor)
     }
 
     private static func discoveryManager() -> IOHIDManager {
@@ -196,7 +327,7 @@ import Foundation
                                      hasRawLightingCollection: hasRawLightingCollection(device))
     }
 
-    private func open(_ candidate: IOHIDDevice, initialColor: String) {
+    private func open(_ candidate: IOHIDDevice, source: Made90AmbientSource, now: Double) {
         let id = Self.identity(candidate)
         let result = IOHIDDeviceOpen(candidate, IOOptionBits(kIOHIDOptionsTypeNone))
         guard result == kIOReturnSuccess else {
@@ -207,7 +338,11 @@ import Foundation
         device = candidate
         target = id.target
         takenOver = false
-        lastColor = nil
+        lastSolidColor = nil
+        lastSentRGB = nil
+        lastDynamicState = nil
+        lastDisplayLabel = nil
+        lastFrameStart = nil
         lastWriteAt = nil
         let maxReport = (IOHIDDeviceGetProperty(candidate, kIOHIDMaxInputReportSizeKey as CFString) as? NSNumber)?.intValue ?? 64
         let newBuffer = InputBuffer(count: max(64, maxReport))
@@ -221,7 +356,7 @@ import Foundation
         }, Unmanaged.passUnretained(self).toOpaque())
         IOHIDDeviceScheduleWithRunLoop(candidate, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
         publish("已发现 MADE90 顶部氛围灯（\(target.label)），正在接管顶部光幕…")
-        render(colorHex: initialColor)
+        renderIfNeeded(source: source, now: now)
     }
 
     private func receiveAck(_ report: Data) {
@@ -245,29 +380,23 @@ import Foundation
 
     private func updateConnectedStatus() {
         guard device != nil, takenOver else { return }
-        let colorText = lastColor.map { "#\($0.uppercased())" } ?? "—"
+        let modeText = lastDisplayLabel ?? "—"
         let ackNote = ackFrameCount > 0 ? "固件已应答" : "已交给系统"
-        publish("顶部 201 颗氛围灯已接管（\(target.label) · \(colorText) · \(ackNote)）。")
+        publish("顶部 201 颗氛围灯已接管（\(target.label) · \(modeText) · \(ackNote)）。")
     }
 
-    private func render(colorHex: String) {
+    private func sendFrame(rgbPackets: [Data], solidColor: String?, rgb: [UInt8]?, state: AmbientStateKey?, displayLabel: String) {
         guard let device, !writing else { return }
-        let packets: [Data]
         let activating = !takenOver
-        do {
-            var batch: [Data] = []
-            if activating {
-                batch.append(Made90LightingPreview.takeover(true, target: target))
-                batch.append(Made90LightingPreview.setZones(keys: false, ambient: true, target: target))
-            }
-            batch += try Made90LightingPreview.ambientReports(colorHex: colorHex, target: target)
-            packets = batch
-        } catch {
-            publish("生成 MADE90 顶部氛围灯数据失败。")
-            return
+        var packets: [Data] = []
+        if activating {
+            packets.append(Made90LightingPreview.takeover(true, target: target))
+            packets.append(Made90LightingPreview.setZones(keys: false, ambient: true, target: target))
         }
+        packets += rgbPackets
 
         writing = true
+        lastFrameStart = .now
         let token = generation
         let cancellation = writeCancellation
         let activeTarget = target
@@ -293,15 +422,16 @@ import Foundation
                 self.writing = false
                 if result == kIOReturnSuccess {
                     if activating { self.takenOver = true }
-                    self.lastColor = colorHex
+                    self.lastSolidColor = solidColor
+                    self.lastSentRGB = rgb
+                    self.lastDynamicState = state
+                    self.lastDisplayLabel = displayLabel
                     self.lastWriteAt = .now
                     self.framesSent += 1
                     self.updateConnectedStatus()
-                    let latest = self.colorProvider?()
-                    if latest == nil {
-                        self.tick()
-                    } else if let latest, latest != self.lastColor {
-                        self.render(colorHex: latest)
+                    self.liveSink?(AmbientLiveSnapshot(rgb: rgb, label: displayLabel, hardwareActive: true))
+                    if let source = self.sourceProvider?(), case .off = source {
+                        self.tick(forceDiscovery: false)
                     }
                 } else {
                     self.writeFailures += 1
@@ -321,7 +451,7 @@ import Foundation
         generation += 1; writing = false
         let shouldRelease = releaseLighting && takenOver
         let activeTarget = target
-        takenOver = false; lastColor = nil; lastWriteAt = nil
+        takenOver = false; lastSolidColor = nil; lastSentRGB = nil; lastDynamicState = nil; lastDisplayLabel = nil; lastFrameStart = nil; lastWriteAt = nil
         guard let device else { return }
         self.device = nil
         let oldBuffer = buffer
@@ -349,16 +479,28 @@ import Foundation
             _ = done.wait(timeout: .now() + .milliseconds(400))
         }
     }
+
+    private static func solidRGBBytes(_ hex: String) -> [UInt8]? {
+        guard let value = DeckFrame.rgbValue(hex) else { return nil }
+        let r = UInt8((value >> 16) & 0xff), g = UInt8((value >> 8) & 0xff), b = UInt8(value & 0xff)
+        var out = [UInt8]()
+        out.reserveCapacity(Made90LightingPreview.ambientLampCount * 3)
+        for _ in 0..<Made90LightingPreview.ambientLampCount {
+            out.append(r); out.append(g); out.append(b)
+        }
+        return out
+    }
 }
 
 /// Standalone CLI check for the 201-LED top ambient light bar (`0xFF60 / 0x61`).
-/// Takes over ambient-only, shows blue then amber, checks firmware ACKs, and
-/// cleanly releases back to onboard lighting.
+/// Demos all 4 priority animations (white slow breath -> blue ping-pong ->
+/// yellow fast breath -> red 5x flash), verifies firmware ACKs, and cleanly
+/// releases back to onboard lighting.
 @MainActor enum Made90AmbientCheck {
     struct Options {
         let seconds: Int
         init?(arguments: [String]) {
-            var seconds = 4, seen = Set<String>()
+            var seconds = 8, seen = Set<String>()
             var index = 0
             while index < arguments.count {
                 let arg = arguments[index]; index += 1
@@ -366,7 +508,7 @@ import Foundation
                 switch arg {
                 case "--made90-ambient-check": break
                 case "--seconds":
-                    guard index < arguments.count, let count = Int(arguments[index]), (1...15).contains(count) else { return nil }
+                    guard index < arguments.count, let count = Int(arguments[index]), (1...20).contains(count) else { return nil }
                     seconds = count; index += 1
                 default: return nil
                 }
@@ -380,16 +522,34 @@ import Foundation
         FileHandle.standardError.write(Data((message + "\n").utf8))
     }
 
+    private static func demoSession(id: String, status: String, pending: Int? = nil) -> DeckSession {
+        DeckSession(
+            thread: T3Thread(threadId: id, projectId: "demo", title: id, link: nil, status: status,
+                             model: nil, providerInstanceId: nil, updatedAt: nil, pinned: false,
+                             settled: false, blockedOnThreadWait: false, pendingRequestCount: pending, archived: false),
+            project: DeckProject(path: "/tmp/demo")
+        )
+    }
+
     static func run(_ options: Options) async -> Int32 {
         let controller = Made90AmbientController()
-        var color = "58A7FF"
-        log("MADE90 顶部 201 颗氛围灯验证（\(options.seconds) 秒）：先亮蓝色，再切琥珀色，结束后自动恢复原灯效。")
-        controller.start(color: { color }, status: { log($0) })
-        let half = max(1, options.seconds / 2)
-        try? await Task.sleep(for: .seconds(half))
-        color = "FFBF58"
+        var sessions: [DeckSession] = []
+        log("MADE90 顶部 201 颗氛围灯动效验证（\(options.seconds) 秒）：白色慢呼吸 → 蓝色左右往返呼吸 → 黄色快呼吸 → 红色闪烁 5 次（亮 0.5s/停 0.25s），结束后自动恢复原灯效。")
+        controller.start(source: { .dynamic(sessions: sessions, config: .standard) }, status: { log($0) })
+        let stepMs = max(350, (options.seconds * 1000) / 4)
+        try? await Task.sleep(for: .milliseconds(stepMs))
+        sessions = [demoSession(id: "run-1", status: "running", pending: 0)]
         controller.syncNow()
-        try? await Task.sleep(for: .seconds(max(1, options.seconds - half)))
+        try? await Task.sleep(for: .milliseconds(stepMs))
+        sessions = [demoSession(id: "run-1", status: "running", pending: 0),
+                    demoSession(id: "wait-1", status: "running", pending: 1)]
+        controller.syncNow()
+        try? await Task.sleep(for: .milliseconds(stepMs))
+        sessions = [demoSession(id: "run-1", status: "running", pending: 0),
+                    demoSession(id: "wait-1", status: "running", pending: 1),
+                    demoSession(id: "err-1", status: "failed", pending: 0)]
+        controller.syncNow()
+        try? await Task.sleep(for: .milliseconds(max(4400, stepMs)))
         let result = controller.snapshot()
         let closed = await controller.stopAndWait()
         let passed = result.active && closed && result.writeFailures == 0 && result.ackRejectedCount == 0 && result.ackFrameCount > 0

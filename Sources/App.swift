@@ -68,13 +68,18 @@ import UserNotifications
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         let defaultProject = defaultProjectPath()
-        store = DeckStore(client: T3Client.discover(), persistence: .standard(), defaultProject: defaultProject)
+        store = DeckStore(client: T3Client.discover(), persistence: .standard(), defaultProject: defaultProject, desktop: MacT3DesktopController())
         let hosting = NSHostingController(rootView: DeckView(store: store))
         window = NSWindow(contentViewController: hosting)
         window.title = "AgentDeck · T3 Code"
-        window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-        window.setContentSize(NSSize(width: 940, height: 710))
-        window.minSize = NSSize(width: 780, height: 600)
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.toolbar = NSToolbar()
+        window.toolbarStyle = .unified
+        window.titlebarSeparatorStyle = .none
+        window.setContentSize(NSSize(width: 1040, height: 740))
+        window.minSize = NSSize(width: 900, height: 640)
         window.isReleasedWhenClosed = false
         window.center()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -93,6 +98,10 @@ import UserNotifications
         }
         store.preferencesChanged = { [weak self] in self?.updatePreferences() }
         store.didTransition = { [weak self] session in self?.notify(session) }
+        store.ambientPreviewRequested = { [weak self] request in
+            guard let self, self.nativeAmbientEnabled else { return }
+            self.ambient.triggerPreview(request, config: self.store.preferences.lighting)
+        }
         hotkeys.action = { [weak self] input in
             guard let self else { return }
             if let input { self.store.input(input) }
@@ -250,7 +259,7 @@ import UserNotifications
             RunLoop.main.run()
         } else if args.contains("--made90-ambient-check") {
             guard let options = Made90AmbientCheck.Options(arguments: Array(args.dropFirst())) else {
-                print("Usage: AgentDeck --made90-ambient-check [--seconds 1...15]"); exit(1)
+                print("Usage: AgentDeck --made90-ambient-check [--seconds 1...20]"); exit(1)
             }
             Task { exit(await Made90AmbientCheck.run(options)) }
             RunLoop.main.run()

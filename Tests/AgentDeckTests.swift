@@ -185,7 +185,7 @@ private func check(_ condition: Bool, _ description: String) throws {
         let legacy = PreferenceStore(url: dir.appendingPathComponent("legacy.json"))
         try Data("{\"followSlot\":99,\"refreshSeconds\":0,\"commands\":[],\"colors\":{\"running\":\"#abcDEF\",\"error\":\"bad\"}}".utf8).write(to: legacy.url)
         let migrated = legacy.load(defaultProject: nil)
-        try check(migrated.warning == nil && migrated.value.commands.count == 7 && migrated.value.followSlot == 0 && migrated.value.refreshSeconds == 5 && migrated.value.colors == ["running": "ABCDEF"], "Legacy settings normalize missing and invalid values")
+        try check(migrated.warning == nil && migrated.value.commands.count == 7 && migrated.value.followSlot == SessionBoard.dynamicAmbient && migrated.value.refreshSeconds == 5 && migrated.value.colors == ["running": "ABCDEF"], "Legacy settings normalize missing and invalid values")
         var gate = CommandGate()
         let row = DeckSession(thread: thread("gate", status: "running"), project: project)
         try gate.prepareSend(selection: row, prompt: "first")
@@ -245,6 +245,9 @@ private func check(_ condition: Bool, _ description: String) throws {
         }
         try await testCodexWire(project: project, persistence: prefsStore)
         try testHardwareHandshake()
+        try testAmbientAnimations(project: project)
+        try await testSlotBindingAndActivation(dir: dir)
+        try await testGlobalProjectDiscovery(dir: dir)
         let freshHardware = DeckPreferences.initial(project: nil)
         try check(!freshHardware.nativeKeyboard && !freshHardware.nativeCommands && !freshHardware.nativeAmbient, "Native HID, command mapping, and ambient light are opt-in")
         let hardwarePrefsStore = PreferenceStore(url: dir.appendingPathComponent("hardware-prefs.json"))
@@ -507,6 +510,274 @@ private func check(_ condition: Bool, _ description: String) throws {
         let writes = await fake.writes
         try check(writes == 0, "Wire simulation never writes to runtime")
     }
+
+    private static func testAmbientAnimations(project: DeckProject) throws {
+        func frameBytes(_ out: Made90AmbientOutput) throws -> [UInt8] {
+            guard case .frame(_, _, let rgb) = out else { throw Failure(description: "Expected RGB frame output") }
+            return rgb
+        }
+        try check(Made90AmbientEngine.horizontalPositions.count == 201
+            && Made90AmbientEngine.horizontalPositions[0] == 0.0
+            && Made90AmbientEngine.horizontalPositions[67] == 1.0
+            && abs(Made90AmbientEngine.horizontalPositions[69] - (4.0 / 67.0)) < 0.0001
+            && Made90AmbientEngine.horizontalPositions[200] == 1.0,
+            "MADE90 ambient geometry covers 201 lamps across three aligned rows")
+        let std = AmbientLightingConfig.standard
+        let idleRule = std.rule(for: .idle)
+        let runningRule = std.rule(for: .running)
+        let waitingRule = std.rule(for: .waiting)
+        let errorRule = std.rule(for: .error)
+
+        var engine = Made90AmbientEngine()
+        engine.observe(sessions: [], now: 0)
+        try check(engine.activeState(at: 0, config: std) == .idle, "No sessions select white slow breathing")
+        let idleLow = try frameBytes(engine.render(at: 0, config: std))
+        let idlePeak = try frameBytes(engine.render(at: idleRule.periodSeconds / 2, config: std))
+        try check(idleLow.count == 603 && idlePeak[0] > idleLow[0] && abs(Int(idlePeak[0]) - Int(idlePeak[2])) <= 12,
+            "White slow breathing modulates brightness across its slow period")
+
+        // Focus preset releases back to keyboard onboard lighting when idle, then re-claims on running
+        var focusEngine = Made90AmbientEngine()
+        focusEngine.observe(sessions: [], now: 0)
+        try check(focusEngine.render(at: 0, config: .focus) == .releaseNative(state: .idle),
+            "Focus preset releases lighting back to keyboard native effects when idle")
+        let running = DeckSession(thread: thread("r1", status: "running", pending: 0), project: project)
+        focusEngine.observe(sessions: [running], now: 1.0)
+        if case .frame(let st, _, _) = focusEngine.render(at: 1.0, config: .focus) {
+            try check(st == .running, "Focus preset automatically re-acquires ambient lighting when work starts")
+        } else { throw Failure(description: "Focus preset failed to re-acquire on running") }
+
+        // Smooth 0.85s crossfade & zero-snap mid-transition interruption
+        var xfEngine = Made90AmbientEngine()
+        xfEngine.observe(sessions: [], now: 0)
+        _ = xfEngine.render(at: 0, config: std)
+        xfEngine.observe(sessions: [running], now: 1.0)
+        let xfStart = try frameBytes(xfEngine.render(at: 1.0, config: std))
+        let xfMid = try frameBytes(xfEngine.render(at: 1.0 + std.transitionSeconds / 2, config: std))
+        let xfEnd = try frameBytes(xfEngine.render(at: 1.0 + std.transitionSeconds + 0.05, config: std))
+        let expectedStartWhite = xfEngine.renderRule(idleRule, now: 1.0)
+        let expectedEndBlue = xfEngine.renderRule(runningRule, now: 1.0 + std.transitionSeconds + 0.05)
+        try check(xfStart == expectedStartWhite && xfEnd == expectedEndBlue && xfMid[0] > expectedEndBlue[0] && xfMid[2] > 0,
+            "Ambient lighting smoothly crossfades between effects over 0.85s")
+
+        var interruptEngine = Made90AmbientEngine()
+        interruptEngine.observe(sessions: [], now: 0)
+        _ = interruptEngine.render(at: 0, config: std)
+        interruptEngine.observe(sessions: [running], now: 1.0)
+        _ = interruptEngine.render(at: 1.0, config: std)
+        let midWhiteToBlue = try frameBytes(interruptEngine.render(at: 1.4, config: std))
+        let waiting = DeckSession(thread: thread("w1", status: "running", pending: 1), project: project)
+        interruptEngine.observe(sessions: [running, waiting], now: 1.4)
+        let firstInterruptFrame = try frameBytes(interruptEngine.render(at: 1.4, config: std))
+        try check(firstInterruptFrame == midWhiteToBlue,
+            "Interrupting mid-crossfade continues smoothly from the last rendered frame without snapping")
+
+        // Blue ping-pong left -> right -> left
+        var sweepEngine = Made90AmbientEngine()
+        sweepEngine.observe(sessions: [running], now: 0.0)
+        let atLeft = try frameBytes(sweepEngine.render(at: 0.0, config: std))
+        let atRight = try frameBytes(sweepEngine.render(at: runningRule.periodSeconds / 2, config: std))
+        let backLeft = try frameBytes(sweepEngine.render(at: runningRule.periodSeconds, config: std))
+        let beforeLoop = try frameBytes(sweepEngine.render(at: runningRule.periodSeconds - 0.02, config: std))
+        let afterLoop = try frameBytes(sweepEngine.render(at: runningRule.periodSeconds + 0.02, config: std))
+        try check(Int(atLeft[0 * 3 + 2]) > Int(atLeft[67 * 3 + 2])
+            && Int(atRight[67 * 3 + 2]) > Int(atRight[0 * 3 + 2])
+            && Int(backLeft[0 * 3 + 2]) > Int(backLeft[67 * 3 + 2])
+            && abs(Int(beforeLoop[2]) - Int(afterLoop[2])) <= 3,
+            "Blue running sweep ping-pongs smoothly left -> right -> left with zero wrap jump")
+        let sweepPackets = try Made90LightingPreview.ambientReports(rgb: atLeft, target: .wired)
+        try check(sweepPackets.count == 12 && sweepPackets.allSatisfy { $0.count == 64 && $0[4] == 0x00 },
+            "Per-LED 201-lamp animation encodes into 12 wired Raw HID packets")
+
+        // Yellow fast breathing overrides running
+        var waitEngine = Made90AmbientEngine()
+        waitEngine.observe(sessions: [running, waiting], now: 2.0)
+        try check(waitEngine.activeState(at: 2.0, config: std) == .waiting, "Waiting approval overrides running blue sweep")
+        let waitLow = waitEngine.renderRule(waitingRule, now: 0)
+        let waitPeak = waitEngine.renderRule(waitingRule, now: waitingRule.periodSeconds / 2)
+        try check(waitPeak[0] > waitLow[0] && waitPeak[1] > waitPeak[2] && waitingRule.periodSeconds < idleRule.periodSeconds,
+            "Yellow waiting effect breathes noticeably faster than idle white")
+
+        // Red 5x flash (0.50s on, 0.25s off = 3.75s) overrides yellow & blue, ignores settled errors
+        let settledFailed = DeckSession(thread: T3Thread(threadId: "e-old", projectId: "p", title: "Old err", link: nil, status: "failed", model: nil, providerInstanceId: nil, updatedAt: "2026-12-09T00:00:00Z", pinned: false, settled: true, blockedOnThreadWait: false, pendingRequestCount: 0, archived: false), project: project)
+        var errEngine = Made90AmbientEngine()
+        errEngine.observe(sessions: [running, settledFailed], now: 1.0)
+        try check(errEngine.activeState(at: 1.0, config: std) == .running, "Settled historical failure does not trigger red error flash")
+
+        let failed = DeckSession(thread: thread("e1", status: "failed", pending: 0), project: project)
+        errEngine.observe(sessions: [running, waiting, failed], now: 10.0)
+        try check(errEngine.activeState(at: 10.0, config: std) == .error, "Failure overrides waiting and running with red 5x flash")
+        var onFlashes = 0, offGaps = 0
+        for cycle in 0..<errorRule.flashCount {
+            let base = 10.0 + Double(cycle) * errorRule.flashCycleSeconds
+            let onSample = try frameBytes(errEngine.render(at: base + 0.25, config: std))
+            let offSample = try frameBytes(errEngine.render(at: base + 0.62, config: std))
+            if onSample[0] > 200 && onSample[1] < 80 { onFlashes += 1 }
+            if offSample[0] == 0 && offSample[1] == 0 && offSample[2] == 0 { offGaps += 1 }
+        }
+        try check(onFlashes == 5 && offGaps == 5 && abs(errorRule.flashBurstDuration - 3.75) < 0.001,
+            "Error burst produces 5 distinct red flashes (0.50s on, 0.25s off, 3.75s total)")
+        let afterBurst = 10.0 + errorRule.flashBurstDuration + 0.05
+        try check(errEngine.activeState(at: afterBurst, config: std) == .waiting, "After 5 red flashes, ambient yields back to next priority (yellow)")
+        errEngine.observe(sessions: [running, waiting, failed], now: afterBurst + 1.0)
+        try check(errEngine.activeState(at: afterBurst + 1.0, config: std) == .waiting, "Persistent unchanged failure does not re-trigger red burst")
+        errEngine.observe(sessions: [running, waiting], now: afterBurst + 2.0)
+        errEngine.observe(sessions: [running, waiting, failed], now: afterBurst + 3.0)
+        try check(errEngine.activeState(at: afterBurst + 3.0, config: std) == .error, "New failure after recovery triggers another 5-flash red burst")
+
+        // Custom priority reorder (waiting > error) + preview mode
+        var customOrder = std
+        customOrder.movePriority(.waiting, by: -1)
+        try check(customOrder.priorityOrder.first == .waiting && errEngine.activeState(at: afterBurst + 3.1, config: customOrder) == .waiting,
+            "Custom lighting priority order is respected")
+        var previewEngine = Made90AmbientEngine()
+        previewEngine.observe(sessions: [], now: 0)
+        previewEngine.startPreview(.state(.waiting), at: 1.0, config: std)
+        try check(previewEngine.activeState(at: 2.0, config: std) == .waiting && previewEngine.activeState(at: 5.0, config: std) == .idle,
+            "Live ambient preview overrides current state temporarily then returns cleanly")
+
+        try check(DeckSession(thread: thread("s1", status: "starting"), project: project).state == .running
+            && DeckSession(thread: thread("p1", status: "preparing"), project: project).state == .running
+            && DeckSession(thread: thread("q1", status: "queued"), project: project).state == .running,
+            "T3 starting/preparing/queued statuses map to running")
+
+        // Regression test for ABCD sidebar order: typing in A (turning A into working) keeps B at slot 2 (never jumps to C!)
+        var liveBoard = SessionBoard()
+        let sessA = DeckSession(thread: T3Thread(threadId: "A", projectId: "p", title: "A", link: nil, status: "completed", model: nil, providerInstanceId: nil, updatedAt: "2026-12-18T14:40:00Z", pinned: false, settled: false, blockedOnThreadWait: false, pendingRequestCount: 0, archived: false), project: project)
+        let sessB = DeckSession(thread: T3Thread(threadId: "B", projectId: "p", title: "B", link: nil, status: "completed", model: nil, providerInstanceId: nil, updatedAt: "2026-12-18T14:30:00Z", pinned: false, settled: true, blockedOnThreadWait: false, pendingRequestCount: 0, archived: false), project: project)
+        let sessC = DeckSession(thread: T3Thread(threadId: "C", projectId: "p", title: "C", link: nil, status: "completed", model: nil, providerInstanceId: nil, updatedAt: "2026-12-18T14:20:00Z", pinned: false, settled: false, blockedOnThreadWait: false, pendingRequestCount: 0, archived: false), project: project)
+        let sessD = DeckSession(thread: T3Thread(threadId: "D", projectId: "p", title: "D", link: nil, status: "failed", model: nil, providerInstanceId: nil, updatedAt: "2026-12-09T10:00:00Z", pinned: false, settled: true, blockedOnThreadWait: false, pendingRequestCount: 0, archived: false), project: project)
+        liveBoard.replace([sessD, sessC, sessB, sessA], favorites: [], autoSort: true)
+        try check(liveBoard.slots.compactMap { $0?.id } == ["A", "B", "C", "D"],
+            "Live sidebar ordering preserves strict updatedAt order (ABCD) without letting old unsettled/failed threads jump ahead of B")
+        let sessAWorking = DeckSession(thread: T3Thread(threadId: "A", projectId: "p", title: "A", link: nil, status: "running", model: nil, providerInstanceId: nil, updatedAt: "2026-12-18T14:45:00Z", pinned: false, settled: false, blockedOnThreadWait: false, pendingRequestCount: 0, archived: false), project: project)
+        liveBoard.replace([sessD, sessC, sessB, sessAWorking], favorites: [], autoSort: true)
+        try check(liveBoard.slots.compactMap { $0?.id } == ["A", "B", "C", "D"],
+            "When A turns working, A stays at slot 1 and slot 2 remains B (never skips to C)")
+        let sessCWorking = DeckSession(thread: T3Thread(threadId: "C", projectId: "p", title: "C", link: nil, status: "running", model: nil, providerInstanceId: nil, updatedAt: "2026-12-18T14:46:00Z", pinned: false, settled: false, blockedOnThreadWait: false, pendingRequestCount: 0, archived: false), project: project)
+        liveBoard.replace([sessD, sessCWorking, sessB, sessAWorking], favorites: [], autoSort: true)
+        try check(liveBoard.slots.compactMap { $0?.id } == ["C", "A", "B", "D"],
+            "Live Working Shelf promotes actively running threads ahead of idle/completed threads")
+    }
+
+    @MainActor private static func testSlotBindingAndActivation(dir: URL) async throws {
+        let projectDirA = dir.appendingPathComponent("proj-with-thread", isDirectory: true)
+        let projectDirB = dir.appendingPathComponent("proj-empty", isDirectory: true)
+        try FileManager.default.createDirectory(at: projectDirA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: projectDirB, withIntermediateDirectories: true)
+        let slotPrefs = PreferenceStore(url: dir.appendingPathComponent("slot-binding-prefs.json"))
+        let desktop = FakeDesktop()
+        let multiT3 = SlotBindingT3Fake(activePath: projectDirA.path)
+        let store = DeckStore(client: multiT3, persistence: slotPrefs, defaultProject: projectDirA.path, desktop: desktop)
+        try check(store.addProject(projectDirB.path), "Second project added for slot binding test")
+        guard let projA = store.preferences.projects.first(where: { $0.path == projectDirA.path }),
+              let projB = store.preferences.projects.first(where: { $0.path == projectDirB.path }) else {
+            throw Failure(description: "Missing projects for slot binding test")
+        }
+        await store.refresh()
+        // Unbound populated slot 0 (A1) -> opens slot's T3 thread directly (no Cmd+1 needed)
+        store.activateSlot(0)
+        try await Task.sleep(for: .milliseconds(50))
+        try check(desktop.openedThreads == ["projA-thread"] && desktop.shortcuts.isEmpty,
+                  "Unbound populated A1 opens its T3 thread directly without Cmd+1")
+
+        // Unbound empty slot 2 (A3) -> falls back to T3 + Cmd+3
+        store.activateSlot(2)
+        try await Task.sleep(for: .milliseconds(50))
+        try check(desktop.shortcuts == [3], "Unbound empty A3 falls back to T3 and Cmd+3")
+
+        // Bind A1 -> projA (has thread), A2 -> projB (no threads)
+        try check(store.edit(.bindSlotProject(0, projA.id)) && store.edit(.bindSlotProject(1, projB.id)),
+                  "Slot project bindings persist")
+        let reloaded = slotPrefs.load(defaultProject: nil).value
+        try check(reloaded.slotProjectID(at: 0) == projA.id && reloaded.slotProjectID(at: 1) == projB.id,
+                  "Slot bindings round-trip through preferences.json")
+
+        // Bound A1 with existing session -> opens thread directly without Cmd+1
+        store.activateSlot(0)
+        try await Task.sleep(for: .milliseconds(50))
+        try check(desktop.openedThreads == ["projA-thread", "projA-thread"] && desktop.shortcuts == [3],
+                  "Bound A1 jumps directly to its project's T3 thread")
+
+        // Bound A2 with empty project -> opens project in T3 to create a new session
+        store.activateSlot(1)
+        try await Task.sleep(for: .milliseconds(80))
+        let openedProjects = await multiT3.openedProjects
+        try check(openedProjects == [projB.path] && desktop.activateCount >= 1,
+                  "Bound A2 with no sessions opens that project in T3 to create a new session")
+
+        // Removing a project cleans up its slot binding
+        store.removeProject(projB.id)
+        try check(store.preferences.slotProjectID(at: 1) == nil, "Removing a project unbinds its slot")
+    }
+
+    @MainActor private static func testGlobalProjectDiscovery(dir: URL) async throws {
+        let autoDir = dir.appendingPathComponent("auto-discovered-repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: autoDir, withIntermediateDirectories: true)
+        let discovered = DeckProject(path: autoDir.path)
+        let fake = GlobalDiscoveryT3Fake(projects: [discovered])
+        let prefs = PreferenceStore(url: dir.appendingPathComponent("global-watch-prefs.json"))
+        let store = DeckStore(client: fake, persistence: prefs, defaultProject: nil)
+        try check(store.preferences.watchAllT3Projects && store.preferences.projects.isEmpty,
+                  "Global T3 project discovery is enabled by default without manual projects")
+        await store.refresh()
+        try check(store.allProjects.map(\.path) == [autoDir.path] && store.sessions.count == 1 && store.runningCount == 1,
+                  "Global discovery monitors T3 projects and sessions with zero manual configuration")
+        try check(store.edit(.watchAllT3Projects(false)), "Global discovery can be disabled")
+        await store.refresh()
+        try check(store.allProjects.isEmpty && store.sessions.isEmpty,
+                  "Disabling global discovery stops polling auto-discovered projects")
+    }
+}
+
+private actor GlobalDiscoveryT3Fake: T3Serving {
+    let projects: [DeckProject]
+    init(projects: [DeckProject]) { self.projects = projects }
+    func listProjects() async -> [DeckProject] { projects }
+    func list(project: DeckProject) async throws -> [T3Thread] {
+        [T3Thread(threadId: "global-1", projectId: project.id.uuidString, title: "Global Running",
+                  link: "https://app.t3.codes/threads/env/global-1", status: "running",
+                  model: "test", providerInstanceId: "claudeAgent", updatedAt: "2026-12-18T00:00:00Z",
+                  pinned: false, settled: nil, blockedOnThreadWait: false, pendingRequestCount: 0, archived: false)]
+    }
+    func detail(id: String) async throws -> T3Thread {
+        T3Thread(threadId: id, projectId: projects[0].id.uuidString, title: "Global Running",
+                 link: "https://app.t3.codes/threads/env/global-1", status: "running",
+                 model: "test", providerInstanceId: "claudeAgent", updatedAt: "2026-12-18T00:00:00Z",
+                 pinned: false, settled: nil, blockedOnThreadWait: false, pendingRequestCount: 0, archived: false)
+    }
+    func perform(_ intent: ActionIntent) async throws {}
+    func openProject(_ project: DeckProject) async throws {}
+}
+
+@MainActor private final class FakeDesktop: T3DesktopControlling {
+    var shortcuts: [Int] = []
+    var openedThreads: [String] = []
+    var activateCount = 0
+    func activateAndSelectShortcut(_ slotNumber: Int) async -> String? { shortcuts.append(slotNumber); return nil }
+    func openThread(_ session: DeckSession) async -> Bool { openedThreads.append(session.id); return true }
+    func activateApp() async -> Bool { activateCount += 1; return true }
+}
+
+private actor SlotBindingT3Fake: T3Serving {
+    let activePath: String
+    private(set) var openedProjects: [String] = []
+    init(activePath: String) { self.activePath = activePath }
+    func list(project: DeckProject) async throws -> [T3Thread] {
+        guard project.path == activePath else { return [] }
+        return [T3Thread(threadId: "projA-thread", projectId: "projA", title: "Active A",
+                         link: "https://app.t3.codes/threads/env/projA-thread", status: "running",
+                         model: "test", providerInstanceId: "claudeAgent", updatedAt: "2026-12-18T00:00:00Z",
+                         pinned: false, settled: nil, blockedOnThreadWait: false, pendingRequestCount: 0, archived: false)]
+    }
+    func detail(id: String) async throws -> T3Thread {
+        T3Thread(threadId: id, projectId: "projA", title: "Active A",
+                 link: "https://app.t3.codes/threads/env/projA-thread", status: "running",
+                 model: "test", providerInstanceId: "claudeAgent", updatedAt: "2026-12-18T00:00:00Z",
+                 pinned: false, settled: nil, blockedOnThreadWait: false, pendingRequestCount: 0, archived: false)
+    }
+    func perform(_ intent: ActionIntent) async throws {}
+    func openProject(_ project: DeckProject) async throws { openedProjects.append(project.path) }
 }
 
 private actor CodexRuntimeFake: T3Serving {

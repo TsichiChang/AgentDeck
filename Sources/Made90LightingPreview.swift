@@ -81,6 +81,7 @@ enum Made90LightingPreview {
     static let agentLampIDs = [82, 83, 84, 64, 65, 66]
     static let ambientStart = 97
     static let lampCount = 298
+    static let ambientLampCount = lampCount - ambientStart
 
     static func controlPacket(command: UInt8, payload: [UInt8], target: Target) -> Data {
         let crc = crc16(payload)
@@ -117,10 +118,14 @@ enum Made90LightingPreview {
 
     static func ambientReports(colorHex: String, target: Target) throws -> [Data] {
         let color = try parse(colorHex)
-        let count = lampCount - ambientStart
         var rgb: [UInt8] = []
-        rgb.reserveCapacity(count * 3)
-        for _ in 0..<count { rgb += color }
+        rgb.reserveCapacity(ambientLampCount * 3)
+        for _ in 0..<ambientLampCount { rgb += color }
+        return try ambientReports(rgb: rgb, target: target)
+    }
+
+    static func ambientReports(rgb: [UInt8], target: Target) throws -> [Data] {
+        guard rgb.count == ambientLampCount * 3 else { throw InvalidFrame.color }
         return chunkPackets(start: ambientStart, rgb: rgb, target: target)
     }
 

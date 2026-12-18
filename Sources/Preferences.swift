@@ -21,13 +21,16 @@ struct DeckProfile: Codable, Identifiable, Sendable {
     var commands: [DeckCommand]
     var colors: [String: String]
     var followSlot: Int
+    var lighting: AmbientLightingConfig?
 }
 
 struct DeckPreferences: Codable, Sendable {
     var projects: [DeckProject]
+    var watchAllT3Projects: Bool = true
+    var liveSlotOrder: Bool = true
     var commands: [DeckCommand] = DeckCommand.defaults
     var favorites: Set<String> = []
-    var followSlot: Int = 0
+    var followSlot: Int = SessionBoard.dynamicAmbient
     var refreshSeconds: Double = 5
     var globalHotkeys: Bool = false
     var notifications: Bool = false
@@ -35,9 +38,31 @@ struct DeckPreferences: Codable, Sendable {
     var nativeCommands: Bool = false
     var nativeAmbient: Bool = false
     var colors: [String: String] = [:]
+    var lighting: AmbientLightingConfig = .standard
     var profiles: [DeckProfile] = []
+    /// Per-slot project binding keyed by slot number ("1"..."6"). Unbound slots
+    /// stay absent and use T3's default Cmd+1..Cmd+6 shortcut selection.
+    var slotProjects: [String: UUID] = [:]
     static let refreshIntervals: [Double] = [3, 5, 10, 30]
     static func initial(project: String?) -> Self { .init(projects: project.map { [DeckProject(path: $0)] } ?? []) }
+
+    func slotProjectID(at index: Int) -> UUID? {
+        guard (0..<SessionBoard.size).contains(index) else { return nil }
+        return slotProjects[String(index + 1)]
+    }
+
+    func slotProject(at index: Int) -> DeckProject? {
+        guard let id = slotProjectID(at: index) else { return nil }
+        return projects.first { $0.id == id }
+    }
+
+    var indexedSlotProjects: [Int: UUID] {
+        var mapped: [Int: UUID] = [:]
+        for index in 0..<SessionBoard.size {
+            if let id = slotProjectID(at: index) { mapped[index] = id }
+        }
+        return mapped
+    }
 }
 
 // Older settings files may omit subsequently introduced fields. Preserve everything readable.
@@ -45,9 +70,11 @@ extension DeckPreferences {
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         projects = try values.decodeIfPresent([DeckProject].self, forKey: .projects) ?? []
+        watchAllT3Projects = try values.decodeIfPresent(Bool.self, forKey: .watchAllT3Projects) ?? true
+        liveSlotOrder = try values.decodeIfPresent(Bool.self, forKey: .liveSlotOrder) ?? true
         commands = try values.decodeIfPresent([DeckCommand].self, forKey: .commands) ?? DeckCommand.defaults
         favorites = try values.decodeIfPresent(Set<String>.self, forKey: .favorites) ?? []
-        followSlot = try values.decodeIfPresent(Int.self, forKey: .followSlot) ?? 0
+        followSlot = try values.decodeIfPresent(Int.self, forKey: .followSlot) ?? SessionBoard.dynamicAmbient
         refreshSeconds = try values.decodeIfPresent(Double.self, forKey: .refreshSeconds) ?? 5
         globalHotkeys = try values.decodeIfPresent(Bool.self, forKey: .globalHotkeys) ?? false
         notifications = try values.decodeIfPresent(Bool.self, forKey: .notifications) ?? false
@@ -55,15 +82,20 @@ extension DeckPreferences {
         nativeCommands = try values.decodeIfPresent(Bool.self, forKey: .nativeCommands) ?? false
         nativeAmbient = try values.decodeIfPresent(Bool.self, forKey: .nativeAmbient) ?? false
         colors = try values.decodeIfPresent([String: String].self, forKey: .colors) ?? [:]
+        lighting = try values.decodeIfPresent(AmbientLightingConfig.self, forKey: .lighting) ?? .standard
         profiles = try values.decodeIfPresent([DeckProfile].self, forKey: .profiles) ?? []
+        slotProjects = try values.decodeIfPresent([String: UUID].self, forKey: .slotProjects) ?? [:]
     }
 }
 
 enum PreferenceEdit {
     case addProject(String), removeProject(UUID), toggleFavorite(String)
+    case watchAllT3Projects(Bool), liveSlotOrder(Bool)
+    case bindSlotProject(Int, UUID?)
     case commandTitle(UUID, String), commandPrompt(UUID, String), resetCommands
     case refreshInterval(Double), hotkeys(Bool), notifications(Bool), nativeKeyboard(Bool), nativeCommands(Bool), nativeAmbient(Bool)
     case followSlot(Int), color(DeckState, String), resetColors
+    case updateLighting(AmbientLightingConfig), resetLighting
     case saveProfile(String), applyProfile(UUID), removeProfile(UUID)
 }
 
@@ -99,9 +131,24 @@ struct PreferenceStore {
             guard !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, FileManager.default.fileExists(atPath: normalized, isDirectory: &directory), directory.boolValue else { throw Rejection(message: "请选择存在的项目目录。") }
             guard !next.projects.contains(where: { $0.path == normalized }) else { throw Rejection(message: "这个项目已经添加。") }
             next.projects.append(DeckProject(path: normalized))
-        case .removeProject(let id): next.projects.removeAll { $0.id == id }
+        case .removeProject(let id):
+            next.projects.removeAll { $0.id == id }
+            next.slotProjects = next.slotProjects.filter { $0.value != id }
         case .toggleFavorite(let id):
             if next.favorites.contains(id) { next.favorites.remove(id) } else { next.favorites.insert(id) }
+        case .watchAllT3Projects(let value):
+            next.watchAllT3Projects = value
+        case .liveSlotOrder(let value):
+            next.liveSlotOrder = value
+        case .bindSlotProject(let index, let projectID):
+            guard (0..<SessionBoard.size).contains(index) else { throw Rejection(message: "无效的槽位编号。") }
+            let key = String(index + 1)
+            if let projectID {
+                guard next.projects.contains(where: { $0.id == projectID }) else { throw Rejection(message: "目标项目不存在。") }
+                next.slotProjects[key] = projectID
+            } else {
+                next.slotProjects.removeValue(forKey: key)
+            }
         case .commandTitle(let id, let title):
             guard let i = next.commands.firstIndex(where: { $0.id == id }) else { throw Rejection(message: "该命令已被替换。") }; next.commands[i].title = title
         case .commandPrompt(let id, let prompt):
@@ -119,13 +166,16 @@ struct PreferenceStore {
         case .color(let state, let raw):
             guard let color = Self.validColor(raw) else { throw Rejection(message: "颜色必须为六位 RGB HEX。") }; next.colors[state.rawValue] = color
         case .resetColors: next.colors.removeAll()
+        case .updateLighting(let config): next.lighting = config.normalized()
+        case .resetLighting: next.lighting = .standard
         case .saveProfile(let raw):
             let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty else { throw Rejection(message: "请输入配置档名称。") }
-            next.profiles.append(DeckProfile(name: name, commands: next.commands, colors: next.colors, followSlot: next.followSlot))
+            next.profiles.append(DeckProfile(name: name, commands: next.commands, colors: next.colors, followSlot: next.followSlot, lighting: next.lighting))
         case .applyProfile(let id):
             guard let profile = next.profiles.first(where: { $0.id == id }) else { throw Rejection(message: "该配置档不存在。") }
             next.commands = Self.freshCommands(profile.commands); next.colors = profile.colors; next.followSlot = profile.followSlot
+            if let savedLighting = profile.lighting { next.lighting = savedLighting.normalized() }
         case .removeProfile(let id): next.profiles.removeAll { $0.id == id }
         }
         next = Self.normalize(next)
@@ -179,20 +229,30 @@ struct PreferenceStore {
         }
         next.commands = normalizedCommands(value.commands)
         next.colors = normalizedColors(value.colors)
+        next.lighting = value.lighting.normalized()
         if !DeckPreferences.refreshIntervals.contains(value.refreshSeconds) { next.refreshSeconds = 5 }
-        if !Self.isValidFollowSlot(value.followSlot) { next.followSlot = 0 }
+        if !Self.isValidFollowSlot(value.followSlot) { next.followSlot = SessionBoard.dynamicAmbient }
+        let validProjectIDs = Set(next.projects.map(\.id))
+        var normalizedSlots: [String: UUID] = [:]
+        for slot in 1...SessionBoard.size {
+            let key = String(slot)
+            if let id = value.slotProjects[key], validProjectIDs.contains(id) {
+                normalizedSlots[key] = id
+            }
+        }
+        next.slotProjects = normalizedSlots
         next.profiles = value.profiles.compactMap { profile in
             var copy = profile
             copy.name = copy.name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !copy.name.isEmpty else { return nil }
             if !profileIDs.insert(copy.id).inserted { copy.id = UUID(); profileIDs.insert(copy.id) }
             copy.commands = normalizedCommands(copy.commands); copy.colors = normalizedColors(copy.colors)
-            if !Self.isValidFollowSlot(copy.followSlot) { copy.followSlot = 0 }
+            if !Self.isValidFollowSlot(copy.followSlot) { copy.followSlot = SessionBoard.dynamicAmbient }
             return copy
         }
         return next
     }
     private static func isValidFollowSlot(_ index: Int) -> Bool {
-        index == SessionBoard.followSelected || (-1..<SessionBoard.size).contains(index)
+        index == SessionBoard.dynamicAmbient || index == SessionBoard.followSelected || (-1..<SessionBoard.size).contains(index)
     }
 }
