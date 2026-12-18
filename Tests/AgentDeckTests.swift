@@ -675,16 +675,35 @@ private func check(_ condition: Bool, _ description: String) throws {
             throw Failure(description: "Missing projects for slot binding test")
         }
         await store.refresh()
-        // Unbound populated slot 0 (A1) -> opens slot's T3 thread directly (no Cmd+1 needed)
+        // Unbound populated slot 0 (A1) -> always triggers T3 + Cmd+1 (never bypasses via thread URL)
         store.activateSlot(0)
         try await Task.sleep(for: .milliseconds(50))
-        try check(desktop.openedThreads == ["projA-thread"] && desktop.shortcuts.isEmpty,
-                  "Unbound populated A1 opens its T3 thread directly without Cmd+1")
+        try check(desktop.shortcuts == [1] && desktop.openedThreads.isEmpty,
+                  "Unbound populated A1 always triggers T3 Cmd+1 instead of opening a guessed thread link")
 
-        // Unbound empty slot 2 (A3) -> falls back to T3 + Cmd+3
+        // Unbound empty slot 2 (A3) -> also triggers T3 + Cmd+3
         store.activateSlot(2)
         try await Task.sleep(for: .milliseconds(50))
-        try check(desktop.shortcuts == [3], "Unbound empty A3 falls back to T3 and Cmd+3")
+        try check(desktop.shortcuts == [1, 3] && desktop.openedThreads.isEmpty,
+                  "Unbound empty A3 triggers T3 Cmd+3")
+
+        // Filtering AgentDeck UI still leaves unbound A1 consistent with T3 Cmd+1
+        store.filter = projB.id
+        store.activateSlot(0)
+        try await Task.sleep(for: .milliseconds(50))
+        try check(desktop.shortcuts == [1, 3, 1] && desktop.openedThreads.isEmpty,
+                  "Unbound A1 stays consistent with T3 Cmd+1 even under a project filter")
+        store.filter = nil
+
+        // Desktop warning is shown on failure and cleared once a subsequent shortcut succeeds
+        desktop.nextShortcutWarning = "缺少辅助功能权限"
+        store.activateSlot(0)
+        try await Task.sleep(for: .milliseconds(50))
+        try check(store.message == "缺少辅助功能权限", "Shortcut permission warning surfaces in store.message")
+        desktop.nextShortcutWarning = nil
+        store.activateSlot(0)
+        try await Task.sleep(for: .milliseconds(50))
+        try check(store.message == nil, "Cleared desktop warning after shortcut succeeds")
 
         // Bind A1 -> projA (has thread), A2 -> projB (no threads)
         try check(store.edit(.bindSlotProject(0, projA.id)) && store.edit(.bindSlotProject(1, projB.id)),
@@ -694,9 +713,10 @@ private func check(_ condition: Bool, _ description: String) throws {
                   "Slot bindings round-trip through preferences.json")
 
         // Bound A1 with existing session -> opens thread directly without Cmd+1
+        let shortcutCountBeforeBind = desktop.shortcuts.count
         store.activateSlot(0)
         try await Task.sleep(for: .milliseconds(50))
-        try check(desktop.openedThreads == ["projA-thread", "projA-thread"] && desktop.shortcuts == [3],
+        try check(desktop.openedThreads == ["projA-thread"] && desktop.shortcuts.count == shortcutCountBeforeBind,
                   "Bound A1 jumps directly to its project's T3 thread")
 
         // Bound A2 with empty project -> opens project in T3 to create a new session
@@ -705,6 +725,13 @@ private func check(_ condition: Bool, _ description: String) throws {
         let openedProjects = await multiT3.openedProjects
         try check(openedProjects == [projB.path] && desktop.activateCount >= 1,
                   "Bound A2 with no sessions opens that project in T3 to create a new session")
+
+        // Unbinding A1 restores Cmd+1 consistency
+        store.bindSlot(0, to: nil)
+        store.activateSlot(0)
+        try await Task.sleep(for: .milliseconds(50))
+        try check(desktop.shortcuts.count == shortcutCountBeforeBind + 1 && desktop.shortcuts.last == 1,
+                  "Unbinding A1 returns it to T3 Cmd+1")
 
         // Removing a project cleans up its slot binding
         store.removeProject(projB.id)
@@ -754,7 +781,8 @@ private actor GlobalDiscoveryT3Fake: T3Serving {
     var shortcuts: [Int] = []
     var openedThreads: [String] = []
     var activateCount = 0
-    func activateAndSelectShortcut(_ slotNumber: Int) async -> String? { shortcuts.append(slotNumber); return nil }
+    var nextShortcutWarning: String?
+    func activateAndSelectShortcut(_ slotNumber: Int) async -> String? { shortcuts.append(slotNumber); return nextShortcutWarning }
     func openThread(_ session: DeckSession) async -> Bool { openedThreads.append(session.id); return true }
     func activateApp() async -> Bool { activateCount += 1; return true }
 }

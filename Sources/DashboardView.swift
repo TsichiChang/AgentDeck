@@ -223,7 +223,15 @@ struct DashboardView: View {
                             if session != nil { store.input(.slot(index)) }
                             else { store.activateSlot(index) }
                         },
-                        onOpenT3: { store.activateSlot(index) }
+                        onOpenT3: {
+                            if store.page == 0 {
+                                store.activateSlot(index)
+                            } else if let session {
+                                store.openSession(session)
+                            } else {
+                                store.activateSlot(index)
+                            }
+                        }
                     )
                 }
             }
@@ -794,7 +802,7 @@ private struct SlotPadCard: View {
                     }
                     .buttonStyle(.plain)
                     .onHover { openHovered = $0 }
-                    .help(boundProject != nil ? "在 T3 打开该工程" : "在 T3 中打开该槽位")
+                    .help(boundProject != nil ? "在 T3 打开该工程" : (page == 0 ? "切到 T3 并触发 ⌘\(index + 1)" : "在 T3 打开该会话"))
                 }
 
                 // Bottom Recessed LED Bar

@@ -356,13 +356,13 @@ struct SettingsView: View {
     private var slotBindingSection: some View {
         StudioSectionCard(
             "槽位 A1–A6 工程绑定",
-            subtitle: "未绑定时跟随 T3 左侧活跃列表顺序；绑定后按下对应键直达该工程最新会话或新建。",
+            subtitle: "未绑定时按下直接触发 T3 的 ⌘1–6 快捷键；绑定后按下对应键直达该工程最新会话或新建。",
             icon: "square.grid.3x2.fill"
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 StudioToggleRow(
                     title: "槽位实时排序（与 T3 左侧活跃列表同步）",
-                    subtitle: "置顶与活跃会话优先，按键时锁定当前快照跳转，避免轮询瞬间错位。",
+                    subtitle: "控制面板卡片与 A1–A6 键位状态灯按 T3 活跃顺序实时同步。",
                     isOn: Binding(
                         get: { store.preferences.liveSlotOrder },
                         set: { value in store.edit(.liveSlotOrder(value)) }
@@ -396,7 +396,7 @@ struct SettingsView: View {
                     store.bindSlot(index, to: nil)
                 } label: {
                     HStack {
-                        Text("自动匹配 T3 槽位 A\(index + 1)")
+                        Text("跟随 T3 快捷键 ⌘\(index + 1)")
                         if bound == nil { Image(systemName: "checkmark") }
                     }
                 }
@@ -418,7 +418,7 @@ struct SettingsView: View {
                     Image(systemName: bound != nil ? "folder.fill" : "sparkles")
                         .font(.system(size: 10.5))
                         .foregroundStyle(bound != nil ? DeckPalette.accent : DeckPalette.textTertiary)
-                    Text(bound?.name ?? "跟随活跃列表")
+                    Text(bound?.name ?? "默认 ⌘\(index + 1)")
                         .font(.system(size: 12, weight: bound != nil ? .semibold : .medium))
                         .foregroundStyle(bound != nil ? DeckPalette.textPrimary : DeckPalette.textSecondary)
                         .lineLimit(1)

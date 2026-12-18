@@ -6,10 +6,6 @@ import Foundation
     @Published private(set) var preferences: DeckPreferences
     @Published private(set) var discoveredProjects: [DeckProject] = []
     @Published private var board = SessionBoard()
-    /// Immutable snapshot of the 6 displayed slots captured whenever the board
-    /// updates so key presses remain bound to what was visible even if a poll
-    /// re-orders slots concurrently.
-    private(set) var activeSlotSnapshot: [DeckSession?] = Array(repeating: nil, count: SessionBoard.size)
     var filter: UUID? { get { board.filter } set { board.setFilter(newValue); publishBoardUpdate() } }
     var page: Int { board.page }
     var selectedID: String? { board.selectedID }
@@ -33,6 +29,7 @@ import Foundation
     private var polling: Task<Void, Never>?
     private var refreshRequested = false
     private var transitions = SessionTransitions()
+    private var lastDesktopWarning: String?
     var didUpdate: (() -> Void)?
     var didTransition: ((DeckSession) -> Void)?
     var preferencesChanged: (() -> Void)?
@@ -46,11 +43,9 @@ import Foundation
         preferences = loaded.value
         message = loaded.warning
         board.setSlotProjects(preferences.indexedSlotProjects)
-        activeSlotSnapshot = board.slots
     }
 
     private func publishBoardUpdate() {
-        activeSlotSnapshot = board.slots
         didUpdate?()
     }
     var allProjects: [DeckProject] {
@@ -118,7 +113,6 @@ import Foundation
             let stillConfigured = Set(allProjects.map(\.id))
             let next = result.sessions.filter { stillConfigured.contains($0.project.id) }
             board.replace(next, favorites: preferences.favorites, autoSort: preferences.liveSlotOrder)
-            activeSlotSnapshot = board.slots
             errors = allProjects.compactMap { result.projectErrors[$0.id] }
             if result.detailFailures > 0 { errors.append("\(result.detailFailures) 个会话的请求详情暂未获取") }
             lastRefresh = Date()
@@ -190,24 +184,22 @@ import Foundation
     /// Activates physical/direct slot A1–A6:
     /// - Bound project: jump directly to that project's session in T3, or open
     ///   that project in T3 to create a new session when none exist yet.
-    /// - Unbound slot: jump directly to the slot's T3 thread link when populated
-    ///   (no Accessibility permission needed); fall back to T3 + Cmd+1..6 only
-    ///   when the slot is empty.
+    /// - Unbound slot: always bring T3 Code to the foreground and trigger T3's
+    ///   native Cmd+1..Cmd+6 shortcut so pressing 1..6 stays 100% consistent
+    ///   with Cmd+1..Cmd+6 regardless of slot occupancy, pagination, filters, or
+    ///   polling state.
     func activateSlot(_ index: Int) {
         guard (0..<SessionBoard.size).contains(index) else { return }
-        let snapshotSession = activeSlotSnapshot.indices.contains(index) ? activeSlotSnapshot[index] : nil
         guard let project = preferences.slotProject(at: index) else {
-            if let snapshotSession {
-                board.selectSession(snapshotSession.id)
-                publishBoardUpdate()
-                Task { await openInT3(session: snapshotSession) }
-            } else {
-                board.selectSlot(index)
-                publishBoardUpdate()
-                Task {
-                    if let warning = await desktop.activateAndSelectShortcut(index + 1) {
-                        message = warning
-                    }
+            board.selectSlot(index)
+            publishBoardUpdate()
+            Task {
+                if let warning = await desktop.activateAndSelectShortcut(index + 1) {
+                    lastDesktopWarning = warning
+                    message = warning
+                } else if let lastDesktopWarning, message == lastDesktopWarning {
+                    self.lastDesktopWarning = nil
+                    message = nil
                 }
             }
             return
@@ -255,8 +247,12 @@ import Foundation
         }
     }
 
+    func openSession(_ session: DeckSession) {
+        Task { await openInT3(session: session) }
+    }
+
     func openSelection() {
         guard let session = selection else { return }
-        Task { await openInT3(session: session) }
+        openSession(session)
     }
 }

@@ -31,6 +31,8 @@ struct NoopT3DesktopController: T3DesktopControlling {
         6: CGKeyCode(kVK_ANSI_6)
     ]
     private var promptedAccessibility = false
+    private var latestShortcutID: UInt64 = 0
+    private var inFlightShortcut: Task<Void, Never>?
 
     private func runningApp() -> NSRunningApplication? {
         if let app = NSRunningApplication.runningApplications(withBundleIdentifier: Self.bundleID).first {
@@ -52,7 +54,10 @@ struct NoopT3DesktopController: T3DesktopControlling {
     }
 
     func activateApp() async -> Bool {
-        let wasFront = isFrontmost()
+        if isFrontmost(), runningApp()?.isHidden != true {
+            return true
+        }
+        let wasRunning = runningApp() != nil
         if let app = runningApp() {
             app.unhide()
             if let url = app.bundleURL {
@@ -69,20 +74,41 @@ struct NoopT3DesktopController: T3DesktopControlling {
         } else {
             return false
         }
-        let maxWaitMs = wasFront ? 50 : 700
+        let maxWaitMs = wasRunning ? 700 : 1500
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(maxWaitMs))
         while !isFrontmost() && ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(25))
         }
-        if !wasFront && isFrontmost() {
-            try? await Task.sleep(for: .milliseconds(45))
+        if isFrontmost() {
+            try? await Task.sleep(for: .milliseconds(55))
         }
         return isFrontmost()
     }
 
     func activateAndSelectShortcut(_ slotNumber: Int) async -> String? {
         guard let keyCode = Self.slotKeyCodes[slotNumber] else { return "无效的槽位快捷键 ⌘\(slotNumber)。" }
+        latestShortcutID &+= 1
+        let requestID = latestShortcutID
+        let previous = inFlightShortcut
+        var outcome: String?
+        let task = Task { @MainActor in
+            await previous?.value
+            defer {
+                if self.latestShortcutID == requestID {
+                    self.inFlightShortcut = nil
+                }
+            }
+            guard self.latestShortcutID == requestID else { return }
+            outcome = await self.performShortcut(slotNumber: slotNumber, keyCode: keyCode, requestID: requestID)
+        }
+        inFlightShortcut = task
+        await task.value
+        return outcome
+    }
+
+    private func performShortcut(slotNumber: Int, keyCode: CGKeyCode, requestID: UInt64) async -> String? {
         let activated = await activateApp()
+        guard latestShortcutID == requestID else { return nil }
         guard activated else {
             return "未找到正在运行的 T3 Code 应用，请先打开 T3 Code。"
         }
@@ -94,7 +120,7 @@ struct NoopT3DesktopController: T3DesktopControlling {
             }
             return "已切到 T3，但缺少「辅助功能」权限无法发送 ⌘\(slotNumber)。请在「系统设置 → 隐私与安全性 → 辅助功能」勾选 AgentDeck。"
         }
-        guard let source = CGEventSource(stateID: .hidSystemState),
+        guard let source = CGEventSource(stateID: .privateState),
               let keyDown = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
               let keyUp = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else {
             return "无法生成 ⌘\(slotNumber) 键盘事件。"
