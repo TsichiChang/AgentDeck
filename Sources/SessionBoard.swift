@@ -2,7 +2,7 @@ import Foundation
 
 /// Owns the six-slot board invariant: unique sessions, stable order across polling,
 /// a valid page and a selection that always belongs to that page. No I/O.
-struct SessionBoard: Sendable {
+struct SessionBoard: Equatable, Sendable {
     static let size = 6
     static let dynamicAmbient = -3
     static let followSelected = -2

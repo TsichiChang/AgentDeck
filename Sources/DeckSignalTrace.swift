@@ -98,6 +98,7 @@ struct DeckSignalTrace {
 /// Adapter used by CLI replay to prevent real T3 writes even if the replay changes.
 struct ReplayReadOnlyT3: T3Serving {
     let base: any T3Serving
+    func prepareRefresh(force: Bool) async { await base.prepareRefresh(force: force) }
     func listProjects() async -> [DeckProject] { await base.listProjects() }
     func list(project: DeckProject) async throws -> [T3Thread] { try await base.list(project: project) }
     func detail(id: String) async throws -> T3Thread { try await base.detail(id: id) }

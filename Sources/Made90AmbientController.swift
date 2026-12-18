@@ -25,6 +25,7 @@ enum Made90AmbientSource {
     }
     private var buffer: InputBuffer?
     private var timer: Timer?
+    private var timerInterval: TimeInterval?
     private var blockedDevice: IOHIDDevice?
     private var generation = 0
     private var writing = false
@@ -38,8 +39,17 @@ enum Made90AmbientSource {
     private var lastFrameStart: ContinuousClock.Instant?
     private var lastWriteAt: ContinuousClock.Instant?
     private var lastDiscoveryCheck: ContinuousClock.Instant?
+    private var lastLiveMirrorAt: ContinuousClock.Instant?
     private var animationOrigin = ContinuousClock.now
     private var engine = Made90AmbientEngine()
+    private struct ObservedSession: Equatable {
+        let id: String
+        let state: DeckState
+        let stale: Bool
+        let settled: Bool
+    }
+    private var lastObservedSessions: [ObservedSession] = []
+    private var hasObservedSessions = false
     private final class WriteCancellation: @unchecked Sendable {
         private let lock = NSLock()
         private var cancelled = false
@@ -51,6 +61,7 @@ enum Made90AmbientSource {
     private var sourceProvider: (() -> Made90AmbientSource)?
     private var statusSink: ((String) -> Void)?
     private var liveSink: ((AmbientLiveSnapshot) -> Void)?
+    private var windowVisibleProvider: (() -> Bool)?
     private var statusMessage = "顶部氛围灯接入未启用。"
     private var candidateCount = 0
     private var ackTakeoverCount = 0
@@ -82,7 +93,7 @@ enum Made90AmbientSource {
                  framesSent: framesSent, writeFailures: writeFailures, message: statusMessage)
     }
 
-    func start(store: DeckStore) {
+    func start(store: DeckStore, isWindowVisible: @escaping () -> Bool = { true }) {
         start(source: { [weak store] in
             guard let store else { return .off }
             let follow = store.preferences.followSlot
@@ -92,7 +103,8 @@ enum Made90AmbientSource {
             }
             return store.frame.ambient.map { .solid($0) } ?? .off
         }, status: { [weak store] in store?.ambientMessage = $0 },
-        live: { [weak store] snapshot in store?.ambientLive.snapshot = snapshot })
+        live: { [weak store] snapshot in store?.ambientLive.update(snapshot) },
+        isWindowVisible: isWindowVisible)
     }
 
     func start(color: @escaping () -> String?, status: @escaping (String) -> Void) {
@@ -100,25 +112,76 @@ enum Made90AmbientSource {
     }
 
     func start(source: @escaping () -> Made90AmbientSource, status: @escaping (String) -> Void,
-               live: ((AmbientLiveSnapshot) -> Void)? = nil) {
+               live: ((AmbientLiveSnapshot) -> Void)? = nil,
+               isWindowVisible: (() -> Bool)? = nil) {
         stop()
         sourceProvider = source
         statusSink = status
         liveSink = live
+        windowVisibleProvider = isWindowVisible
         engine.reset()
+        lastObservedSessions.removeAll()
+        hasObservedSessions = false
         animationOrigin = .now
         lastDiscoveryCheck = nil
+        lastLiveMirrorAt = nil
         candidateCount = 0; ackTakeoverCount = 0; ackZonesCount = 0; ackFrameCount = 0
         ackRejectedCount = 0; framesSent = 0; writeFailures = 0
         let next = Self.discoveryManager()
         IOHIDManagerScheduleWithRunLoop(next, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
         manager = next
-        let timer = Timer(timeInterval: 0.022, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.tick(forceDiscovery: false) }
-        }
-        self.timer = timer
-        RunLoop.main.add(timer, forMode: .common)
         tick(forceDiscovery: true)
+    }
+
+    private func updateTimer(interval: TimeInterval?) {
+        if timerInterval == interval { return }
+        timer?.invalidate()
+        timer = nil
+        timerInterval = interval
+        guard let interval else { return }
+        let next = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick(forceDiscovery: false) }
+        }
+        next.tolerance = interval >= 0.5 ? interval * 0.2 : 0.002
+        timer = next
+        RunLoop.main.add(next, forMode: .common)
+    }
+
+    private func observeIfNeeded(_ sessions: [DeckSession], now: Double) {
+        var changed = !hasObservedSessions || sessions.count != lastObservedSessions.count
+        if !changed {
+            for (index, session) in sessions.enumerated() {
+                let prev = lastObservedSessions[index]
+                if prev.id != session.id
+                    || prev.state != session.state
+                    || prev.stale != session.stale
+                    || prev.settled != (session.thread.settled ?? false) {
+                    changed = true
+                    break
+                }
+            }
+        }
+        guard changed else { return }
+        hasObservedSessions = true
+        lastObservedSessions = sessions.map {
+            ObservedSession(id: $0.id, state: $0.state, stale: $0.stale, settled: $0.thread.settled ?? false)
+        }
+        engine.observe(sessions: sessions, now: now)
+    }
+
+    private func publishLive(_ snapshot: AmbientLiveSnapshot, force: Bool = false) {
+        guard let liveSink else { return }
+        let visible = windowVisibleProvider?() ?? true
+        if !visible {
+            // Keep hardwareActive / label accurate for badges without pushing 603-byte RGB frames to a hidden window.
+            liveSink(AmbientLiveSnapshot(rgb: nil, label: snapshot.label, hardwareActive: snapshot.hardwareActive))
+            return
+        }
+        if !force, snapshot.rgb != nil, let last = lastLiveMirrorAt, last.duration(to: .now) < .milliseconds(40) {
+            return
+        }
+        if snapshot.rgb != nil { lastLiveMirrorAt = .now }
+        liveSink(snapshot)
     }
 
     func triggerPreview(_ request: AmbientPreviewRequest, config: AmbientLightingConfig) {
@@ -132,25 +195,29 @@ enum Made90AmbientSource {
     }
 
     func stop() {
-        timer?.invalidate(); timer = nil
+        updateTimer(interval: nil)
         closeDevice(releaseLighting: true, waitSynchronously: false)
         if let manager { IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) }
         manager = nil; blockedDevice = nil
         engine.reset()
+        lastObservedSessions.removeAll()
+        hasObservedSessions = false
         publish("顶部氛围灯接入未启用。")
         liveSink?(.inactive)
-        sourceProvider = nil; statusSink = nil; liveSink = nil
+        sourceProvider = nil; statusSink = nil; liveSink = nil; windowVisibleProvider = nil
     }
 
     /// Best-effort synchronous release for application termination so the
     /// keyboard immediately returns to its onboard ambient lighting.
     func stopSynchronously() {
-        timer?.invalidate(); timer = nil
+        updateTimer(interval: nil)
         closeDevice(releaseLighting: true, waitSynchronously: true)
         if let manager { IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) }
         manager = nil; blockedDevice = nil
         engine.reset()
-        sourceProvider = nil; statusSink = nil; liveSink = nil
+        lastObservedSessions.removeAll()
+        hasObservedSessions = false
+        sourceProvider = nil; statusSink = nil; liveSink = nil; windowVisibleProvider = nil
     }
 
     func stopAndWait() async -> Bool {
@@ -173,6 +240,26 @@ enum Made90AmbientSource {
         statusSink?(message)
     }
 
+    private func desiredTimerInterval(source: Made90AmbientSource, now: Double) -> TimeInterval? {
+        switch source {
+        case .off:
+            return nil
+        case .solid:
+            guard device != nil else { return 1.5 }
+            return 0.55
+        case .dynamic(_, let config):
+            guard device != nil else { return 1.5 }
+            if engine.needsAnimation(at: now, config: config) {
+                return target == .wired ? 0.022 : 0.065
+            }
+            if let state = engine.activeState(at: now, config: config),
+               config.rule(for: state).style == .releaseNative {
+                return 2.0
+            }
+            return 0.70
+        }
+    }
+
     private func tick(forceDiscovery: Bool) {
         guard let manager, let sourceProvider, !closing else { return }
         let source = sourceProvider()
@@ -183,48 +270,58 @@ enum Made90AmbientSource {
             } else {
                 publish("氛围灯跟随已关闭；已保持键盘原生灯效。")
             }
-            liveSink?(AmbientLiveSnapshot(rgb: nil, label: "已关闭 · 键盘原生灯效", hardwareActive: false))
+            publishLive(AmbientLiveSnapshot(rgb: nil, label: "已关闭 · 键盘原生灯效", hardwareActive: false), force: true)
+            updateTimer(interval: nil)
             return
         }
 
         let now = elapsedSeconds()
         if case .dynamic(let sessions, _) = source {
-            engine.observe(sessions: sessions, now: now)
+            observeIfNeeded(sessions, now: now)
         }
 
-        let discoveryInterval: Duration = device == nil ? .milliseconds(600) : .milliseconds(2000)
+        let discoveryInterval: Duration = device == nil ? .milliseconds(1400) : .milliseconds(2000)
         let shouldCheckDevices = forceDiscovery
             || (lastDiscoveryCheck.map { $0.duration(to: .now) >= discoveryInterval } ?? true)
         if shouldCheckDevices {
             lastDiscoveryCheck = .now
             let devices = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> ?? []
-            let candidates = devices.filter { Self.identity($0).matches }
-            candidateCount = candidates.count
             if let blockedDevice, !devices.contains(blockedDevice) { self.blockedDevice = nil }
 
             if let device {
                 if !devices.contains(device) {
+                    candidateCount = 0
                     closeDevice(releaseLighting: false, waitSynchronously: false)
                     publish("MADE90 顶部氛围灯已断开，等待重新接入。")
-                    liveSink?(AmbientLiveSnapshot(rgb: nil, label: "键盘已断开", hardwareActive: false))
+                    publishLive(AmbientLiveSnapshot(rgb: nil, label: "键盘已断开", hardwareActive: false), force: true)
+                    updateTimer(interval: 1.5)
                     return
                 }
             } else {
+                let candidates = devices.filter { Self.identity($0).matches }
+                candidateCount = candidates.count
                 guard !candidates.isEmpty else {
                     publish("等待 MADE90 顶部氛围灯接口（0xFF60，需有线或 2.4G）。")
-                    liveSink?(AmbientLiveSnapshot(rgb: nil, label: "等待 MADE90 接入", hardwareActive: false))
+                    publishLive(AmbientLiveSnapshot(rgb: nil, label: "等待 MADE90 接入", hardwareActive: false), force: true)
+                    updateTimer(interval: 1.5)
                     return
                 }
                 guard candidates.count == 1, let candidate = candidates.first else {
                     publish("检测到多个 MADE90 氛围灯接口；请只连接一把键盘。")
+                    updateTimer(interval: 1.5)
                     return
                 }
-                guard candidate != blockedDevice else { return }
+                guard candidate != blockedDevice else {
+                    updateTimer(interval: 1.5)
+                    return
+                }
                 open(candidate, source: source, now: now)
+                updateTimer(interval: desiredTimerInterval(source: source, now: now))
                 return
             }
         }
 
+        updateTimer(interval: desiredTimerInterval(source: source, now: now))
         guard device != nil, !writing else { return }
         renderIfNeeded(source: source, now: now)
     }
@@ -235,7 +332,12 @@ enum Made90AmbientSource {
             return
         case .solid(let colorHex):
             let needsKeepalive = lastWriteAt.map { $0.duration(to: .now) >= .milliseconds(550) } ?? true
-            guard !takenOver || lastSolidColor != colorHex || lastDynamicState != nil || needsKeepalive else { return }
+            guard !takenOver || lastSolidColor != colorHex || lastDynamicState != nil || needsKeepalive else {
+                if let rgb = lastSentRGB, let label = lastDisplayLabel {
+                    publishLive(AmbientLiveSnapshot(rgb: rgb, label: label, hardwareActive: true), force: false)
+                }
+                return
+            }
             do {
                 let rgb = Self.solidRGBBytes(colorHex)
                 let packets = try Made90LightingPreview.ambientReports(colorHex: colorHex, target: target)
@@ -257,11 +359,13 @@ enum Made90AmbientSource {
                     releaseTakeoverKeepingOpen(label: output.statusLabel)
                 } else {
                     publish("顶部氛围灯（\(target.label) · \(output.statusLabel)）。")
-                    liveSink?(AmbientLiveSnapshot(rgb: nil, label: output.statusLabel, hardwareActive: false))
+                    publishLive(AmbientLiveSnapshot(rgb: nil, label: output.statusLabel, hardwareActive: false), force: true)
                 }
             case .frame(let state, _, let rgb):
                 let keepaliveDue = lastWriteAt.map { $0.duration(to: .now) >= .milliseconds(700) } ?? true
                 if takenOver && lastDynamicState == state && lastSentRGB == rgb && !keepaliveDue {
+                    let label = engine.isPreviewActive ? "预览 · \(output.statusLabel)" : output.statusLabel
+                    publishLive(AmbientLiveSnapshot(rgb: rgb, label: label, hardwareActive: true), force: false)
                     return
                 }
                 do {
@@ -295,7 +399,7 @@ enum Made90AmbientSource {
                     self.lastSolidColor = nil
                     self.lastWriteAt = nil
                     self.publish("顶部氛围灯（\(self.target.label) · \(label)）。")
-                    self.liveSink?(AmbientLiveSnapshot(rgb: nil, label: label, hardwareActive: false))
+                    self.publishLive(AmbientLiveSnapshot(rgb: nil, label: label, hardwareActive: false), force: true)
                 }
             }
         }
@@ -421,6 +525,7 @@ enum Made90AmbientSource {
                 guard let self, self.generation == token else { return }
                 self.writing = false
                 if result == kIOReturnSuccess {
+                    let stateChanged = activating || self.lastDisplayLabel != displayLabel
                     if activating { self.takenOver = true }
                     self.lastSolidColor = solidColor
                     self.lastSentRGB = rgb
@@ -429,7 +534,7 @@ enum Made90AmbientSource {
                     self.lastWriteAt = .now
                     self.framesSent += 1
                     self.updateConnectedStatus()
-                    self.liveSink?(AmbientLiveSnapshot(rgb: rgb, label: displayLabel, hardwareActive: true))
+                    self.publishLive(AmbientLiveSnapshot(rgb: rgb, label: displayLabel, hardwareActive: true), force: stateChanged)
                     if let source = self.sourceProvider?(), case .off = source {
                         self.tick(forceDiscovery: false)
                     }

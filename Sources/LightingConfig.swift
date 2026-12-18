@@ -137,10 +137,28 @@ struct AmbientStateRule: Codable, Equatable, Sendable {
     }
 
     static func validHex(_ raw: String) -> String? {
-        let clean = raw.trimmingCharacters(in: CharacterSet(charactersIn: "# ")).uppercased()
-        guard clean.utf8.count == 6,
-              clean.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) }) else { return nil }
-        return clean
+        let utf8 = raw.utf8
+        var start = utf8.startIndex
+        var end = utf8.endIndex
+        while start < end && (utf8[start] == 0x23 || utf8[start] == 0x20) {
+            start = utf8.index(after: start)
+        }
+        while end > start {
+            let prev = utf8.index(before: end)
+            if utf8[prev] == 0x23 || utf8[prev] == 0x20 { end = prev } else { break }
+        }
+        guard utf8.distance(from: start, to: end) == 6 else { return nil }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(6)
+        var cursor = start
+        while cursor < end {
+            var b = utf8[cursor]
+            if b >= 97 && b <= 102 { b -= 32 } // a-f -> A-F
+            guard (48...57).contains(b) || (65...70).contains(b) else { return nil }
+            bytes.append(b)
+            cursor = utf8.index(after: cursor)
+        }
+        return String(decoding: bytes, as: UTF8.self)
     }
 }
 
@@ -300,8 +318,13 @@ struct AmbientLiveSnapshot: Equatable, Sendable {
     static let inactive = AmbientLiveSnapshot(rgb: nil, label: "顶部氛围灯未启用", hardwareActive: false)
 }
 
-/// Separate ObservableObject so 45 FPS hardware frame mirroring only redraws
+/// Separate ObservableObject so hardware frame mirroring only redraws
 /// the small ambient preview bar without triggering full-window SwiftUI redraws.
 @MainActor final class AmbientLiveState: ObservableObject {
     @Published var snapshot: AmbientLiveSnapshot = .inactive
+
+    func update(_ next: AmbientLiveSnapshot) {
+        guard snapshot != next else { return }
+        snapshot = next
+    }
 }

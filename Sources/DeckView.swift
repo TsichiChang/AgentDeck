@@ -44,13 +44,15 @@ private enum DeckTab: Int, CaseIterable, Identifiable {
 
 struct DeckView: View {
     @ObservedObject var store: DeckStore
+    @ObservedObject var visibility: DeckWindowVisibility
     @StateObject private var ui: DeckViewState
     @AppStorage("agentdeck.appearance") private var appearanceRaw = DeckAppearance.system.rawValue
     @Namespace private var tabNamespace
     @State private var hoveredTab: DeckTab?
 
-    init(store: DeckStore, initialTab: Int = 0) {
+    @MainActor init(store: DeckStore, visibility: DeckWindowVisibility? = nil, initialTab: Int = 0) {
         self.store = store
+        self.visibility = visibility ?? DeckWindowVisibility()
         let state = DeckViewState()
         state.tab = initialTab
         _ui = StateObject(wrappedValue: state)
@@ -93,6 +95,7 @@ struct DeckView: View {
             .ignoresSafeArea(.container, edges: .top)
         }
         .frame(minWidth: 900, minHeight: 640)
+        .environment(\.deckWindowVisible, visibility.isVisible)
         .preferredColorScheme(appearance.colorScheme)
         .onChange(of: store.frame) { _, frame in ui.simulator.receive(frame: frame) }
         .sheet(item: Binding(get: { store.intent }, set: { if $0 == nil { store.cancelIntent() } })) { intent in
@@ -279,20 +282,23 @@ struct DeckView: View {
             Button {
                 store.input(.refresh)
             } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(store.isRefreshing ? DeckPalette.accent : DeckPalette.textPrimary)
-                    .rotationEffect(.degrees(store.isRefreshing ? 360 : 0))
-                    .animation(
-                        store.isRefreshing ? .linear(duration: 0.9).repeatForever(autoreverses: false) : .default,
-                        value: store.isRefreshing
-                    )
-                    .frame(width: 28, height: 28)
-                    .background(DeckPalette.surfaceElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(DeckPalette.border, lineWidth: 1)
-                    )
+                Group {
+                    if store.isRefreshing && visibility.isVisible {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.72)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(store.isRefreshing ? DeckPalette.accent : DeckPalette.textPrimary)
+                    }
+                }
+                .frame(width: 28, height: 28)
+                .background(DeckPalette.surfaceElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(DeckPalette.border, lineWidth: 1)
+                )
             }
             .buttonStyle(TactilePadStyle(scale: 0.94))
             .disabled(store.isRefreshing)
@@ -391,9 +397,11 @@ struct DeckView: View {
         HStack(spacing: 12) {
             HStack(spacing: 6) {
                 if store.isRefreshing {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .scaleEffect(0.75)
+                    if visibility.isVisible {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.75)
+                    }
                     Text("正在同步 T3 会话…")
                         .foregroundStyle(DeckPalette.textSecondary)
                 } else {

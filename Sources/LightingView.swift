@@ -1,27 +1,70 @@
+import CoreGraphics
 import SwiftUI
 
 /// Local software renderer that mirrors `Made90AmbientEngine` for smooth, real-time
 /// 201-LED previews even when no physical MADE90 keyboard is connected.
 @MainActor
 final class LocalAmbientPreviewModel: ObservableObject {
+    private struct ObservedSession: Equatable {
+        let id: String
+        let state: DeckState
+        let stale: Bool
+        let settled: Bool
+    }
+
     private var engine = Made90AmbientEngine()
     private let origin = Date()
-    private var lastObservedSignature: String = ""
+    private var lastObserved: [ObservedSession] = []
+    private var hasObserved = false
+    @Published private(set) var isAnimating = false
 
     func trigger(_ request: AmbientPreviewRequest, config: AmbientLightingConfig) {
-        let now = Date().timeIntervalSince(origin)
+        let now = max(0, Date().timeIntervalSince(origin))
         engine.startPreview(request, at: now, config: config)
+        isAnimating = true
         objectWillChange.send()
+    }
+
+    private func observeIfNeeded(_ sessions: [DeckSession], now: Double) {
+        var changed = !hasObserved || sessions.count != lastObserved.count
+        if !changed {
+            for (index, session) in sessions.enumerated() {
+                let prev = lastObserved[index]
+                if prev.id != session.id
+                    || prev.state != session.state
+                    || prev.stale != session.stale
+                    || prev.settled != (session.thread.settled ?? false) {
+                    changed = true
+                    break
+                }
+            }
+        }
+        guard changed else { return }
+        hasObserved = true
+        lastObserved = sessions.map {
+            ObservedSession(id: $0.id, state: $0.state, stale: $0.stale, settled: $0.thread.settled ?? false)
+        }
+        engine.observe(sessions: sessions, now: now)
+    }
+
+    func shouldAnimate(sessions: [DeckSession], config: AmbientLightingConfig) -> Bool {
+        let now = max(0, Date().timeIntervalSince(origin))
+        observeIfNeeded(sessions, now: now)
+        return engine.needsAnimation(at: now, config: config)
     }
 
     func renderFrame(at date: Date, sessions: [DeckSession], config: AmbientLightingConfig) -> Made90AmbientOutput {
         let now = max(0, date.timeIntervalSince(origin))
-        let signature = sessions.map { "\($0.id):\($0.state.rawValue):\($0.stale):\($0.thread.settled ?? false)" }.joined(separator: "|")
-        if signature != lastObservedSignature {
-            lastObservedSignature = signature
-            engine.observe(sessions: sessions, now: now)
+        observeIfNeeded(sessions, now: now)
+        let output = engine.render(at: now, config: config)
+        let nextAnimating = engine.needsAnimation(at: now, config: config)
+        if nextAnimating != isAnimating {
+            Task { @MainActor [weak self] in
+                guard let self, self.isAnimating != nextAnimating else { return }
+                self.isAnimating = nextAnimating
+            }
         }
-        return engine.render(at: now, config: config)
+        return output
     }
 
     var isPreviewActive: Bool { engine.isPreviewActive }
@@ -990,8 +1033,9 @@ private struct AmbientLivePreviewHeader: View {
 
 /// Renders the exact 201-LED (3 rows: 68 + 65 + 68) optical diffuser lightbar.
 /// Displays the exact hardware RGB buffer when MADE90 0xFF60 is active, and seamlessly
-/// renders a live local `Made90AmbientEngine` simulation otherwise so the bar always feels alive.
+/// renders a live local `Made90AmbientEngine` simulation otherwise while the window is visible.
 struct AmbientLightBarView: View {
+    @Environment(\.deckWindowVisible) private var windowVisible
     @ObservedObject var live: AmbientLiveState
     var lightingConfig: AmbientLightingConfig? = nil
     var sessions: [DeckSession] = []
@@ -1012,12 +1056,17 @@ struct AmbientLightBarView: View {
         height > 20 ? 9 : (height > 12 ? 6.5 : 5)
     }
 
+    private var frameInterval: Double {
+        height > 20 ? (1.0 / 30.0) : (1.0 / 20.0)
+    }
+
     var body: some View {
         Group {
             if let rgb = live.snapshot.rgb, rgb.count == Made90LightingPreview.ambientLampCount * 3 {
                 opticalBar(rgb: rgb, overlayLabel: nil)
             } else if followSlot == SessionBoard.dynamicAmbient, let config = lightingConfig {
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                let paused = !windowVisible || !(activeSimulator.isAnimating || activeSimulator.shouldAnimate(sessions: sessions, config: config))
+                TimelineView(.animation(minimumInterval: frameInterval, paused: paused)) { context in
                     let output = activeSimulator.renderFrame(at: context.date, sessions: sessions, config: config)
                     switch output {
                     case .frame(_, _, let rgb):
@@ -1038,70 +1087,23 @@ struct AmbientLightBarView: View {
     }
 
     private func opticalBar(rgb: [UInt8], overlayLabel: String?) -> some View {
-        let glowColor = Self.averageColor(rgb)
+        let uniform = Self.uniformColor(rgb)
         let inner = ZStack {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .fill(Color(red: 0.05, green: 0.06, blue: 0.09))
 
-            // Diffused 201-LED optical matrix
-            Canvas { ctx, size in
-                let cols = 68
-                let cellW = size.width / CGFloat(cols)
-                let rowH = size.height / 3.0
-
-                func colorAt(_ index: Int) -> Color {
-                    let base = index * 3
-                    return Color(
-                        red: Double(rgb[base]) / 255.0,
-                        green: Double(rgb[base + 1]) / 255.0,
-                        blue: Double(rgb[base + 2]) / 255.0
-                    )
-                }
-
-                // Row 0: 68 LEDs (0..<68)
-                for col in 0..<68 {
-                    ctx.fill(
-                        Path(CGRect(x: CGFloat(col) * cellW, y: 0, width: cellW + 0.7, height: rowH + 0.5)),
-                        with: .color(colorAt(col))
-                    )
-                }
-
-                // Row 1: 65 LEDs (index 68 -> col 0; indices 69..<133 -> cols 4...67)
-                // Softly bridge cols 1..3 like the real frosted acrylic diffuser over the bezel bridge.
-                ctx.fill(
-                    Path(CGRect(x: 0, y: rowH, width: cellW + 0.7, height: rowH + 0.5)),
-                    with: .color(colorAt(68))
-                )
-                let bridgeL = 68 * 3
-                let bridgeR = 69 * 3
-                for col in 1...3 {
-                    let t = Double(col) / 4.0
-                    let r = (Double(rgb[bridgeL]) * (1 - t) + Double(rgb[bridgeR]) * t) / 255.0
-                    let g = (Double(rgb[bridgeL + 1]) * (1 - t) + Double(rgb[bridgeR + 1]) * t) / 255.0
-                    let b = (Double(rgb[bridgeL + 2]) * (1 - t) + Double(rgb[bridgeR + 2]) * t) / 255.0
-                    ctx.fill(
-                        Path(CGRect(x: CGFloat(col) * cellW, y: rowH, width: cellW + 0.7, height: rowH + 0.5)),
-                        with: .color(Color(red: r, green: g, blue: b))
-                    )
-                }
-                for i in 1..<65 {
-                    let col = i + 3
-                    ctx.fill(
-                        Path(CGRect(x: CGFloat(col) * cellW, y: rowH, width: cellW + 0.7, height: rowH + 0.5)),
-                        with: .color(colorAt(68 + i))
-                    )
-                }
-
-                // Row 2: 68 LEDs (133..<201)
-                for col in 0..<68 {
-                    ctx.fill(
-                        Path(CGRect(x: CGFloat(col) * cellW, y: rowH * 2, width: cellW + 0.7, height: rowH + 0.5)),
-                        with: .color(colorAt(133 + col))
-                    )
-                }
+            // Fast path: uniform modes (breath / steady / flash / solid) fill a single shape;
+            // spatial modes (pingPong / flowRight / hardware per-LED) upload a 68x3 RGBA texture
+            // rendered via GPU bilinear interpolation (zero offscreen blur & 1 draw call).
+            if let uniform {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(uniform)
+            } else if let image = Self.makeOpticalImage(rgb: rgb) {
+                Image(decorative: image, scale: 1.0)
+                    .resizable()
+                    .interpolation(.medium)
+                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             }
-            .blur(radius: height > 20 ? 1.4 : 0.7)
-            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
 
             // Frosted acrylic specular sheen across top edge
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -1128,7 +1130,6 @@ struct AmbientLightBarView: View {
             }
         }
         .frame(height: height)
-        .shadow(color: glowColor.opacity(height > 20 ? 0.50 : 0.34), radius: height > 20 ? 14 : 7, x: 0, y: 2)
 
         return Group {
             if showBezel {
@@ -1198,25 +1199,75 @@ struct AmbientLightBarView: View {
         return out
     }
 
-    private static func averageColor(_ rgb: [UInt8]) -> Color {
-        guard rgb.count >= 3 else { return .clear }
-        var r = 0.0, g = 0.0, b = 0.0
-        let count = rgb.count / 3
-        let step = max(1, count / 24)
-        var samples = 0
-        var i = 0
-        while i < count {
-            r += Double(rgb[i * 3])
-            g += Double(rgb[i * 3 + 1])
-            b += Double(rgb[i * 3 + 2])
-            samples += 1
-            i += step
+    private static let srgbColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
+    private static func uniformColor(_ rgb: [UInt8]) -> Color? {
+        guard rgb.count >= 3 else { return nil }
+        let r = rgb[0], g = rgb[1], b = rgb[2]
+        var i = 3
+        while i + 2 < rgb.count {
+            if rgb[i] != r || rgb[i + 1] != g || rgb[i + 2] != b { return nil }
+            i += 3
         }
-        guard samples > 0 else { return .clear }
-        return Color(
-            red: r / (Double(samples) * 255.0),
-            green: g / (Double(samples) * 255.0),
-            blue: b / (Double(samples) * 255.0)
+        return Color(red: Double(r) / 255.0, green: Double(g) / 255.0, blue: Double(b) / 255.0)
+    }
+
+    private static func makeOpticalImage(rgb: [UInt8]) -> CGImage? {
+        guard rgb.count == Made90LightingPreview.ambientLampCount * 3 else { return nil }
+        let cols = 68, rows = 3
+        var pixels = [UInt8](repeating: 255, count: cols * rows * 4)
+
+        @inline(__always)
+        func writePixel(row: Int, col: Int, r: UInt8, g: UInt8, b: UInt8) {
+            let dst = (row * cols + col) * 4
+            pixels[dst] = r
+            pixels[dst + 1] = g
+            pixels[dst + 2] = b
+        }
+
+        // Row 0: 68 LEDs (0..<68)
+        for col in 0..<68 {
+            let src = col * 3
+            writePixel(row: 0, col: col, r: rgb[src], g: rgb[src + 1], b: rgb[src + 2])
+        }
+
+        // Row 1: col 0 (index 68), bridged cols 1...3, cols 4..<68 (indices 69..<133)
+        let bL = 68 * 3
+        let bR = 69 * 3
+        writePixel(row: 1, col: 0, r: rgb[bL], g: rgb[bL + 1], b: rgb[bL + 2])
+        for col in 1...3 {
+            let t = Double(col) / 4.0
+            let r = UInt8((Double(rgb[bL]) * (1 - t) + Double(rgb[bR]) * t).rounded())
+            let g = UInt8((Double(rgb[bL + 1]) * (1 - t) + Double(rgb[bR + 1]) * t).rounded())
+            let b = UInt8((Double(rgb[bL + 2]) * (1 - t) + Double(rgb[bR + 2]) * t).rounded())
+            writePixel(row: 1, col: col, r: r, g: g, b: b)
+        }
+        for i in 1..<65 {
+            let src = (68 + i) * 3
+            writePixel(row: 1, col: i + 3, r: rgb[src], g: rgb[src + 1], b: rgb[src + 2])
+        }
+
+        // Row 2: 68 LEDs (133..<201)
+        for col in 0..<68 {
+            let src = (133 + col) * 3
+            writePixel(row: 2, col: col, r: rgb[src], g: rgb[src + 1], b: rgb[src + 2])
+        }
+
+        let data = Data(pixels)
+        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue)
+        return CGImage(
+            width: cols,
+            height: rows,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: cols * 4,
+            space: srgbColorSpace,
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
         )
     }
 }

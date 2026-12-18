@@ -16,6 +16,7 @@ import Foundation
     }
     private var buffer: InputBuffer?
     private var timer: Timer?
+    private var timerInterval: TimeInterval?
     private var session = Made90HardwareSession()
     private var blockedDevice: IOHIDDevice?
     private var generation = 0
@@ -105,12 +106,21 @@ import Foundation
         IOHIDManagerScheduleWithRunLoop(next, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
         manager = next
         requestedPermission = false
-        let timer = Timer(timeInterval: 0.75, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.tick() }
-        }
-        self.timer = timer
-        RunLoop.main.add(timer, forMode: .common)
         tick()
+    }
+
+    private func updateTimer(interval: TimeInterval?) {
+        if timerInterval == interval { return }
+        timer?.invalidate()
+        timer = nil
+        timerInterval = interval
+        guard let interval else { return }
+        let next = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        next.tolerance = interval * 0.2
+        timer = next
+        RunLoop.main.add(next, forMode: .common)
     }
 
     func syncNow() {
@@ -118,7 +128,7 @@ import Foundation
     }
 
     func stop() {
-        timer?.invalidate(); timer = nil
+        updateTimer(interval: nil)
         closeDevice()
         if let manager { IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) }
         manager = nil; blockedDevice = nil
@@ -146,13 +156,15 @@ import Foundation
     private func tick() {
         guard let manager, let frameProvider, !closing else { return }
         let devices = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> ?? []
-        let candidates = devices.filter { Self.identity($0).matches }
-        candidateCount = candidates.count
         if let blockedDevice, !devices.contains(blockedDevice) { self.blockedDevice = nil }
         if let device {
             guard devices.contains(device) else {
-                closeDevice(); publish("MADE90 已断开，等待重新接入。"); return
+                candidateCount = 0
+                closeDevice(); publish("MADE90 已断开，等待重新接入。")
+                updateTimer(interval: 1.5)
+                return
             }
+            updateTimer(interval: session.state == .probing ? 0.5 : 2.0)
             guard !writing && pending.isEmpty else { return }
             do {
                 let reports = try session.tick(now: .now, frame: frameProvider())
@@ -164,10 +176,20 @@ import Foundation
                     } else {
                         fail("未收到 MADE90 Codex 版本响应。请确认已切换 Codex 模式，关闭占用设备的 HIVE/Codex 后重试。")
                     }
-                } else { send(reports) }
-            } catch { fail("生成 MADE90 状态报告失败。") }
+                    updateTimer(interval: 1.5)
+                } else {
+                    send(reports)
+                    updateTimer(interval: session.state == .probing ? 0.5 : 2.0)
+                }
+            } catch {
+                fail("生成 MADE90 状态报告失败。")
+                updateTimer(interval: 1.5)
+            }
             return
         }
+        let candidates = devices.filter { Self.identity($0).matches }
+        candidateCount = candidates.count
+        updateTimer(interval: 1.5)
         guard !candidates.isEmpty else {
             publish("等待 MADE90 Codex 接口（请先在 HIVE 切换 Codex 模式）。"); return
         }
@@ -176,6 +198,9 @@ import Foundation
         }
         guard candidate != blockedDevice else { return }
         open(candidate)
+        if device != nil {
+            updateTimer(interval: session.state == .probing ? 0.5 : 2.0)
+        }
     }
 
     private static func discoveryManager() -> IOHIDManager {

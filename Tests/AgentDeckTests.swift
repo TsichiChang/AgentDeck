@@ -1,4 +1,6 @@
+import Combine
 import Foundation
+import SQLite3
 
 private func thread(_ id: String, status: String, pending: Int? = nil) -> T3Thread {
     T3Thread(threadId: id, projectId: "project", title: "Thread \(id)", link: nil, status: status, model: "test-model", providerInstanceId: nil, updatedAt: "2026-01-01T00:00:00Z", pinned: false, settled: nil, blockedOnThreadWait: false, pendingRequestCount: pending, archived: false)
@@ -248,6 +250,7 @@ private func check(_ condition: Bool, _ description: String) throws {
         try testAmbientAnimations(project: project)
         try await testSlotBindingAndActivation(dir: dir)
         try await testGlobalProjectDiscovery(dir: dir)
+        try await testPerformanceOptimizations(dir: dir)
         let freshHardware = DeckPreferences.initial(project: nil)
         try check(!freshHardware.nativeKeyboard && !freshHardware.nativeCommands && !freshHardware.nativeAmbient, "Native HID, command mapping, and ambient light are opt-in")
         let hardwarePrefsStore = PreferenceStore(url: dir.appendingPathComponent("hardware-prefs.json"))
@@ -754,6 +757,149 @@ private func check(_ condition: Bool, _ description: String) throws {
         await store.refresh()
         try check(store.allProjects.isEmpty && store.sessions.isEmpty,
                   "Disabling global discovery stops polling auto-discovered projects")
+    }
+
+    @MainActor private static func testPerformanceOptimizations(dir: URL) async throws {
+        // 1. Fast ASCII hex validator
+        try check(AmbientStateRule.validHex(" #a1b2C3 ") == "A1B2C3"
+            && AmbientStateRule.validHex("ff00ee") == "FF00EE"
+            && AmbientStateRule.validHex("#12345") == nil
+            && AmbientStateRule.validHex("GGGGGG") == nil,
+            "Fast ASCII validHex trims #/space, uppercases, and rejects invalid hex")
+
+        // 2. needsAnimation pauses TimelineView / hardware timer when static
+        let proj = DeckProject(path: dir.path)
+        var minEngine = Made90AmbientEngine()
+        minEngine.observe(sessions: [], now: 0)
+        _ = minEngine.render(at: 0, config: .minimal)
+        try check(!minEngine.needsAnimation(at: 0.1, config: .minimal),
+                  "Minimal steady idle state reports needsAnimation == false")
+        let running = DeckSession(thread: thread("perf-r1", status: "running", pending: 0), project: proj)
+        minEngine.observe(sessions: [running], now: 1.0)
+        try check(minEngine.needsAnimation(at: 1.0, config: .minimal),
+                  "State change with crossfade reports needsAnimation == true before transition completes")
+        _ = minEngine.render(at: 1.0, config: .minimal)
+        try check(minEngine.needsAnimation(at: 1.2, config: .minimal),
+                  "Mid-crossfade reports needsAnimation == true")
+        _ = minEngine.render(at: 2.0, config: .minimal)
+        try check(!minEngine.needsAnimation(at: 2.1, config: .minimal),
+                  "Settled steady state after crossfade reports needsAnimation == false")
+
+        var focusEngine = Made90AmbientEngine()
+        focusEngine.observe(sessions: [], now: 0)
+        _ = focusEngine.render(at: 0, config: .focus)
+        try check(!focusEngine.needsAnimation(at: 0.5, config: .focus),
+                  "Focus releaseNative idle state reports needsAnimation == false")
+        focusEngine.startPreview(.state(.waiting), at: 1.0, config: .focus)
+        try check(focusEngine.needsAnimation(at: 1.5, config: .focus),
+                  "Active preview reports needsAnimation == true")
+
+        // 3. AmbientLiveState deduplicates identical snapshots without firing objectWillChange
+        let liveState = AmbientLiveState()
+        var emissions = 0
+        let cancellable = liveState.objectWillChange.sink { _ in emissions += 1 }
+        defer { cancellable.cancel() }
+        let snapA = AmbientLiveSnapshot(rgb: nil, label: "等待 MADE90 接入", hardwareActive: false)
+        liveState.update(snapA)
+        liveState.update(snapA)
+        liveState.update(snapA)
+        try check(emissions == 1, "AmbientLiveState suppresses redundant objectWillChange emissions for identical snapshots")
+
+        // 4. SQLite change-gated T3Client caching avoids redundant CLI invocations when DB is unchanged
+        let cachedProjectDir = dir.appendingPathComponent("cached-proj", isDirectory: true)
+        try FileManager.default.createDirectory(at: cachedProjectDir, withIntermediateDirectories: true)
+        let dbURL = dir.appendingPathComponent("statev2.sqlite")
+        func execSQL(_ sql: String) throws {
+            var db: OpaquePointer?
+            guard sqlite3_open(dbURL.path, &db) == SQLITE_OK, let db else {
+                if let db { sqlite3_close(db) }
+                throw Failure(description: "Failed to open temporary test SQLite DB")
+            }
+            defer { sqlite3_close(db) }
+            guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
+                let msg = String(cString: sqlite3_errmsg(db))
+                throw Failure(description: "SQLite exec failed: \(msg)")
+            }
+        }
+        let projID = UUID().uuidString.lowercased()
+        try execSQL("""
+            CREATE TABLE projection_projects (
+                project_id TEXT PRIMARY KEY, workspace_root TEXT NOT NULL,
+                updated_at TEXT NOT NULL, deleted_at TEXT, archived_at TEXT
+            );
+            CREATE TABLE orchestration_v2_projection_threads (
+                thread_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL,
+                updated_at TEXT NOT NULL, archived_at TEXT, deleted_at TEXT, payload_json TEXT NOT NULL
+            );
+            CREATE TABLE orchestration_v2_projection_runs (
+                run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+                status TEXT NOT NULL, requested_at TEXT NOT NULL, completed_at TEXT
+            );
+            CREATE TABLE orchestration_v2_projection_runtime_requests (
+                runtime_request_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL,
+                status TEXT NOT NULL, created_at TEXT NOT NULL, resolved_at TEXT
+            );
+            CREATE TABLE projection_threads (
+                thread_id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
+                updated_at TEXT NOT NULL, pending_approval_count INTEGER NOT NULL DEFAULT 0,
+                pending_user_input_count INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE workflow_waits (wait_id TEXT PRIMARY KEY);
+            INSERT INTO projection_projects VALUES ('\(projID)', '\(cachedProjectDir.path)', '2026-12-18T00:00:00Z', NULL, NULL);
+            INSERT INTO orchestration_v2_projection_threads VALUES ('t-cache-1', '\(projID)', 'Cached Thread', '2026-12-18T00:00:01Z', NULL, NULL, '{}');
+            INSERT INTO orchestration_v2_projection_runs VALUES ('run-1', 't-cache-1', 1, 'completed', '2026-12-18T00:00:00Z', '2026-12-18T00:00:01Z');
+        """)
+
+        let counterFile = dir.appendingPathComponent("cli-count.txt")
+        try Data().write(to: counterFile)
+        let countingCLI = dir.appendingPathComponent("counting-t3")
+        let cliScript = """
+        #!/bin/sh
+        set -eu
+        echo "$2" >> '\(counterFile.path)'
+        if [ "$2" = "list" ]; then
+          printf '[{"threadId":"t-cache-1","projectId":"\(projID)","title":"Cached Thread","status":"completed","updatedAt":"2026-12-18T00:00:01Z","archived":false}]'
+        elif [ "$2" = "show" ]; then
+          printf '{"thread":{"threadId":"t-cache-1","projectId":"\(projID)","title":"Cached Thread","status":"completed","updatedAt":"2026-12-18T00:00:01Z","pendingRequestCount":0,"archived":false}}'
+        else
+          exit 2
+        fi
+        """
+        try Data(cliScript.utf8).write(to: countingCLI)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: countingCLI.path)
+
+        let cachedClient = T3Client(executable: countingCLI.path, stateDatabasePath: dbURL.path)
+        let cachedProj = DeckProject(id: UUID(uuidString: projID)!, path: cachedProjectDir.path)
+
+        func cliCallCount() throws -> Int {
+            let text = try String(contentsOf: counterFile, encoding: .utf8)
+            return text.split(separator: "\n").count
+        }
+
+        // First poll populates cache (1 list + 1 detail = 2 calls)
+        await cachedClient.prepareRefresh(force: false)
+        _ = try await cachedClient.list(project: cachedProj)
+        _ = try await cachedClient.detail(id: "t-cache-1")
+        try check(try cliCallCount() == 2, "Initial cached T3Client poll invokes list and detail once each")
+
+        // Second poll with unchanged SQLite DB uses cache (0 new calls)
+        await cachedClient.prepareRefresh(force: false)
+        _ = try await cachedClient.list(project: cachedProj)
+        _ = try await cachedClient.detail(id: "t-cache-1")
+        try check(try cliCallCount() == 2, "Unchanged SQLite DB reuses cached list and detail with zero CLI subprocesses")
+
+        // Mutating SQLite (e.g. pending runtime request) invalidates affected project & thread
+        try execSQL("INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('req-1', 't-cache-1', 'pending', '2026-12-18T00:00:05Z', NULL);")
+        await cachedClient.prepareRefresh(force: false)
+        _ = try await cachedClient.list(project: cachedProj)
+        _ = try await cachedClient.detail(id: "t-cache-1")
+        try check(try cliCallCount() == 4, "SQLite state mutation invalidates affected project and thread cache immediately")
+
+        // Forced manual refresh always runs fresh CLI calls even if DB is unchanged
+        await cachedClient.prepareRefresh(force: true)
+        _ = try await cachedClient.list(project: cachedProj)
+        _ = try await cachedClient.detail(id: "t-cache-1")
+        try check(try cliCallCount() == 6, "Forced refresh bypasses SQLite cache and runs fresh CLI calls")
     }
 }
 

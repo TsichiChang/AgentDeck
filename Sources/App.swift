@@ -50,13 +50,15 @@ import UserNotifications
     }
 }
 
-@MainActor final class DeckAppDelegate: NSObject, NSApplicationDelegate {
+@MainActor final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var store: DeckStore!
     private var window: NSWindow!
     private var statusItem: NSStatusItem!
+    private let windowVisibility = DeckWindowVisibility(isVisible: true)
     private let hotkeys = Hotkeys()
     private let hardware = Made90HIDController()
     private let ambient = Made90AmbientController()
+    private var lastStatusCounts: (running: Int, pending: Int)?
     private var nativeKeyboardEnabled = false
     private var nativeCommandsEnabled = false
     private var nativeAmbientEnabled = false
@@ -69,8 +71,9 @@ import UserNotifications
         NSApp.setActivationPolicy(.accessory)
         let defaultProject = defaultProjectPath()
         store = DeckStore(client: T3Client.discover(), persistence: .standard(), defaultProject: defaultProject, desktop: MacT3DesktopController())
-        let hosting = NSHostingController(rootView: DeckView(store: store))
+        let hosting = NSHostingController(rootView: DeckView(store: store, visibility: windowVisibility))
         window = NSWindow(contentViewController: hosting)
+        window.delegate = self
         window.title = "AgentDeck · T3 Code"
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         window.titlebarAppearsTransparent = true
@@ -90,6 +93,7 @@ import UserNotifications
         menu.addItem(withTitle: "退出 AgentDeck", action: #selector(quit), keyEquivalent: "q")
         for item in menu.items { item.target = self }
         statusItem.menu = menu
+        store.isWindowVisible = { [weak self] in self?.windowVisibility.isVisible ?? false }
         store.didUpdate = { [weak self] in
             guard let self else { return }
             self.updateStatusItem()
@@ -107,7 +111,7 @@ import UserNotifications
             if let input { self.store.input(input) }
             self.showDashboard()
         }
-        updatePreferences(requestPermission: false); updateStatusItem(); showDashboard(); store.startPolling()
+        updatePreferences(requestPermission: false); updateStatusItem(); showDashboard(); syncWindowVisibility(); store.startPolling()
     }
     private func defaultProjectPath() -> String? {
         let args = CommandLine.arguments
@@ -116,17 +120,36 @@ import UserNotifications
         // The application repository may live outside any registered T3 project.
         return nil
     }
+    private func syncWindowVisibility() {
+        guard let window else { return }
+        let visible = window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible) && !NSApp.isHidden
+        let wasVisible = windowVisibility.isVisible
+        windowVisibility.update(visible)
+        if visible && !wasVisible && nativeAmbientEnabled {
+            ambient.syncNow()
+        }
+    }
+    func windowDidChangeOcclusionState(_ notification: Notification) { syncWindowVisibility() }
+    func windowWillClose(_ notification: Notification) { windowVisibility.update(false) }
+    func windowDidMiniaturize(_ notification: Notification) { windowVisibility.update(false) }
+    func windowDidDeminiaturize(_ notification: Notification) { syncWindowVisibility() }
+    func applicationDidHide(_ notification: Notification) { windowVisibility.update(false) }
+    func applicationDidUnhide(_ notification: Notification) { syncWindowVisibility() }
     @objc private func showDashboard() {
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
+        syncWindowVisibility()
     }
     @objc private func refresh() { store.input(.refresh) }
     @objc private func quit() { NSApp.terminate(nil) }
     private func updateStatusItem() {
+        let counts = (running: store.runningCount, pending: store.pendingCount)
+        if let last = lastStatusCounts, last == counts { return }
+        lastStatusCounts = counts
         guard let button = statusItem.button else { return }
         button.image = NSImage(systemSymbolName: "command.square", accessibilityDescription: "AgentDeck")
-        button.title = store.pendingCount > 0 ? " !\(store.pendingCount)" : store.runningCount > 0 ? " \(store.runningCount)" : ""
-        button.toolTip = "AgentDeck：\(store.runningCount) 工作中，\(store.pendingCount) 等待处理"
+        button.title = counts.pending > 0 ? " !\(counts.pending)" : counts.running > 0 ? " \(counts.running)" : ""
+        button.toolTip = "AgentDeck：\(counts.running) 工作中，\(counts.pending) 等待处理"
     }
     private func updatePreferences(requestPermission: Bool = true) {
         if store.preferences.nativeKeyboard != nativeKeyboardEnabled || store.preferences.nativeCommands != nativeCommandsEnabled {
@@ -139,8 +162,11 @@ import UserNotifications
         }
         if store.preferences.nativeAmbient != nativeAmbientEnabled {
             nativeAmbientEnabled = store.preferences.nativeAmbient
-            if nativeAmbientEnabled { ambient.start(store: store) }
-            else { ambient.stop() }
+            if nativeAmbientEnabled {
+                ambient.start(store: store, isWindowVisible: { [weak self] in self?.windowVisibility.isVisible ?? false })
+            } else {
+                ambient.stop()
+            }
         } else if nativeAmbientEnabled {
             ambient.syncNow()
         }

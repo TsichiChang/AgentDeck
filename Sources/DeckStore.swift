@@ -27,9 +27,13 @@ import Foundation
     private let synchronizer: SessionSynchronizer
     private let persistence: PreferenceStore
     private var polling: Task<Void, Never>?
+    private var refreshInFlight = false
     private var refreshRequested = false
+    private var refreshForcePending = false
+    private var hasPublishedInitialBoard = false
     private var transitions = SessionTransitions()
     private var lastDesktopWarning: String?
+    var isWindowVisible: () -> Bool = { true }
     var didUpdate: (() -> Void)?
     var didTransition: ((DeckSession) -> Void)?
     var preferencesChanged: (() -> Void)?
@@ -82,26 +86,52 @@ import Foundation
         polling = Task { [weak self] in
             while !Task.isCancelled {
                 guard let interval = self?.preferences.refreshSeconds else { return }
-                await self?.refresh()
+                await self?.refresh(force: false)
                 do { try await Task.sleep(for: .seconds(interval)) }
                 catch { return }
             }
         }
     }
-    func stopPolling() { polling?.cancel(); polling = nil; refreshRequested = false }
-    func refresh() async {
-        guard !isRefreshing else { refreshRequested = true; return }
-        isRefreshing = true
-        defer {
-            isRefreshing = false; publishBoardUpdate()
-            let shouldRefresh = refreshRequested && !Task.isCancelled
-            refreshRequested = false
-            if shouldRefresh { Task { await refresh() } }
+    func stopPolling() { polling?.cancel(); polling = nil; refreshRequested = false; refreshForcePending = false }
+    func refresh(force: Bool = false) async {
+        guard !refreshInFlight else {
+            refreshRequested = true
+            if force { refreshForcePending = true }
+            return
         }
+        refreshInFlight = true
+        var spinnerTask: Task<Void, Never>?
+        if force || lastRefresh == nil {
+            isRefreshing = true
+        } else {
+            // Avoid UI spinner flicker and redundant view redraws on instant (<180ms) cache-hit polls.
+            spinnerTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(180))
+                guard !Task.isCancelled, let self, self.refreshInFlight else { return }
+                self.isRefreshing = true
+            }
+        }
+        var boardChanged = false
+        defer {
+            spinnerTask?.cancel()
+            refreshInFlight = false
+            if isRefreshing { isRefreshing = false }
+            if boardChanged || force || !hasPublishedInitialBoard {
+                hasPublishedInitialBoard = true
+                publishBoardUpdate()
+            }
+            let shouldRefresh = refreshRequested && !Task.isCancelled
+            let nextForce = refreshForcePending
+            refreshRequested = false
+            refreshForcePending = false
+            if shouldRefresh { Task { await refresh(force: nextForce) } }
+        }
+        await client.prepareRefresh(force: force)
+        guard !Task.isCancelled else { return }
         if preferences.watchAllT3Projects {
             let found = await client.listProjects()
             guard !Task.isCancelled else { return }
-            discoveredProjects = found
+            if discoveredProjects != found { discoveredProjects = found }
         } else if !discoveredProjects.isEmpty {
             discoveredProjects = []
         }
@@ -112,13 +142,24 @@ import Foundation
             // Preserve user selection/page changes made while the I/O was in flight.
             let stillConfigured = Set(allProjects.map(\.id))
             let next = result.sessions.filter { stillConfigured.contains($0.project.id) }
-            board.replace(next, favorites: preferences.favorites, autoSort: preferences.liveSlotOrder)
-            errors = allProjects.compactMap { result.projectErrors[$0.id] }
-            if result.detailFailures > 0 { errors.append("\(result.detailFailures) 个会话的请求详情暂未获取") }
-            lastRefresh = Date()
+            var nextBoard = board
+            nextBoard.replace(next, favorites: preferences.favorites, autoSort: preferences.liveSlotOrder)
+            if nextBoard != board {
+                board = nextBoard
+                boardChanged = true
+            }
+            var nextErrors = allProjects.compactMap { result.projectErrors[$0.id] }
+            if result.detailFailures > 0 { nextErrors.append("\(result.detailFailures) 个会话的请求详情暂未获取") }
+            if errors != nextErrors { errors = nextErrors }
+            if boardChanged || force || lastRefresh == nil || isWindowVisible() {
+                lastRefresh = Date()
+            }
             for session in transitions.observe(board.sessions) { didTransition?(session) }
         } catch is CancellationError { return }
-        catch { errors = [error.localizedDescription] }
+        catch {
+            let nextErrors = [error.localizedDescription]
+            if errors != nextErrors { errors = nextErrors }
+        }
     }
     func input(_ input: DeckInput) {
         switch input {
@@ -126,7 +167,7 @@ import Foundation
         case .nextPage: board.movePage(1); publishBoardUpdate()
         case .previousPage: board.movePage(-1); publishBoardUpdate()
         case .command(let index): if preferences.commands.indices.contains(index) { prepareSend(preferences.commands[index].prompt) }
-        case .refresh: Task { await refresh() }
+        case .refresh: Task { await refresh(force: true) }
         }
     }
     func prioritize() { board.prioritize(favorites: preferences.favorites); publishBoardUpdate() }
@@ -176,7 +217,7 @@ import Foundation
             guard let confirmed = try commands.confirm(pending.id, sessions: sessions, projects: allProjects) else { return }
             Task {
                 defer { commands.finish(confirmed.id) }
-                do { try await client.perform(confirmed); message = "T3 已接受操作。若会话正在运行，消息可能进入下一轮。"; await refresh() }
+                do { try await client.perform(confirmed); message = "T3 已接受操作。若会话正在运行，消息可能进入下一轮。"; await refresh(force: true) }
                 catch { message = "操作未确认成功：\(error.localizedDescription)" }
             }
         } catch { message = error.localizedDescription }
@@ -224,7 +265,7 @@ import Foundation
                     _ = await desktop.activateApp()
                     message = "「\(project.name)」暂无会话，已在 T3 打开该项目准备新建会话。"
                 }
-                await refresh()
+                await refresh(force: true)
             } catch {
                 do {
                     try await client.openProject(project)

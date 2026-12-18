@@ -58,6 +58,8 @@ struct Made90AmbientEngine: Sendable {
     private var transitionStart: Double?
     private var transitionDuration: Double = AmbientLightingConfig.standard.transitionSeconds
     private var transitionCurve: TransitionCurve = .smootherstep
+    private var cachedRawConfig: AmbientLightingConfig?
+    private var cachedNormalizedConfig: AmbientLightingConfig?
 
     mutating func reset() {
         seenErrorIDs.removeAll()
@@ -78,14 +80,25 @@ struct Made90AmbientEngine: Sendable {
     /// Observes the latest session list and records newly triggered states.
     /// Ignores settled historical failures so old errors do not flash on startup.
     mutating func observe(sessions: [DeckSession], now: Double) {
-        let active = sessions.filter { !$0.stale }
-        let currentErrors = Set(active.filter { $0.state == .error && $0.thread.settled != true }.map(\.id))
-        let currentWaiting = Set(active.filter { $0.state == .waiting }.map(\.id))
-        let currentRunning = Set(active.filter { $0.state == .running }.map(\.id))
+        var currentErrors = Set<String>()
+        var currentWaiting = Set<String>()
+        var currentRunning = Set<String>()
+        for session in sessions where !session.stale {
+            switch session.state {
+            case .error where session.thread.settled != true:
+                currentErrors.insert(session.id)
+            case .waiting:
+                currentWaiting.insert(session.id)
+            case .running:
+                currentRunning.insert(session.id)
+            default:
+                break
+            }
+        }
 
-        if !currentErrors.subtracting(seenErrorIDs).isEmpty { burstStarts[.error] = now }
-        if !currentWaiting.subtracting(seenWaitingIDs).isEmpty { burstStarts[.waiting] = now }
-        if !currentRunning.subtracting(seenRunningIDs).isEmpty { burstStarts[.running] = now }
+        if !currentErrors.isEmpty && !currentErrors.isSubset(of: seenErrorIDs) { burstStarts[.error] = now }
+        if !currentWaiting.isEmpty && !currentWaiting.isSubset(of: seenWaitingIDs) { burstStarts[.waiting] = now }
+        if !currentRunning.isEmpty && !currentRunning.isSubset(of: seenRunningIDs) { burstStarts[.running] = now }
 
         seenErrorIDs = currentErrors
         seenWaitingIDs = currentWaiting
@@ -136,11 +149,31 @@ struct Made90AmbientEngine: Sendable {
         }
     }
 
+    private mutating func resolveConfig(_ config: AmbientLightingConfig) -> AmbientLightingConfig {
+        if let raw = cachedRawConfig, raw == config, let cached = cachedNormalizedConfig {
+            return cached
+        }
+        let normalized = config.normalized()
+        cachedRawConfig = config
+        cachedNormalizedConfig = normalized
+        return normalized
+    }
+
+    private func normalizedConfig(_ config: AmbientLightingConfig) -> AmbientLightingConfig {
+        if let raw = cachedRawConfig, raw == config, let cached = cachedNormalizedConfig {
+            return cached
+        }
+        return config.normalized()
+    }
+
     func activeState(at now: Double, config: AmbientLightingConfig = .standard) -> AmbientStateKey? {
+        activeState(at: now, normalized: normalizedConfig(config))
+    }
+
+    private func activeState(at now: Double, normalized: AmbientLightingConfig) -> AmbientStateKey? {
         if let activePreview = previewState(at: now) {
             return activePreview.state
         }
-        let normalized = config.normalized()
         for key in normalized.priorityOrder {
             let rule = normalized.rule(for: key)
             guard rule.enabled else { continue }
@@ -176,16 +209,43 @@ struct Made90AmbientEngine: Sendable {
         return nil
     }
 
+    /// Returns whether the ambient output will visually change over time at `now`.
+    /// False for static styles (`.steady` / `.releaseNative`) when no preview or crossfade is active.
+    func needsAnimation(at now: Double, config: AmbientLightingConfig = .standard) -> Bool {
+        if previewState(at: now) != nil { return true }
+        let cfg = normalizedConfig(config)
+        let state = activeState(at: now, normalized: cfg)
+        if let start = transitionStart, transitionDuration > 0.001, transitionCurve != .none,
+           now >= start, (now - start) < transitionDuration {
+            return true
+        }
+        if let displayedState, let state, displayedState != state,
+           cfg.transitionCurve != .none {
+            let rule = cfg.rule(for: state)
+            let duration = rule.style == .flash ? cfg.urgentTransitionSeconds : cfg.transitionSeconds
+            if rule.style != .releaseNative && duration > 0.001 {
+                return true
+            }
+        }
+        guard let state else { return false }
+        switch cfg.rule(for: state).style {
+        case .releaseNative, .steady:
+            return false
+        case .breath, .pingPong, .flowRight, .flash:
+            return true
+        }
+    }
+
     /// Renders either a 201-LED RGB frame or `.releaseNative` when the active state hands
     /// lighting back to the keyboard's onboard effects. Smoothly crossfades across all 201 LEDs.
     mutating func render(at now: Double, config: AmbientLightingConfig = .standard) -> Made90AmbientOutput {
-        let cfg = config.normalized()
+        let cfg = resolveConfig(config)
         let activePreview = previewState(at: now)
         if preview != nil && activePreview == nil {
             preview = nil
         }
 
-        guard let state = activeState(at: now, config: cfg) else {
+        guard let state = activeState(at: now, normalized: cfg) else {
             displayedState = nil
             outgoingState = nil
             outgoingFrozenRGB = nil
@@ -330,17 +390,29 @@ struct Made90AmbientEngine: Sendable {
 
     private static func spatialGaussian(base: (UInt8, UInt8, UInt8), center: Double, sigma: Double,
                                         minL: Double, span: Double, gain: Double) -> [UInt8] {
-        let twoSigmaSq = 2.0 * sigma * sigma
+        // pow(exp(-d^2 / 2s^2), 1.15) == exp(-1.15 * d^2 / 2s^2).
+        // Compute the 68 distinct horizontal columns once and mirror across the 3 physical rows (68 + 65 + 68).
+        let invDenom = -1.15 / (2.0 * sigma * sigma)
+        var colRGB = [UInt8](repeating: 0, count: 68 * 3)
+        for col in 0..<68 {
+            let u = Double(col) / 67.0
+            let dist = u - center
+            let shaped = exp(dist * dist * invDenom)
+            let level = (minL + span * shaped) * gain
+            let idx = col * 3
+            colRGB[idx] = Self.scaled(base.0, level)
+            colRGB[idx + 1] = Self.scaled(base.1, level)
+            colRGB[idx + 2] = Self.scaled(base.2, level)
+        }
         var out = [UInt8]()
         out.reserveCapacity(Made90LightingPreview.ambientLampCount * 3)
-        for u in Self.horizontalPositions {
-            let dist = u - center
-            let gaussian = exp(-(dist * dist) / twoSigmaSq)
-            let level = (minL + span * pow(gaussian, 1.15)) * gain
-            out.append(Self.scaled(base.0, level))
-            out.append(Self.scaled(base.1, level))
-            out.append(Self.scaled(base.2, level))
-        }
+        // Row 0: cols 0..<68
+        out.append(contentsOf: colRGB)
+        // Row 1: col 0, then cols 4..<68
+        out.append(colRGB[0]); out.append(colRGB[1]); out.append(colRGB[2])
+        out.append(contentsOf: colRGB[(4 * 3)...])
+        // Row 2: cols 0..<68
+        out.append(contentsOf: colRGB)
         return out
     }
 
