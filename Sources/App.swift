@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 import Carbon.HIToolbox
-import UserNotifications
+@preconcurrency import UserNotifications
 
 @MainActor final class Hotkeys {
     private var handler: EventHandlerRef?
@@ -127,9 +127,21 @@ import UserNotifications
             )
         )
 
+        let handleAnyVisibilityChange: (Bool) -> Void = { [weak self] visible in
+            guard let self, visible, self.nativeAmbientEnabled else { return }
+            self.ambient.syncNow()
+        }
+        menuBar.onVisibilityChanged = handleAnyVisibilityChange
+        settingsWindow.onVisibilityChanged = handleAnyVisibilityChange
+
+        permissions.onSnapshotChanged = { [weak self] snapshot in
+            guard let self else { return }
+            self.notificationAllowed = snapshot.notifications.isGranted
+            self.menuBar.updateStatusItem()
+        }
+
         store.isWindowVisible = { [weak self] in
-            guard let self else { return false }
-            return self.windowVisibility.isVisible || self.menuBar.isPanelVisible || self.settingsWindow.isVisible
+            self?.isAnyUIVisible() ?? false
         }
         store.didUpdate = { [weak self] in
             guard let self else { return }
@@ -222,6 +234,9 @@ import UserNotifications
         // The application repository may live outside any registered T3 project.
         return nil
     }
+    private func isAnyUIVisible() -> Bool {
+        windowVisibility.isVisible || menuBar.isPanelVisible || settingsWindow.isVisible
+    }
     private func syncWindowVisibility() {
         guard let window else { return }
         let visible = window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible) && !NSApp.isHidden
@@ -237,6 +252,7 @@ import UserNotifications
     func windowDidDeminiaturize(_ notification: Notification) { syncWindowVisibility() }
     func applicationDidHide(_ notification: Notification) { windowVisibility.update(false) }
     func applicationDidUnhide(_ notification: Notification) { syncWindowVisibility() }
+    func applicationDidBecomeActive(_ notification: Notification) { permissions.refresh() }
     @objc private func openMainWindow() {
         showDashboard(tab: nil)
     }
@@ -266,7 +282,7 @@ import UserNotifications
         if store.preferences.nativeAmbient != nativeAmbientEnabled {
             nativeAmbientEnabled = store.preferences.nativeAmbient
             if nativeAmbientEnabled {
-                ambient.start(store: store, isWindowVisible: { [weak self] in self?.windowVisibility.isVisible ?? false })
+                ambient.start(store: store, isWindowVisible: { [weak self] in self?.isAnyUIVisible() ?? false })
             } else {
                 ambient.stop()
             }
@@ -280,35 +296,29 @@ import UserNotifications
         }
         if store.preferences.notifications != notificationsEnabled {
             notificationsEnabled = store.preferences.notifications
-            notificationAllowed = false
+            notificationAllowed = permissions.snapshot.notifications.isGranted
             notificationGeneration += 1
             let generation = notificationGeneration
             if notificationsEnabled {
                 let center = UNUserNotificationCenter.current()
                 if requestPermission {
                     center.requestAuthorization(options: [.alert, .sound]) { [weak self] allowed, error in
-                        DispatchQueue.main.async {
+                        let errorMessage = error?.localizedDescription
+                        Task { @MainActor [weak self] in
                             guard let self, self.notificationGeneration == generation else { return }
                             self.notificationAllowed = allowed
-                            if !allowed { self.store.message = error?.localizedDescription ?? "通知权限未授权。" }
+                            self.permissions.refresh()
+                            if !allowed { self.store.message = errorMessage ?? "通知权限未授权。" }
                         }
                     }
                 } else {
                     center.getNotificationSettings { [weak self] settings in
-                        DispatchQueue.main.async {
+                        let allowed = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+                        Task { @MainActor [weak self] in
                             guard let self, self.notificationGeneration == generation else { return }
-                            self.notificationAllowed = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+                            self.notificationAllowed = allowed
                         }
                     }
-                }
-            }
-        } else if notificationsEnabled && !notificationAllowed {
-            notificationGeneration += 1
-            let generation = notificationGeneration
-            UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
-                DispatchQueue.main.async {
-                    guard let self, self.notificationGeneration == generation else { return }
-                    self.notificationAllowed = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
                 }
             }
         }

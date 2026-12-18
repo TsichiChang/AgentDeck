@@ -267,9 +267,6 @@ struct SettingsWindowView: View {
             permissions.refresh()
             loginManager.refresh()
         }
-        .onChange(of: permissions.snapshot) { _, _ in
-            store.preferencesChanged?()
-        }
         .onChange(of: navigation.focusSearchTrigger) { _, _ in
             searchFocused = true
         }
@@ -750,7 +747,6 @@ struct SettingsWindowView: View {
 
                 Button {
                     permissions.refresh()
-                    store.preferencesChanged?()
                     navigation.showNotice("已重新检测系统权限状态")
                 } label: {
                     HStack(spacing: 4) {
@@ -1961,9 +1957,7 @@ struct SettingsWindowView: View {
 
                 if req.needsAttention {
                     Button {
-                        permissions.requestOrOpen(req.kind) {
-                            store.preferencesChanged?()
-                        }
+                        permissions.requestOrOpen(req.kind)
                     } label: {
                         Text(req.primaryActionTitle)
                     }
@@ -1971,9 +1965,7 @@ struct SettingsWindowView: View {
                     .help(req.kind.settingsPathHint)
                 } else {
                     Button {
-                        permissions.requestOrOpen(req.kind) {
-                            store.preferencesChanged?()
-                        }
+                        permissions.requestOrOpen(req.kind)
                     } label: {
                         Text(req.status.isGranted ? "管理" : "前往设置")
                     }

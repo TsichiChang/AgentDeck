@@ -56,13 +56,22 @@ struct SettingsSearchEntry: Identifiable, Hashable, Sendable {
     let title: String
     let subtitle: String
     let keywords: [String]
+    private let searchableText: String
+
+    init(id: String, pane: SettingsPane, title: String, subtitle: String, keywords: [String]) {
+        self.id = id
+        self.pane = pane
+        self.title = title
+        self.subtitle = subtitle
+        self.keywords = keywords
+        self.searchableText = ([title, subtitle, pane.title] + keywords).joined(separator: " ").lowercased()
+    }
 
     func matches(_ query: String) -> Bool {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return true }
-        let tokens = trimmed.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
-        let haystack = ([title, subtitle, pane.title] + keywords).joined(separator: " ").lowercased()
-        return tokens.allSatisfy { haystack.contains($0) }
+        let tokens = trimmed.lowercased().split(whereSeparator: \.isWhitespace)
+        return tokens.allSatisfy { searchableText.contains($0) }
     }
 }
 
@@ -114,27 +123,32 @@ final class SettingsNavigationState: ObservableObject {
     @Published var highlightedEntryID: String?
     @Published var focusSearchTrigger: Int = 0
     @Published var inlineNotice: String?
+    private var highlightTask: Task<Void, Never>?
+    private var noticeTask: Task<Void, Never>?
 
     func navigate(to pane: SettingsPane, highlight entryID: String? = nil) {
         selectedPane = pane
+        highlightTask?.cancel()
+        highlightTask = nil
         if let entryID {
             highlightedEntryID = entryID
-            Task { @MainActor [weak self] in
+            highlightTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .seconds(2.0))
-                if self?.highlightedEntryID == entryID {
-                    self?.highlightedEntryID = nil
-                }
+                guard !Task.isCancelled, let self, self.highlightedEntryID == entryID else { return }
+                self.highlightedEntryID = nil
             }
+        } else {
+            highlightedEntryID = nil
         }
     }
 
     func showNotice(_ text: String) {
+        noticeTask?.cancel()
         inlineNotice = text
-        Task { @MainActor [weak self] in
+        noticeTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(3.2))
-            if self?.inlineNotice == text {
-                self?.inlineNotice = nil
-            }
+            guard !Task.isCancelled, let self, self.inlineNotice == text else { return }
+            self.inlineNotice = nil
         }
     }
 }
@@ -194,6 +208,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let onOpenLighting: () -> Void
     private let onOpenSimulator: () -> Void
     private var window: NSWindow?
+    var onVisibilityChanged: ((Bool) -> Void)?
 
     init(
         store: DeckStore,
@@ -265,16 +280,31 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     private func syncVisibility() {
+        let wasVisible = visibility.isVisible
         guard let window else {
             visibility.update(false)
+            if wasVisible { onVisibilityChanged?(false) }
             return
         }
         let visible = window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible) && !NSApp.isHidden
         visibility.update(visible)
+        if visible != wasVisible {
+            onVisibilityChanged?(visible)
+        }
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) { syncVisibility() }
-    func windowWillClose(_ notification: Notification) { visibility.update(false) }
+    func windowWillClose(_ notification: Notification) {
+        let wasVisible = visibility.isVisible
+        visibility.update(false)
+        if wasVisible { onVisibilityChanged?(false) }
+    }
+    func windowDidMiniaturize(_ notification: Notification) {
+        let wasVisible = visibility.isVisible
+        visibility.update(false)
+        if wasVisible { onVisibilityChanged?(false) }
+    }
+    func windowDidDeminiaturize(_ notification: Notification) { syncVisibility() }
     func windowDidBecomeKey(_ notification: Notification) {
         permissions.refresh()
         loginManager.refresh()

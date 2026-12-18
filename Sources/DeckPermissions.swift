@@ -198,6 +198,13 @@ enum DeckSigningStatus: Equatable, Sendable {
     @Published private(set) var signingStatus: DeckSigningStatus = DeckSigningStatus.inspectCurrentProcess()
     @Published private(set) var lastChecked: Date?
     @Published private(set) var statusNote: String?
+    var onSnapshotChanged: ((DeckPermissionSnapshot) -> Void)?
+
+    private func applySnapshot(_ next: DeckPermissionSnapshot) {
+        guard snapshot != next else { return }
+        snapshot = next
+        onSnapshotChanged?(next)
+    }
 
     func refresh() {
         let accessibilityGranted = AXIsProcessTrusted()
@@ -208,16 +215,20 @@ enum DeckSigningStatus: Equatable, Sendable {
         default: .notDetermined
         }
 
-        snapshot.accessibility = accessibilityGranted ? .granted : .denied
-        snapshot.inputMonitoring = inputStatus
-        lastChecked = Date()
-
-        guard Bundle.main.bundleIdentifier != nil else {
-            snapshot.notifications = .unavailable
+        var updated = snapshot
+        updated.accessibility = accessibilityGranted ? .granted : .denied
+        updated.inputMonitoring = inputStatus
+        if Bundle.main.bundleIdentifier == nil {
+            updated.notifications = .unavailable
+            applySnapshot(updated)
+            lastChecked = Date()
             return
         }
+        applySnapshot(updated)
+        lastChecked = Date()
+
         UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
-            let next: DeckPermissionStatus = switch settings.authorizationStatus {
+            let nextStatus: DeckPermissionStatus = switch settings.authorizationStatus {
             case .authorized, .provisional: .granted
             case .denied: .denied
             case .notDetermined: .notDetermined
@@ -225,14 +236,14 @@ enum DeckSigningStatus: Equatable, Sendable {
             }
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if self.snapshot.notifications != next {
-                    self.snapshot.notifications = next
-                }
+                var next = self.snapshot
+                next.notifications = nextStatus
+                self.applySnapshot(next)
             }
         }
     }
 
-    func requestOrOpen(_ kind: DeckPermissionKind, onGranted: (() -> Void)? = nil) {
+    func requestOrOpen(_ kind: DeckPermissionKind, onGranted: (@MainActor @Sendable () -> Void)? = nil) {
         statusNote = nil
         switch kind {
         case .accessibility:
@@ -287,7 +298,7 @@ enum DeckSigningStatus: Equatable, Sendable {
         NSWorkspace.shared.open(url)
     }
 
-    func sendTestNotification(completion: @escaping @MainActor (String) -> Void) {
+    func sendTestNotification(completion: @escaping @MainActor @Sendable (String) -> Void) {
         guard Bundle.main.bundleIdentifier != nil else {
             completion("当前运行环境未包含应用包标识，无法发送系统通知。")
             return
@@ -322,8 +333,9 @@ enum DeckSigningStatus: Equatable, Sendable {
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
                 proc.arguments = ["reset", service, bundleID]
-                proc.standardOutput = Pipe()
-                proc.standardError = Pipe()
+                proc.standardInput = FileHandle.nullDevice
+                proc.standardOutput = FileHandle.nullDevice
+                proc.standardError = FileHandle.nullDevice
                 do {
                     try proc.run()
                     proc.waitUntilExit()
@@ -348,11 +360,21 @@ enum DeckSigningStatus: Equatable, Sendable {
     func relaunchApp() {
         let appURL = Bundle.main.bundleURL
         guard appURL.pathExtension == "app" else { return }
-        // Relaunch slightly after exit so applicationWillTerminate cleanly releases
-        // MADE90 HID/ambient handles before the new instance opens them.
+        let currentPID = String(ProcessInfo.processInfo.processIdentifier)
+        // Wait for this process to finish applicationWillTerminate (releasing MADE90 HID/ambient handles)
+        // before spawning the replacement instance, bounded at 4 seconds.
         let helper = Process()
         helper.executableURL = URL(fileURLWithPath: "/bin/sh")
-        helper.arguments = ["-c", #"sleep 0.5; /usr/bin/open -n "$1""#, "_", appURL.path]
+        helper.arguments = [
+            "-c",
+            #"i=0; while kill -0 "$1" 2>/dev/null && [ "$i" -lt 40 ]; do sleep 0.1; i=$((i + 1)); done; /usr/bin/open -n "$2""#,
+            "_",
+            currentPID,
+            appURL.path
+        ]
+        helper.standardInput = FileHandle.nullDevice
+        helper.standardOutput = FileHandle.nullDevice
+        helper.standardError = FileHandle.nullDevice
         do {
             try helper.run()
             NSApp.terminate(nil)
