@@ -8,34 +8,24 @@ import Foundation
 @MainActor final class Made90HIDController {
     private var manager: IOHIDManager?
     private var device: IOHIDDevice?
-    private final class InputBuffer: @unchecked Sendable {
-        let bytes: UnsafeMutablePointer<UInt8>
-        let count: Int
-        init(count: Int) { self.count = count; bytes = .allocate(capacity: count) }
-        deinit { bytes.deallocate() }
-    }
-    private var buffer: InputBuffer?
+    private var buffer: HIDInputBuffer?
     private var timer: Timer?
     private var timerInterval: TimeInterval?
     private var session = Made90HardwareSession()
     private var blockedDevice: IOHIDDevice?
     private var generation = 0
     private var writing = false
-    private var closing = false
+    private let closeTracker = HIDCloseTracker()
     /// Stop prevents subsequent reports in an in-flight batch. The current
     /// synchronous IOKit call may finish; closing remains serialized behind it.
-    private final class WriteCancellation: @unchecked Sendable {
-        private let lock = NSLock()
-        private var cancelled = false
-        func cancel() { lock.withLock { cancelled = true } }
-        var isCancelled: Bool { lock.withLock { cancelled } }
-    }
-    private var writeCancellation = WriteCancellation()
+    private var writeCancellation = HIDWriteCancellation()
     private var pending: [Data] = []
     private let writes = DispatchQueue(label: "AgentDeck.MADE90.HID")
     private var frameProvider: (() -> DeckFrame)?
     private var inputSink: ((DeckInput) -> Void)?
     private var statusSink: ((String) -> Void)?
+    private var connectionSink: ((Bool) -> Void)?
+    private var isConnectedReported = false
     private var actionBindings: [String: Int] = [:]
     private var requestedPermission = false
     private var statusLights = true
@@ -87,21 +77,25 @@ import Foundation
                   if case .slot(let index) = input { store?.activateSlot(index) }
                   else { store?.input(input) }
               },
-              status: { [weak store] in store?.hardwareMessage = $0 }, bindActions: bindActions, statusLights: true)
+              status: { [weak store] in store?.hardwareMessage = $0 },
+              connection: { [weak store] in store?.setHardwareConnected($0) },
+              bindActions: bindActions, statusLights: true)
     }
 
     /// Both the app and the first-arrival diagnostic use exactly this transport.
     /// The diagnostic can disable all lighting writes while still testing keys.
     func start(frame: @escaping () -> DeckFrame, input: @escaping (DeckInput) -> Void,
-               status: @escaping (String) -> Void, bindActions: Bool = false, statusLights: Bool = false) {
+               status: @escaping (String) -> Void, connection: ((Bool) -> Void)? = nil,
+               bindActions: Bool = false, statusLights: Bool = false) {
         stop()
         session = Made90HardwareSession()
-        frameProvider = frame; inputSink = input; statusSink = status
+        frameProvider = frame; inputSink = input; statusSink = status; connectionSink = connection
+        reportConnection(false)
         self.statusLights = statusLights
         slotPressCounts.removeAll(); acceptedInputCount = 0; malformedReportCount = 0; lastProbeWriteError = nil
         outputBatchesAccepted = 0; outputFailures = 0; candidateCount = 0
         actionBindings = bindActions ? Made90CodexEvent.commandKeyIndices : [:]
-        let next = Self.discoveryManager()
+        let next = Made90HIDDiscovery.makeManager()
         // Do not IOHIDManagerOpen: that would open all matched keyboard devices.
         IOHIDManagerScheduleWithRunLoop(next, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
         manager = next
@@ -132,19 +126,22 @@ import Foundation
         closeDevice()
         if let manager { IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) }
         manager = nil; blockedDevice = nil
+        reportConnection(false)
         publish("实体键盘接入未启用。")
-        frameProvider = nil; inputSink = nil; statusSink = nil
+        frameProvider = nil; inputSink = nil; statusSink = nil; connectionSink = nil
     }
 
     /// Give the serial writer time to close during an explicit CLI check.
     /// A stuck driver call must not make the diagnostic wait indefinitely.
     func stopAndWait() async -> Bool {
         stop()
-        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
-        while closing && ContinuousClock.now < deadline {
-            try? await Task.sleep(for: .milliseconds(50))
-        }
-        return !closing
+        return await closeTracker.waitUntilClosed(timeout: .seconds(2))
+    }
+
+    private func reportConnection(_ connected: Bool) {
+        guard connected != isConnectedReported else { return }
+        isConnectedReported = connected
+        connectionSink?(connected)
     }
 
     private func publish(_ message: String) {
@@ -154,7 +151,7 @@ import Foundation
     }
 
     private func tick() {
-        guard let manager, let frameProvider, !closing else { return }
+        guard let manager, let frameProvider, !closeTracker.isClosing else { return }
         let devices = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> ?? []
         if let blockedDevice, !devices.contains(blockedDevice) { self.blockedDevice = nil }
         if let device {
@@ -203,13 +200,6 @@ import Foundation
         }
     }
 
-    private static func discoveryManager() -> IOHIDManager {
-        let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-        let filters = Made90HardwareIdentity.candidateVendors.map { [kIOHIDVendorIDKey: $0] }
-        IOHIDManagerSetDeviceMatchingMultiple(manager, filters as CFArray)
-        return manager
-    }
-
     /// Diagnostic uses the same identity filter as live discovery, without
     /// permission prompts, opening devices, input callbacks or writes.
     static func diagnostic() throws -> Data {
@@ -256,9 +246,8 @@ import Foundation
     }
 
     private static func identity(_ device: IOHIDDevice) -> Made90HardwareIdentity {
-        func number(_ key: String) -> Int { (IOHIDDeviceGetProperty(device, key as CFString) as? NSNumber)?.intValue ?? 0 }
-        let manufacturer = IOHIDDeviceGetProperty(device, kIOHIDManufacturerKey as CFString) as? String ?? ""
-        let product = IOHIDDeviceGetProperty(device, kIOHIDProductKey as CFString) as? String ?? ""
+        let manufacturer = Made90HIDDiscovery.stringProperty(device, key: kIOHIDManufacturerKey)
+        let product = Made90HIDDiscovery.stringProperty(device, key: kIOHIDProductKey)
         // A keyboard HID object may contain secondary vendor collections. Check
         // report elements and the firmware's exact collection descriptor.
         let elements = IOHIDDeviceCopyMatchingElements(device, nil, IOOptionBits(kIOHIDOptionsTypeNone)) as? [IOHIDElement] ?? []
@@ -267,7 +256,8 @@ import Foundation
             && codexElements.contains { IOHIDElementGetUsage($0) == 3 && IOHIDElementGetType($0) == kIOHIDElementTypeOutput }
         let descriptor = IOHIDDeviceGetProperty(device, kIOHIDReportDescriptorKey as CFString) as? Data
         let known = Data([0x06,0x00,0xff,0x09,0x01,0xa1,0x01,0x85,0x06,0x09,0x02,0x15,0x00,0x26,0xff,0x00,0x75,0x08,0x95,0x3f,0x81,0x02,0x09,0x03,0x15,0x00,0x26,0xff,0x00,0x75,0x08,0x95,0x3f,0x91,0x02,0x09,0x04,0x15,0x00,0x26,0xff,0x00,0x75,0x08,0x95,0x3f,0xb1,0x02,0xc0])
-        return Made90HardwareIdentity(vendorID: number(kIOHIDVendorIDKey), productID: number(kIOHIDProductIDKey),
+        return Made90HardwareIdentity(vendorID: Made90HIDDiscovery.intProperty(device, key: kIOHIDVendorIDKey) ?? 0,
+                                      productID: Made90HIDDiscovery.intProperty(device, key: kIOHIDProductIDKey) ?? 0,
                                       manufacturer: manufacturer, product: product,
                                       hasCodexCollection: hasCollection || descriptor?.range(of: known) != nil)
     }
@@ -291,9 +281,9 @@ import Foundation
         device = candidate
         slotPressCounts.removeAll(); acceptedInputCount = 0; malformedReportCount = 0; lastProbeWriteError = nil
         outputBatchesAccepted = 0; outputFailures = 0
-        let maxReport = (IOHIDDeviceGetProperty(candidate, kIOHIDMaxInputReportSizeKey as CFString) as? NSNumber)?.intValue ?? 64
+        let maxReport = Made90HIDDiscovery.intProperty(candidate, key: kIOHIDMaxInputReportSizeKey) ?? 64
         guard (1...4096).contains(maxReport) else { fail("MADE90 输入报告大小不受支持。"); return }
-        let newBuffer = InputBuffer(count: max(64, maxReport))
+        let newBuffer = HIDInputBuffer(count: max(64, maxReport))
         buffer = newBuffer
         IOHIDDeviceRegisterInputReportCallback(candidate, newBuffer.bytes, newBuffer.count, { context, result, _, type, reportID, bytes, length in
             // Do not copy or log ordinary keyboard reports. Only events from the
@@ -320,6 +310,7 @@ import Foundation
             let before = session.state
             let result = try session.receive(reportID: 6, bytes: bytes, frame: frameProvider())
             if before != .ready && session.state == .ready {
+                reportConnection(true)
                 publish("MADE90 Codex 已连接（\(session.version ?? "")）；" + (statusLights ? "状态灯发送等待 OS 结果。" : "只读按键测试。"))
             }
             for input in result.inputs {
@@ -336,7 +327,8 @@ import Foundation
 
     private func send(_ reports: [Data]) {
         guard !reports.isEmpty, let device else { return }
-        if writing { pending += reports; return }
+        // Each batch is a complete message; coalesce to the newest pending status frame instead of queueing stale backlog.
+        if writing { pending = reports; return }
         writing = true
         let token = generation
         let phase = session.state
@@ -380,8 +372,9 @@ import Foundation
 
     private func closeDevice() {
         writeCancellation.cancel()
-        writeCancellation = WriteCancellation()
+        writeCancellation = HIDWriteCancellation()
         generation += 1; writing = false; pending = []; session.disconnect()
+        reportConnection(false)
         guard let device else { return }
         self.device = nil
         let oldBuffer = buffer
@@ -390,10 +383,15 @@ import Foundation
             IOHIDDeviceRegisterInputReportCallback(device, oldBuffer.bytes, oldBuffer.count, nil, nil)
         }
         IOHIDDeviceUnscheduleFromRunLoop(device, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
-        closing = true
+        closeTracker.beginClose()
         writes.async { [weak self] in
             withExtendedLifetime(oldBuffer) { _ = IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone)) }
-            Task { @MainActor [weak self] in self?.closing = false }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.closeTracker.finishClose(), self.manager != nil {
+                    self.tick()
+                }
+            }
         }
     }
 }

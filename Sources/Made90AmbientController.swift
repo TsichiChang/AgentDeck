@@ -17,19 +17,13 @@ enum Made90AmbientSource {
 @MainActor final class Made90AmbientController {
     private var manager: IOHIDManager?
     private var device: IOHIDDevice?
-    private final class InputBuffer: @unchecked Sendable {
-        let bytes: UnsafeMutablePointer<UInt8>
-        let count: Int
-        init(count: Int) { self.count = count; bytes = .allocate(capacity: count) }
-        deinit { bytes.deallocate() }
-    }
-    private var buffer: InputBuffer?
+    private var buffer: HIDInputBuffer?
     private var timer: Timer?
     private var timerInterval: TimeInterval?
     private var blockedDevice: IOHIDDevice?
     private var generation = 0
     private var writing = false
-    private var closing = false
+    private let closeTracker = HIDCloseTracker()
     private var takenOver = false
     private var target: Made90LightingPreview.Target = .wired
     private var lastSolidColor: String?
@@ -42,13 +36,7 @@ enum Made90AmbientSource {
     private var lastLiveMirrorAt: ContinuousClock.Instant?
     private var animationOrigin = ContinuousClock.now
     private var engine = Made90AmbientEngine()
-    private final class WriteCancellation: @unchecked Sendable {
-        private let lock = NSLock()
-        private var cancelled = false
-        func cancel() { lock.withLock { cancelled = true } }
-        var isCancelled: Bool { lock.withLock { cancelled } }
-    }
-    private var writeCancellation = WriteCancellation()
+    private var writeCancellation = HIDWriteCancellation()
     private let writes = DispatchQueue(label: "AgentDeck.MADE90.Ambient")
     private var sourceProvider: (() -> Made90AmbientSource)?
     private var statusSink: ((String) -> Void)?
@@ -62,6 +50,7 @@ enum Made90AmbientSource {
     private var ackRejectedCount = 0
     private var framesSent = 0
     private var writeFailures = 0
+    private var consecutiveWriteFailures = 0
 
     struct Snapshot: Encodable {
         let candidateCount: Int
@@ -116,8 +105,8 @@ enum Made90AmbientSource {
         lastDiscoveryCheck = nil
         lastLiveMirrorAt = nil
         candidateCount = 0; ackTakeoverCount = 0; ackZonesCount = 0; ackFrameCount = 0
-        ackRejectedCount = 0; framesSent = 0; writeFailures = 0
-        let next = Self.discoveryManager()
+        ackRejectedCount = 0; framesSent = 0; writeFailures = 0; consecutiveWriteFailures = 0
+        let next = Made90HIDDiscovery.makeManager()
         IOHIDManagerScheduleWithRunLoop(next, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
         manager = next
         tick(forceDiscovery: true)
@@ -186,11 +175,7 @@ enum Made90AmbientSource {
 
     func stopAndWait() async -> Bool {
         stop()
-        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
-        while closing && ContinuousClock.now < deadline {
-            try? await Task.sleep(for: .milliseconds(50))
-        }
-        return !closing
+        return await closeTracker.waitUntilClosed(timeout: .seconds(2))
     }
 
     private func elapsedSeconds() -> Double {
@@ -225,7 +210,7 @@ enum Made90AmbientSource {
     }
 
     private func tick(forceDiscovery: Bool) {
-        guard let manager, let sourceProvider, !closing else { return }
+        guard let manager, let sourceProvider, !closeTracker.isClosing else { return }
         let source = sourceProvider()
         if case .off = source {
             if device != nil {
@@ -369,30 +354,20 @@ enum Made90AmbientSource {
         }
     }
 
-    private static func discoveryManager() -> IOHIDManager {
-        let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-        let filters = Made90HardwareIdentity.candidateVendors.map { [kIOHIDVendorIDKey: $0] }
-        IOHIDManagerSetDeviceMatchingMultiple(manager, filters as CFArray)
-        return manager
-    }
-
     static func hasRawLightingCollection(_ device: IOHIDDevice) -> Bool {
-        func number(_ key: String) -> Int { (IOHIDDeviceGetProperty(device, key as CFString) as? NSNumber)?.intValue ?? 0 }
-        return number(kIOHIDPrimaryUsagePageKey) == Made90LightingPreview.rawUsagePage
-            && number(kIOHIDPrimaryUsageKey) == Made90LightingPreview.rawUsage
-            && number(kIOHIDMaxOutputReportSizeKey) >= 64
-            && number(kIOHIDMaxInputReportSizeKey) >= 64
+        (Made90HIDDiscovery.intProperty(device, key: kIOHIDPrimaryUsagePageKey) ?? 0) == Made90LightingPreview.rawUsagePage
+            && (Made90HIDDiscovery.intProperty(device, key: kIOHIDPrimaryUsageKey) ?? 0) == Made90LightingPreview.rawUsage
+            && (Made90HIDDiscovery.intProperty(device, key: kIOHIDMaxOutputReportSizeKey) ?? 0) >= 64
+            && (Made90HIDDiscovery.intProperty(device, key: kIOHIDMaxInputReportSizeKey) ?? 0) >= 64
     }
 
     static func identity(_ device: IOHIDDevice) -> Made90AmbientIdentity {
-        func number(_ key: String) -> Int { (IOHIDDeviceGetProperty(device, key as CFString) as? NSNumber)?.intValue ?? 0 }
-        func text(_ key: String) -> String { IOHIDDeviceGetProperty(device, key as CFString) as? String ?? "" }
-        return Made90AmbientIdentity(vendorID: number(kIOHIDVendorIDKey),
-                                     productID: number(kIOHIDProductIDKey),
-                                     manufacturer: text(kIOHIDManufacturerKey),
-                                     product: text(kIOHIDProductKey),
-                                     transport: text(kIOHIDTransportKey),
-                                     hasRawLightingCollection: hasRawLightingCollection(device))
+        Made90AmbientIdentity(vendorID: Made90HIDDiscovery.intProperty(device, key: kIOHIDVendorIDKey) ?? 0,
+                              productID: Made90HIDDiscovery.intProperty(device, key: kIOHIDProductIDKey) ?? 0,
+                              manufacturer: Made90HIDDiscovery.stringProperty(device, key: kIOHIDManufacturerKey),
+                              product: Made90HIDDiscovery.stringProperty(device, key: kIOHIDProductKey),
+                              transport: Made90HIDDiscovery.stringProperty(device, key: kIOHIDTransportKey),
+                              hasRawLightingCollection: hasRawLightingCollection(device))
     }
 
     private func open(_ candidate: IOHIDDevice, source: Made90AmbientSource, now: Double) {
@@ -403,17 +378,24 @@ enum Made90AmbientSource {
             publish("无法打开 MADE90 顶部氛围灯接口（\(result)）。请关闭 HIVE 等灯控程序后重试。")
             return
         }
+        let maxReport = Made90HIDDiscovery.intProperty(candidate, key: kIOHIDMaxInputReportSizeKey) ?? 64
+        guard (1...4096).contains(maxReport) else {
+            _ = IOHIDDeviceClose(candidate, IOOptionBits(kIOHIDOptionsTypeNone))
+            blockedDevice = candidate
+            publish("MADE90 顶部氛围灯输入报告大小不受支持。")
+            return
+        }
         device = candidate
         target = id.target
         takenOver = false
+        consecutiveWriteFailures = 0
         lastSolidColor = nil
         lastSentRGB = nil
         lastDynamicState = nil
         lastDisplayLabel = nil
         lastFrameStart = nil
         lastWriteAt = nil
-        let maxReport = (IOHIDDeviceGetProperty(candidate, kIOHIDMaxInputReportSizeKey as CFString) as? NSNumber)?.intValue ?? 64
-        let newBuffer = InputBuffer(count: max(64, maxReport))
+        let newBuffer = HIDInputBuffer(count: max(64, maxReport))
         buffer = newBuffer
         IOHIDDeviceRegisterInputReportCallback(candidate, newBuffer.bytes, newBuffer.count, { context, result, _, type, _, bytes, length in
             guard let context, result == kIOReturnSuccess, type == kIOHIDReportTypeInput,
@@ -462,6 +444,7 @@ enum Made90AmbientSource {
             packets.append(Made90LightingPreview.setZones(keys: false, ambient: true, target: target))
         }
         packets += rgbPackets
+        let packetsToSend = packets
 
         writing = true
         lastFrameStart = .now
@@ -471,7 +454,7 @@ enum Made90AmbientSource {
         writes.async { [weak self] in
             var result: IOReturn = kIOReturnSuccess
             var sentTakeover = false
-            for (index, packet) in packets.enumerated() {
+            for (index, packet) in packetsToSend.enumerated() {
                 guard !cancellation.isCancelled else { return }
                 result = packet.withUnsafeBytes { raw in
                     IOHIDDeviceSetReport(device, kIOHIDReportTypeOutput, 0, raw.bindMemory(to: UInt8.self).baseAddress!, packet.count)
@@ -489,6 +472,7 @@ enum Made90AmbientSource {
                 guard let self, self.generation == token else { return }
                 self.writing = false
                 if result == kIOReturnSuccess {
+                    self.consecutiveWriteFailures = 0
                     let stateChanged = activating || self.lastDisplayLabel != displayLabel
                     if activating { self.takenOver = true }
                     self.lastSolidColor = solidColor
@@ -504,8 +488,9 @@ enum Made90AmbientSource {
                     }
                 } else {
                     self.writeFailures += 1
+                    self.consecutiveWriteFailures += 1
                     self.publish("顶部氛围灯发送失败（\(result)），等待重试。")
-                    if self.writeFailures >= 3 {
+                    if self.consecutiveWriteFailures >= 3 {
                         self.blockedDevice = self.device
                         self.closeDevice(releaseLighting: false, waitSynchronously: false)
                     }
@@ -516,11 +501,12 @@ enum Made90AmbientSource {
 
     private func closeDevice(releaseLighting: Bool, waitSynchronously: Bool) {
         writeCancellation.cancel()
-        writeCancellation = WriteCancellation()
+        writeCancellation = HIDWriteCancellation()
         generation += 1; writing = false
         let shouldRelease = releaseLighting && takenOver
         let activeTarget = target
-        takenOver = false; lastSolidColor = nil; lastSentRGB = nil; lastDynamicState = nil; lastDisplayLabel = nil; lastFrameStart = nil; lastWriteAt = nil
+        takenOver = false; consecutiveWriteFailures = 0
+        lastSolidColor = nil; lastSentRGB = nil; lastDynamicState = nil; lastDisplayLabel = nil; lastFrameStart = nil; lastWriteAt = nil
         guard let device else { return }
         self.device = nil
         let oldBuffer = buffer
@@ -529,7 +515,7 @@ enum Made90AmbientSource {
             IOHIDDeviceRegisterInputReportCallback(device, oldBuffer.bytes, oldBuffer.count, nil, nil)
         }
         IOHIDDeviceUnscheduleFromRunLoop(device, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
-        closing = true
+        closeTracker.beginClose()
         let releasePacket = shouldRelease ? Made90LightingPreview.takeover(false, target: activeTarget) : nil
         let done = waitSynchronously ? DispatchSemaphore(value: 0) : nil
         writes.async { [weak self] in
@@ -542,7 +528,12 @@ enum Made90AmbientSource {
                 _ = IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone))
             }
             done?.signal()
-            Task { @MainActor [weak self] in self?.closing = false }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.closeTracker.finishClose(), self.manager != nil {
+                    self.tick(forceDiscovery: true)
+                }
+            }
         }
         if let done {
             _ = done.wait(timeout: .now() + .milliseconds(400))

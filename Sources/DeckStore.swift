@@ -19,6 +19,7 @@ import Foundation
     @Published var message: String?
     @Published var hotkeyMessage: String?
     @Published var hardwareMessage = "实体键盘接入未启用。"
+    @Published private(set) var hardwareConnected = false
     @Published var ambientMessage = "顶部氛围灯接入未启用。"
     @Published private(set) var activePreview: AmbientPreviewRequest?
     let ambientLive = AmbientLiveState()
@@ -81,7 +82,12 @@ import Foundation
     var runningCount: Int { board.runningCount }
     var errorCount: Int { board.errorCount }
     var isHardwareConnected: Bool {
-        preferences.nativeKeyboard && (hardwareMessage.contains("已连接") || hardwareMessage.contains("0.4.1"))
+        preferences.nativeKeyboard && hardwareConnected
+    }
+    func setHardwareConnected(_ connected: Bool) {
+        guard hardwareConnected != connected else { return }
+        hardwareConnected = connected
+        publishBoardUpdate()
     }
     var isAmbientHardwareActive: Bool {
         preferences.nativeAmbient && ambientLive.snapshot.hardwareActive

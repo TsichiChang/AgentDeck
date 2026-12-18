@@ -306,6 +306,22 @@ private func check(_ condition: Bool, _ description: String) throws {
         _ = try hardwarePrefsStore.apply(.followSlot(SessionBoard.followSelected), to: hardwarePrefs)
         let reloadedHardware = hardwarePrefsStore.load(defaultProject: nil).value
         try check(reloadedHardware.nativeKeyboard && reloadedHardware.nativeCommands && reloadedHardware.nativeAmbient && reloadedHardware.followSlot == SessionBoard.followSelected, "Native HID, ambient light, and followSelected opt-ins persist")
+
+        // HIDCloseTracker: overlapping close counting, prompt async wakeup, and bounded timeout
+        let tracker = HIDCloseTracker()
+        tracker.beginClose()
+        tracker.beginClose()
+        let firstDone = tracker.finishClose()
+        try check(!firstDone && tracker.isClosing, "HIDCloseTracker stays closing until all overlapping closes finish")
+        let waitTask = Task { await tracker.waitUntilClosed(timeout: .seconds(1)) }
+        try await Task.sleep(for: .milliseconds(15))
+        let secondDone = tracker.finishClose()
+        let waitedResult = await waitTask.value
+        try check(secondDone && !tracker.isClosing && waitedResult, "HIDCloseTracker wakes waiters immediately when final close finishes")
+        tracker.beginClose()
+        let timedOutResult = await tracker.waitUntilClosed(timeout: .milliseconds(25))
+        _ = tracker.finishClose()
+        try check(!timedOutResult, "HIDCloseTracker returns false cleanly on timeout without hanging")
         let client = FakeT3()
         let store = DeckStore(client: client, persistence: prefsStore, defaultProject: project.path)
         await store.refresh()

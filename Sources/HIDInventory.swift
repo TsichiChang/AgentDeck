@@ -1,5 +1,82 @@
 import Foundation
-import IOKit.hid
+@preconcurrency import IOKit.hid
+
+/// Shared IOKit buffer, cancellation token, and lifecycle helpers used by both
+/// MADE90 Codex (`0xFF00`) and Raw HID ambient (`0xFF60`) transport controllers.
+final class HIDInputBuffer: @unchecked Sendable {
+    let bytes: UnsafeMutablePointer<UInt8>
+    let count: Int
+    init(count: Int) { self.count = count; bytes = .allocate(capacity: count) }
+    deinit { bytes.deallocate() }
+}
+
+final class HIDWriteCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    func cancel() { lock.withLock { cancelled = true } }
+    var isCancelled: Bool { lock.withLock { cancelled } }
+}
+
+@MainActor final class HIDCloseTracker {
+    private var pendingCount = 0
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Never>)] = []
+
+    var isClosing: Bool { pendingCount > 0 }
+
+    func beginClose() {
+        pendingCount += 1
+    }
+
+    /// Returns `true` when all outstanding closes have completed.
+    @discardableResult
+    func finishClose() -> Bool {
+        pendingCount = max(0, pendingCount - 1)
+        guard pendingCount == 0 else { return false }
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending {
+            waiter.continuation.resume()
+        }
+        return true
+    }
+
+    func waitUntilClosed(timeout: Duration) async -> Bool {
+        guard pendingCount > 0 else { return true }
+        let waiterID = UUID()
+        let timeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: timeout)
+            guard let self, let index = self.waiters.firstIndex(where: { $0.id == waiterID }) else { return }
+            let entry = self.waiters.remove(at: index)
+            entry.continuation.resume()
+        }
+        await withCheckedContinuation { continuation in
+            if pendingCount == 0 {
+                continuation.resume()
+            } else {
+                waiters.append((id: waiterID, continuation: continuation))
+            }
+        }
+        timeoutTask.cancel()
+        return pendingCount == 0
+    }
+}
+
+enum Made90HIDDiscovery {
+    static func makeManager() -> IOHIDManager {
+        let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+        let filters = Made90HardwareIdentity.candidateVendors.map { [kIOHIDVendorIDKey: $0] }
+        IOHIDManagerSetDeviceMatchingMultiple(manager, filters as CFArray)
+        return manager
+    }
+
+    static func stringProperty(_ device: IOHIDDevice, key: String) -> String {
+        IOHIDDeviceGetProperty(device, key as CFString) as? String ?? ""
+    }
+
+    static func intProperty(_ device: IOHIDDevice, key: String) -> Int? {
+        (IOHIDDeviceGetProperty(device, key as CFString) as? NSNumber)?.intValue
+    }
+}
 
 /// Read-only enumeration of HID interfaces. Does not open devices, capture input,
 /// send reports, or assume any device implements the MADE90 protocol.
