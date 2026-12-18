@@ -6,6 +6,12 @@ struct DeckProject: Codable, Identifiable, Hashable, Sendable {
     var name: String { URL(fileURLWithPath: path).lastPathComponent }
 }
 
+struct T3BackgroundTask: Decodable, Hashable, Sendable {
+    let taskId: String
+    let kind: String?
+    let needsUserAction: Bool?
+}
+
 struct T3Thread: Decodable, Identifiable, Hashable, Sendable {
     let threadId: String
     var id: String { threadId }
@@ -18,9 +24,11 @@ struct T3Thread: Decodable, Identifiable, Hashable, Sendable {
     let updatedAt: String?
     let pinned: Bool?
     let settled: Bool?
-    let blockedOnThreadWait: Bool?
+    var blockedOnThreadWait: Bool?
     var pendingRequestCount: Int?
     let archived: Bool?
+    var waitingForInput: Bool? = nil
+    var pendingBackgroundTasks: [T3BackgroundTask]? = nil
     /// Latest timestamp when the user viewed/opened this thread in T3 Code (ISO-8601 UTC),
     /// enriched from read-only local T3 state when available.
     var lastVisitedAt: String? = nil
@@ -35,14 +43,32 @@ struct DeckSession: Identifiable, Hashable, Sendable {
     var stale = false
     var id: String { thread.id }
     var state: DeckState {
-        if (thread.pendingRequestCount ?? 0) > 0 { return .waiting }
+        let backgroundNeedsUser = thread.pendingBackgroundTasks?.contains(where: { $0.needsUserAction == true }) == true
+        if (thread.pendingRequestCount ?? 0) > 0 || thread.waitingForInput == true || backgroundNeedsUser {
+            return .waiting
+        }
+        let hasBackgroundWork = !(thread.pendingBackgroundTasks?.isEmpty ?? true)
         switch thread.status.lowercased() {
-        case "running", "active", "in_progress", "starting", "preparing", "queued": return .running
-        case "completed", "complete", "done": return .done
-        case "failed", "error": return .error
-        case "waiting", "awaiting_approval", "waiting_for_user", "blocked": return .waiting
-        case "idle", "created", "ready", "interrupted", "cancelled", "rolled_back": return .idle
-        default: return .unknown
+        case "running", "active", "in_progress", "starting", "preparing", "queued":
+            return .running
+        case "completed", "complete", "done":
+            return hasBackgroundWork ? .running : .done
+        case "failed", "error":
+            return .error
+        case "awaiting_approval", "waiting_for_user", "waiting_for_input", "needs_input":
+            return .waiting
+        case "waiting", "blocked":
+            // In T3 Code, status == "waiting" with waitingForInput == false (e.g. pending
+            // background commands/subagents or blockedOnThreadWait) means the agent is still
+            // working autonomously — NOT asking the user for approval or input.
+            if hasBackgroundWork || thread.blockedOnThreadWait == true || thread.waitingForInput == false {
+                return .running
+            }
+            return .waiting
+        case "idle", "created", "ready", "interrupted", "cancelled", "rolled_back":
+            return hasBackgroundWork ? .running : .idle
+        default:
+            return .unknown
         }
     }
 

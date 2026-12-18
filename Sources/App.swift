@@ -199,6 +199,15 @@ import UserNotifications
                     }
                 }
             }
+        } else if notificationsEnabled && !notificationAllowed {
+            notificationGeneration += 1
+            let generation = notificationGeneration
+            UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
+                DispatchQueue.main.async {
+                    guard let self, self.notificationGeneration == generation else { return }
+                    self.notificationAllowed = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+                }
+            }
         }
     }
     private func notify(_ session: DeckSession) {

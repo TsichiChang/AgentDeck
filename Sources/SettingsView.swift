@@ -196,6 +196,7 @@ struct SettingsView: View {
     @Environment(\.colorScheme) private var scheme
     @ObservedObject var store: DeckStore
     @ObservedObject var ui: DeckViewState
+    @StateObject private var permissions = DeckPermissionsMonitor()
     let openLighting: () -> Void
 
     private var projectPath: String {
@@ -212,6 +213,7 @@ struct SettingsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                permissionsSection
                 projectsSection
                 slotBindingSection
                 hardwareSection
@@ -220,6 +222,275 @@ struct SettingsView: View {
             }
             .padding(20)
         }
+        .onAppear { permissions.refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            permissions.refresh()
+        }
+        .onChange(of: permissions.snapshot) { _, _ in
+            store.preferencesChanged?()
+        }
+    }
+
+    // MARK: - 0. System Permissions & Quick Authorization
+
+    private var permissionsSection: some View {
+        let requirements = DeckPermissionRequirement.evaluate(
+            snapshot: permissions.snapshot,
+            preferences: store.preferences
+        )
+        let missingRequired = requirements.filter(\.needsAttention).count
+        let granted = permissions.snapshot.grantedCount
+        let total = permissions.snapshot.totalCount
+        let summaryHex = missingRequired > 0 ? "F59E0B" : "22C55E"
+
+        return StudioSectionCard(
+            "系统权限与授权",
+            subtitle: "按功能按需授权；基础会话监控、指令确认与全局快捷键 ⌃⌥⌘ 无需额外权限。",
+            icon: "checkmark.shield.fill",
+            accent: Color(deckHex: missingRequired > 0 ? "F59E0B" : "10B981"),
+            trailing: {
+                HStack(spacing: 8) {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(Color(deckHex: summaryHex))
+                            .frame(width: 6.5, height: 6.5)
+                        Text(missingRequired > 0 ? "待授权 \(missingRequired) 项" : "当前已就绪 · \(granted)/\(total)")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(Color.deckInk(hex: summaryHex, scheme: scheme))
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Color.deckTintFill(hex: summaryHex, scheme: scheme, emphasis: 1.1), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Color.deckInk(hex: summaryHex, scheme: scheme).opacity(0.22), lineWidth: 0.75)
+                    )
+
+                    Button {
+                        permissions.refresh()
+                        store.preferencesChanged?()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text("重新检测")
+                        }
+                    }
+                    .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                    .help("立即重新检测辅助功能、输入监控与通知权限状态")
+                }
+            }
+        ) {
+            VStack(alignment: .leading, spacing: 10) {
+                VStack(spacing: 8) {
+                    ForEach(requirements, id: \.kind) { req in
+                        permissionRow(req)
+                    }
+                }
+
+                if let note = permissions.statusNote {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "info.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(DeckPalette.accent)
+                            .padding(.top, 1)
+                        Text(note)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(DeckPalette.textPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 8.5)
+                    .background(DeckPalette.accentSoft.opacity(scheme == .dark ? 0.65 : 0.75), in: RoundedRectangle(cornerRadius: 9.5, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9.5, style: .continuous)
+                            .strokeBorder(DeckPalette.accent.opacity(0.28), lineWidth: 0.85)
+                    )
+                }
+
+                StudioDivider()
+
+                HStack(spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: permissions.signingStatus.isStable ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(permissions.signingStatus.isStable ? Color(deckHex: "10B981") : Color(deckHex: "F59E0B"))
+                        Text(permissions.signingStatus.isStable
+                             ? "已用稳定证书签名（重编译授权不失效）；若系统里仍勾着旧版却无效，请先点「清理旧授权」。"
+                             : "当前为临时 ad-hoc 签名：每次重编译需点「清理旧授权」或删掉旧条目后重勾并重启。")
+                            .font(.system(size: 11))
+                            .foregroundStyle(DeckPalette.textTertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 6)
+
+                    Button {
+                        permissions.resetStaleTCCEntries()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "eraser")
+                                .font(.system(size: 10.5, weight: .medium))
+                            Text("清理旧授权")
+                        }
+                    }
+                    .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                    .help("运行系统 tccutil 清除旧签名残留的辅助功能与输入监控缓存，解决“已勾选但不生效”")
+
+                    Button {
+                        permissions.revealAppInFinder()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "folder")
+                                .font(.system(size: 10.5, weight: .medium))
+                            Text("访达定位")
+                        }
+                    }
+                    .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                    .help("在访达中定位 AgentDeck.app，方便拖拽添加到系统隐私列表")
+
+                    let highlightRelaunch = requirements.contains { $0.kind == .inputMonitoring && $0.needsAttention }
+                    Button {
+                        permissions.relaunchApp()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text("重启应用")
+                        }
+                    }
+                    .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                            .strokeBorder(highlightRelaunch ? Color(deckHex: "F59E0B").opacity(0.55) : .clear, lineWidth: 1)
+                    )
+                    .help("安全释放键盘连接并重启 AgentDeck，使新授予的「输入监控」权限立即生效")
+                }
+            }
+        }
+    }
+
+    private func permissionRow(_ req: DeckPermissionRequirement) -> some View {
+        let badgeHex: String = req.status.isGranted ? "22C55E" : (req.needsAttention ? "F59E0B" : "9BA2AD")
+        let badgeInk = Color.deckInk(hex: badgeHex, scheme: scheme)
+        let iconTint = req.status.isGranted
+            ? Color(deckHex: "10B981")
+            : (req.needsAttention ? Color(deckHex: "F59E0B") : DeckPalette.textSecondary)
+
+        return HStack(alignment: .center, spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(
+                        req.status.isGranted
+                            ? Color(deckHex: "10B981").opacity(scheme == .dark ? 0.18 : 0.12)
+                            : (req.needsAttention
+                                ? Color(deckHex: "F59E0B").opacity(scheme == .dark ? 0.20 : 0.13)
+                                : DeckPalette.surface)
+                    )
+                Image(systemName: req.kind.icon)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(iconTint)
+            }
+            .frame(width: 34, height: 34)
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(
+                        req.needsAttention ? Color(deckHex: "F59E0B").opacity(0.32) : DeckPalette.border,
+                        lineWidth: 0.75
+                    )
+            )
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(req.kind.title)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(DeckPalette.textPrimary)
+
+                    // Status pill
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(Color(deckHex: badgeHex))
+                            .frame(width: 5.5, height: 5.5)
+                        Text(req.status.badgeTitle)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(badgeInk)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Color.deckTintFill(hex: badgeHex, scheme: scheme, emphasis: 1.0), in: Capsule())
+
+                    // Contextual usage chip
+                    Text(req.reasonBadge)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(req.needsAttention ? badgeInk : DeckPalette.textTertiary)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 2)
+                        .background(DeckPalette.surface, in: Capsule())
+                        .overlay(Capsule().strokeBorder(DeckPalette.border, lineWidth: 0.75))
+                }
+
+                Text(req.kind.scopeSummary)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(DeckPalette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if req.needsAttention && req.kind.requiresRestartAfterGrant {
+                    Text("勾选授权后需点击下方「重启应用」生效 · \(req.kind.settingsPathHint)")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Color.deckInk(hex: "F59E0B", scheme: scheme))
+                }
+            }
+
+            Spacer(minLength: 10)
+
+            if req.needsAttention {
+                Button {
+                    permissions.requestOrOpen(req.kind) {
+                        store.preferencesChanged?()
+                    }
+                } label: {
+                    HStack(spacing: 4.5) {
+                        Image(systemName: req.kind == .notifications && req.status == .notDetermined ? "bell.badge" : "arrow.up.forward.app")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text(req.primaryActionTitle)
+                    }
+                }
+                .buttonStyle(DeckProminentButtonStyle(tint: DeckPalette.accent, compact: true))
+                .help(req.kind.settingsPathHint)
+            } else {
+                Button {
+                    permissions.requestOrOpen(req.kind) {
+                        store.preferencesChanged?()
+                    }
+                } label: {
+                    HStack(spacing: 4.5) {
+                        Image(systemName: req.status.isGranted ? "gearshape" : "arrow.up.forward.app")
+                            .font(.system(size: 10.5, weight: .medium))
+                        Text(req.primaryActionTitle)
+                    }
+                }
+                .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                .help(req.kind.settingsPathHint)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(
+                    req.needsAttention
+                        ? Color.deckTintFill(hex: "F59E0B", scheme: scheme, emphasis: 0.55)
+                        : DeckPalette.surfaceRecessed.opacity(0.62)
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(
+                    req.needsAttention ? Color(deckHex: "F59E0B").opacity(0.36) : DeckPalette.border,
+                    lineWidth: req.needsAttention ? 1 : 0.75
+                )
+        )
     }
 
     // MARK: - 1. T3 Projects

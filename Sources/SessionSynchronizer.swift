@@ -64,7 +64,12 @@ actor SessionSynchronizer {
         let enriched = preview.sessions.compactMap { session -> DeckSession? in
             guard !session.stale, let detail = byID[session.id] else { return session }
             guard detail.archived != true else { return nil }
-            var row = session; row.thread = detail; return row
+            var merged = detail
+            // `t3 thread show` omits list-only fields like `waitingForInput` and `pendingBackgroundTasks`.
+            if merged.waitingForInput == nil { merged.waitingForInput = session.thread.waitingForInput }
+            if merged.pendingBackgroundTasks == nil { merged.pendingBackgroundTasks = session.thread.pendingBackgroundTasks }
+            if merged.blockedOnThreadWait == nil { merged.blockedOnThreadWait = session.thread.blockedOnThreadWait }
+            var row = session; row.thread = merged; return row
         }
         return SessionRefresh(sessions: enriched, projectErrors: errors, detailFailures: details.filter { $0.detail == nil }.count)
     }

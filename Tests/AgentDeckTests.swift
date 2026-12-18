@@ -844,6 +844,10 @@ private func check(_ condition: Bool, _ description: String) throws {
                 updated_at TEXT NOT NULL, pending_approval_count INTEGER NOT NULL DEFAULT 0,
                 pending_user_input_count INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE orchestration_v2_projection_provider_threads (
+                provider_thread_id TEXT PRIMARY KEY, thread_id TEXT,
+                updated_at TEXT NOT NULL, payload_json TEXT NOT NULL
+            );
             CREATE TABLE workflow_waits (wait_id TEXT PRIMARY KEY);
             INSERT INTO projection_projects VALUES ('\(projID)', '\(cachedProjectDir.path)', '2026-12-18T00:00:00Z', NULL, NULL);
             INSERT INTO orchestration_v2_projection_threads VALUES ('t-cache-1', '\(projID)', 'Cached Thread', '2026-12-18T00:00:01Z', NULL, NULL, '{}');
@@ -950,6 +954,89 @@ private func check(_ condition: Bool, _ description: String) throws {
             && enriched.first?.lastVisitedAt == "2026-12-18T00:05:00.000Z"
             && enriched.first?.lastRunAt == "2026-12-18T00:00:01Z",
             "Viewing a thread in SQLite refreshes lastVisitedAt on cached threads with zero CLI calls")
+
+        // 6. Permission requirement evaluation & deep-link URLs
+        let defaultPrefs = DeckPreferences.initial(project: nil)
+        let partialSnap = DeckPermissionSnapshot(accessibility: .denied, inputMonitoring: .notDetermined, notifications: .notDetermined)
+        let defaultReqs = DeckPermissionRequirement.evaluate(snapshot: partialSnap, preferences: defaultPrefs)
+        let axReq = defaultReqs.first { $0.kind == .accessibility }
+        let hidReq = defaultReqs.first { $0.kind == .inputMonitoring }
+        let notifReq = defaultReqs.first { $0.kind == .notifications }
+        try check(axReq?.needsAttention == true
+            && hidReq?.neededByCurrentConfig == false && hidReq?.needsAttention == false
+            && notifReq?.neededByCurrentConfig == false && notifReq?.needsAttention == false,
+            "Default config flags only Accessibility for unbound slots while Input Monitoring & Notifications remain optional")
+
+        var fullPrefs = defaultPrefs
+        let boundProj = DeckProject(path: dir.path)
+        fullPrefs.projects = [boundProj]
+        for slot in 1...SessionBoard.size { fullPrefs.slotProjects[String(slot)] = boundProj.id }
+        fullPrefs.nativeKeyboard = true
+        fullPrefs.notifications = true
+        let fullSnap = DeckPermissionSnapshot(accessibility: .denied, inputMonitoring: .granted, notifications: .denied)
+        let fullReqs = DeckPermissionRequirement.evaluate(snapshot: fullSnap, preferences: fullPrefs)
+        try check(fullReqs.first { $0.kind == .accessibility }?.neededByCurrentConfig == false
+            && fullReqs.first { $0.kind == .inputMonitoring }?.needsAttention == false
+            && fullReqs.first { $0.kind == .notifications }?.needsAttention == true
+            && fullSnap.grantedCount == 1
+            && DeckPermissionKind.allCases.allSatisfy { $0.systemSettingsURL?.scheme == "x-apple.systempreferences" },
+            "Permission evaluator adapts requirements to slot bindings, hardware/notification toggles, and valid macOS settings deep links")
+
+        // 7. Background task waits must report `.running` (blue), never `.waiting` (yellow)
+        let bgWaiting = DeckSession(
+            thread: T3Thread(threadId: "bg-wait", projectId: "p", title: "BG Task Wait", link: nil,
+                             status: "waiting", model: nil, providerInstanceId: nil,
+                             updatedAt: "2026-12-18T10:00:00Z", pinned: false, settled: false,
+                             blockedOnThreadWait: false, pendingRequestCount: 0, archived: false,
+                             waitingForInput: false,
+                             pendingBackgroundTasks: [T3BackgroundTask(taskId: "t1", kind: "command", needsUserAction: nil)]),
+            project: proj
+        )
+        let threadBlockedWait = DeckSession(
+            thread: T3Thread(threadId: "thread-wait", projectId: "p", title: "Thread Wait", link: nil,
+                             status: "waiting", model: nil, providerInstanceId: nil,
+                             updatedAt: "2026-12-18T10:00:00Z", pinned: false, settled: false,
+                             blockedOnThreadWait: true, pendingRequestCount: 0, archived: false,
+                             waitingForInput: false, pendingBackgroundTasks: []),
+            project: proj
+        )
+        let completedWithBg = DeckSession(
+            thread: T3Thread(threadId: "done-bg", projectId: "p", title: "Done + BG", link: nil,
+                             status: "completed", model: nil, providerInstanceId: nil,
+                             updatedAt: "2026-12-18T10:00:00Z", pinned: false, settled: false,
+                             blockedOnThreadWait: false, pendingRequestCount: 0, archived: false,
+                             waitingForInput: false,
+                             pendingBackgroundTasks: [T3BackgroundTask(taskId: "t2", kind: "subagent", needsUserAction: false)]),
+            project: proj
+        )
+        let realUserWait = DeckSession(
+            thread: T3Thread(threadId: "user-wait", projectId: "p", title: "Needs Input", link: nil,
+                             status: "running", model: nil, providerInstanceId: nil,
+                             updatedAt: "2026-12-18T10:00:00Z", pinned: false, settled: false,
+                             blockedOnThreadWait: false, pendingRequestCount: nil, archived: false,
+                             waitingForInput: true, pendingBackgroundTasks: []),
+            project: proj
+        )
+        let bgNeedsUser = DeckSession(
+            thread: T3Thread(threadId: "bg-user", projectId: "p", title: "Subagent Needs User", link: nil,
+                             status: "waiting", model: nil, providerInstanceId: nil,
+                             updatedAt: "2026-12-18T10:00:00Z", pinned: false, settled: false,
+                             blockedOnThreadWait: false, pendingRequestCount: 0, archived: false,
+                             waitingForInput: false,
+                             pendingBackgroundTasks: [T3BackgroundTask(taskId: "t3", kind: "subagent", needsUserAction: true)]),
+            project: proj
+        )
+        try check(bgWaiting.state == .running
+            && threadBlockedWait.state == .running
+            && completedWithBg.state == .running
+            && realUserWait.state == .waiting
+            && bgNeedsUser.state == .waiting,
+            "Background task / thread waits stay running (blue); only user input/approval requests trigger waiting (yellow)")
+
+        var bgAmbient = Made90AmbientEngine()
+        bgAmbient.observe(sessions: [bgWaiting, threadBlockedWait], now: 1.0)
+        try check(bgAmbient.activeState(at: 1.0, config: .standard) == .running,
+                  "Ambient lighting shows running (blue) instead of waiting (yellow) while waiting on background tasks")
     }
 }
 

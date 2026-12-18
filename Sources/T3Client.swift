@@ -440,7 +440,11 @@ struct T3Client: T3Serving, Sendable {
                WHERE t.project_id = p.project_id),
               (SELECT COUNT(*) || ':' || COALESCE(MAX(vt.updated_at), '') || ':' ||
                       COALESCE(SUM(vt.pending_approval_count + vt.pending_user_input_count), 0)
-               FROM projection_threads vt WHERE vt.project_id = p.project_id)
+               FROM projection_threads vt WHERE vt.project_id = p.project_id),
+              (SELECT COUNT(*) || ':' || COALESCE(MAX(pt.updated_at), '')
+               FROM orchestration_v2_projection_provider_threads pt
+               JOIN orchestration_v2_projection_threads t ON t.thread_id = pt.thread_id
+               WHERE t.project_id = p.project_id)
             FROM projection_projects p
             WHERE p.deleted_at IS NULL AND p.archived_at IS NULL
             ORDER BY p.updated_at DESC
@@ -467,7 +471,7 @@ struct T3Client: T3Serving, Sendable {
                 let idStr = colText(projStmt, 0)
                 let id = UUID(uuidString: idStr) ?? UUID()
                 projects.append(DeckProject(id: id, path: normalized))
-                let stamp = "\(globalWaitTag)|\(colText(projStmt, 2))|\(colText(projStmt, 3))|\(colText(projStmt, 4))|\(colText(projStmt, 5))|\(colText(projStmt, 6))"
+                let stamp = "\(globalWaitTag)|\(colText(projStmt, 2))|\(colText(projStmt, 3))|\(colText(projStmt, 4))|\(colText(projStmt, 5))|\(colText(projStmt, 6))|\(colText(projStmt, 7))"
                 projectStamps[normalized] = stamp
             }
 
@@ -486,7 +490,10 @@ struct T3Client: T3Serving, Sendable {
               COALESCE((SELECT COUNT(*) || ':' || COALESCE(SUM(CASE WHEN req.status = 'pending' THEN 1 ELSE 0 END), 0) || ':' ||
                                COALESCE(MAX(req.created_at), '') || ':' || COALESCE(MAX(req.resolved_at), '')
                         FROM orchestration_v2_projection_runtime_requests req
-                        WHERE req.thread_id = t.thread_id), ''),
+                        WHERE req.thread_id = t.thread_id), '') || ':' ||
+              COALESCE((SELECT MAX(pt.updated_at)
+                        FROM orchestration_v2_projection_provider_threads pt
+                        WHERE pt.thread_id = t.thread_id), ''),
               COALESCE(json_extract(t.payload_json, '$.lastVisitedAt'), ''),
               COALESCE(CAST(json_extract(t.payload_json, '$.opens.openedAt') AS INTEGER), 0),
               COALESCE((SELECT COALESCE(r.completed_at, r.requested_at)
