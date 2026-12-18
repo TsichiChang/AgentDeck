@@ -18,6 +18,8 @@ enum Made90AmbientOutput: Equatable, Sendable {
 /// Pure, deterministic animation engine for MADE90's 201 top ambient LEDs
 /// (lamp IDs 97...297, arranged across 3 vertically aligned rows: 68 + 65 + 68).
 struct Made90AmbientEngine: Sendable {
+    private static let columnPositions: [Double] = (0..<68).map { Double($0) / 67.0 }
+
     /// Normalized horizontal positions u in [0, 1] for each of the 201 ambient LEDs
     /// (lamp IDs 97...297), matching MelGeek MADE90's physical 3-row top light matrix:
     /// - Row 0 (68 LEDs, IDs 97...164): cols 0...67
@@ -26,12 +28,19 @@ struct Made90AmbientEngine: Sendable {
     static let horizontalPositions: [Double] = {
         var u: [Double] = []
         u.reserveCapacity(Made90LightingPreview.ambientLampCount)
-        for col in 0..<68 { u.append(Double(col) / 67.0) }
-        u.append(0.0)
-        for col in 4..<68 { u.append(Double(col) / 67.0) }
-        for col in 0..<68 { u.append(Double(col) / 67.0) }
+        u.append(contentsOf: columnPositions)
+        u.append(columnPositions[0])
+        u.append(contentsOf: columnPositions[4..<68])
+        u.append(contentsOf: columnPositions)
         return u
     }()
+
+    private struct ObservedSignature: Equatable, Sendable {
+        let id: String
+        let state: DeckState
+        let stale: Bool
+        let hasUnseenError: Bool
+    }
 
     private struct PreviewState: Sendable {
         enum Kind: Sendable {
@@ -42,6 +51,8 @@ struct Made90AmbientEngine: Sendable {
         let startedAt: Double
     }
 
+    private var lastObserved: [ObservedSignature] = []
+    private var hasObserved = false
     private var seenErrorIDs: Set<String> = []
     private var seenWaitingIDs: Set<String> = []
     private var seenRunningIDs: Set<String> = []
@@ -62,6 +73,8 @@ struct Made90AmbientEngine: Sendable {
     private var cachedNormalizedConfig: AmbientLightingConfig?
 
     mutating func reset() {
+        lastObserved.removeAll()
+        hasObserved = false
         seenErrorIDs.removeAll()
         seenWaitingIDs.removeAll()
         seenRunningIDs.removeAll()
@@ -77,8 +90,40 @@ struct Made90AmbientEngine: Sendable {
         transitionStart = nil
     }
 
+    /// Diff-gated observation shared by hardware & local preview renderers.
+    /// Tracks `hasUnseenError` explicitly so viewing a failed thread in T3 clears red ambient lighting immediately.
+    @discardableResult
+    mutating func observeIfChanged(sessions: [DeckSession], now: Double) -> Bool {
+        var changed = !hasObserved || sessions.count != lastObserved.count
+        if !changed {
+            for (index, session) in sessions.enumerated() {
+                let prev = lastObserved[index]
+                let state = session.state
+                let unseenErr = (!session.stale && state == .error) ? session.hasUnseenError : false
+                if prev.id != session.id
+                    || prev.state != state
+                    || prev.stale != session.stale
+                    || prev.hasUnseenError != unseenErr {
+                    changed = true
+                    break
+                }
+            }
+        }
+        guard changed else { return false }
+        hasObserved = true
+        lastObserved.removeAll(keepingCapacity: true)
+        lastObserved.reserveCapacity(sessions.count)
+        for session in sessions {
+            let state = session.state
+            let unseenErr = (!session.stale && state == .error) ? session.hasUnseenError : false
+            lastObserved.append(ObservedSignature(id: session.id, state: state, stale: session.stale, hasUnseenError: unseenErr))
+        }
+        observe(sessions: sessions, now: now)
+        return true
+    }
+
     /// Observes the latest session list and records newly triggered states.
-    /// Ignores settled historical failures so old errors do not flash on startup.
+    /// Ignores settled or already-visited failures so old errors do not flash on startup.
     mutating func observe(sessions: [DeckSession], now: Double) {
         var currentErrors = Set<String>()
         var currentWaiting = Set<String>()
@@ -96,9 +141,21 @@ struct Made90AmbientEngine: Sendable {
             }
         }
 
-        if !currentErrors.isEmpty && !currentErrors.isSubset(of: seenErrorIDs) { burstStarts[.error] = now }
-        if !currentWaiting.isEmpty && !currentWaiting.isSubset(of: seenWaitingIDs) { burstStarts[.waiting] = now }
-        if !currentRunning.isEmpty && !currentRunning.isSubset(of: seenRunningIDs) { burstStarts[.running] = now }
+        if currentErrors.isEmpty {
+            burstStarts.removeValue(forKey: .error)
+        } else if !currentErrors.isSubset(of: seenErrorIDs) {
+            burstStarts[.error] = now
+        }
+        if currentWaiting.isEmpty {
+            burstStarts.removeValue(forKey: .waiting)
+        } else if !currentWaiting.isSubset(of: seenWaitingIDs) {
+            burstStarts[.waiting] = now
+        }
+        if currentRunning.isEmpty {
+            burstStarts.removeValue(forKey: .running)
+        } else if !currentRunning.isSubset(of: seenRunningIDs) {
+            burstStarts[.running] = now
+        }
 
         seenErrorIDs = currentErrors
         seenWaitingIDs = currentWaiting
@@ -395,7 +452,7 @@ struct Made90AmbientEngine: Sendable {
         let invDenom = -1.15 / (2.0 * sigma * sigma)
         var colRGB = [UInt8](repeating: 0, count: 68 * 3)
         for col in 0..<68 {
-            let u = Double(col) / 67.0
+            let u = columnPositions[col]
             let dist = u - center
             let shaped = exp(dist * dist * invDenom)
             let level = (minL + span * shaped) * gain
@@ -420,12 +477,7 @@ struct Made90AmbientEngine: Sendable {
         let r = scaled(rgb.0, scale)
         let g = scaled(rgb.1, scale)
         let b = scaled(rgb.2, scale)
-        var out = [UInt8]()
-        out.reserveCapacity(Made90LightingPreview.ambientLampCount * 3)
-        for _ in 0..<Made90LightingPreview.ambientLampCount {
-            out.append(r); out.append(g); out.append(b)
-        }
-        return out
+        return Made90LightingPreview.solidAmbientRGB(r: r, g: g, b: b)
     }
 
     private static func scaled(_ channel: UInt8, _ factor: Double) -> UInt8 {
@@ -434,7 +486,6 @@ struct Made90AmbientEngine: Sendable {
     }
 
     private static func rgbBytes(_ hex: String) -> (UInt8, UInt8, UInt8) {
-        guard let value = DeckFrame.rgbValue(hex) else { return (255, 255, 255) }
-        return (UInt8((value >> 16) & 0xff), UInt8((value >> 8) & 0xff), UInt8(value & 0xff))
+        DeckFrame.rgbBytes(hex) ?? (255, 255, 255)
     }
 }

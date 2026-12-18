@@ -1056,6 +1056,19 @@ private func check(_ condition: Bool, _ description: String) throws {
         try check(seenAmbientEngine.activeState(at: 1.0, config: .standard) == .idle,
                   "Already-visited and settled failures do not trigger red ambient lighting")
 
+        // Viewing a failed thread updates hasUnseenError without changing status/settled -> observeIfChanged must clear red flash immediately
+        var diffEngine = Made90AmbientEngine()
+        let firstChanged = diffEngine.observeIfChanged(sessions: [unseenFailed], now: 1.0)
+        let repeatChanged = diffEngine.observeIfChanged(sessions: [unseenFailed], now: 1.2)
+        let activeBeforeView = diffEngine.activeState(at: 1.2, config: .standard)
+        var viewedFailed = unseenFailed
+        viewedFailed.thread.lastVisitedAt = "2026-12-18T10:02:00Z"
+        let afterViewChanged = diffEngine.observeIfChanged(sessions: [viewedFailed], now: 1.5)
+        let activeAfterView = diffEngine.activeState(at: 1.5, config: .standard)
+        try check(firstChanged && !repeatChanged && activeBeforeView == .error
+            && afterViewChanged && activeAfterView == .idle,
+            "observeIfChanged detects lastVisitedAt updates and immediately clears red ambient flash once viewed")
+
         // Updating only lastVisitedAt in SQLite enriches cached threads without re-invoking the CLI
         try execSQL("""
             UPDATE orchestration_v2_projection_threads

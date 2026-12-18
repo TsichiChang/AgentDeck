@@ -5,17 +5,8 @@ import SwiftUI
 /// 201-LED previews even when no physical MADE90 keyboard is connected.
 @MainActor
 final class LocalAmbientPreviewModel: ObservableObject {
-    private struct ObservedSession: Equatable {
-        let id: String
-        let state: DeckState
-        let stale: Bool
-        let settled: Bool
-    }
-
     private var engine = Made90AmbientEngine()
     private let origin = Date()
-    private var lastObserved: [ObservedSession] = []
-    private var hasObserved = false
     @Published private(set) var isAnimating = false
 
     func trigger(_ request: AmbientPreviewRequest, config: AmbientLightingConfig) {
@@ -25,37 +16,15 @@ final class LocalAmbientPreviewModel: ObservableObject {
         objectWillChange.send()
     }
 
-    private func observeIfNeeded(_ sessions: [DeckSession], now: Double) {
-        var changed = !hasObserved || sessions.count != lastObserved.count
-        if !changed {
-            for (index, session) in sessions.enumerated() {
-                let prev = lastObserved[index]
-                if prev.id != session.id
-                    || prev.state != session.state
-                    || prev.stale != session.stale
-                    || prev.settled != (session.thread.settled ?? false) {
-                    changed = true
-                    break
-                }
-            }
-        }
-        guard changed else { return }
-        hasObserved = true
-        lastObserved = sessions.map {
-            ObservedSession(id: $0.id, state: $0.state, stale: $0.stale, settled: $0.thread.settled ?? false)
-        }
-        engine.observe(sessions: sessions, now: now)
-    }
-
     func shouldAnimate(sessions: [DeckSession], config: AmbientLightingConfig) -> Bool {
         let now = max(0, Date().timeIntervalSince(origin))
-        observeIfNeeded(sessions, now: now)
+        engine.observeIfChanged(sessions: sessions, now: now)
         return engine.needsAnimation(at: now, config: config)
     }
 
     func renderFrame(at date: Date, sessions: [DeckSession], config: AmbientLightingConfig) -> Made90AmbientOutput {
         let now = max(0, date.timeIntervalSince(origin))
-        observeIfNeeded(sessions, now: now)
+        engine.observeIfChanged(sessions: sessions, now: now)
         let output = engine.render(at: now, config: config)
         let nextAnimating = engine.needsAnimation(at: now, config: config)
         if nextAnimating != isAnimating {
@@ -1311,45 +1280,48 @@ struct AmbientLightBarView: View {
     private static func makeOpticalImage(rgb: [UInt8]) -> CGImage? {
         guard rgb.count == Made90LightingPreview.ambientLampCount * 3 else { return nil }
         let cols = 68, rows = 3
-        var pixels = [UInt8](repeating: 255, count: cols * rows * 4)
+        var data = Data(count: cols * rows * 4)
+        data.withUnsafeMutableBytes { raw in
+            guard let pixels = raw.bindMemory(to: UInt8.self).baseAddress else { return }
 
-        @inline(__always)
-        func writePixel(row: Int, col: Int, r: UInt8, g: UInt8, b: UInt8) {
-            let dst = (row * cols + col) * 4
-            pixels[dst] = r
-            pixels[dst + 1] = g
-            pixels[dst + 2] = b
+            @inline(__always)
+            func writePixel(row: Int, col: Int, r: UInt8, g: UInt8, b: UInt8) {
+                let dst = (row * cols + col) * 4
+                pixels[dst] = r
+                pixels[dst + 1] = g
+                pixels[dst + 2] = b
+                pixels[dst + 3] = 255
+            }
+
+            // Row 0: 68 LEDs (0..<68)
+            for col in 0..<68 {
+                let src = col * 3
+                writePixel(row: 0, col: col, r: rgb[src], g: rgb[src + 1], b: rgb[src + 2])
+            }
+
+            // Row 1: col 0 (index 68), bridged cols 1...3, cols 4..<68 (indices 69..<133)
+            let bL = 68 * 3
+            let bR = 69 * 3
+            writePixel(row: 1, col: 0, r: rgb[bL], g: rgb[bL + 1], b: rgb[bL + 2])
+            for col in 1...3 {
+                let t = Double(col) / 4.0
+                let r = UInt8((Double(rgb[bL]) * (1 - t) + Double(rgb[bR]) * t).rounded())
+                let g = UInt8((Double(rgb[bL + 1]) * (1 - t) + Double(rgb[bR + 1]) * t).rounded())
+                let b = UInt8((Double(rgb[bL + 2]) * (1 - t) + Double(rgb[bR + 2]) * t).rounded())
+                writePixel(row: 1, col: col, r: r, g: g, b: b)
+            }
+            for i in 1..<65 {
+                let src = (68 + i) * 3
+                writePixel(row: 1, col: i + 3, r: rgb[src], g: rgb[src + 1], b: rgb[src + 2])
+            }
+
+            // Row 2: 68 LEDs (133..<201)
+            for col in 0..<68 {
+                let src = (133 + col) * 3
+                writePixel(row: 2, col: col, r: rgb[src], g: rgb[src + 1], b: rgb[src + 2])
+            }
         }
 
-        // Row 0: 68 LEDs (0..<68)
-        for col in 0..<68 {
-            let src = col * 3
-            writePixel(row: 0, col: col, r: rgb[src], g: rgb[src + 1], b: rgb[src + 2])
-        }
-
-        // Row 1: col 0 (index 68), bridged cols 1...3, cols 4..<68 (indices 69..<133)
-        let bL = 68 * 3
-        let bR = 69 * 3
-        writePixel(row: 1, col: 0, r: rgb[bL], g: rgb[bL + 1], b: rgb[bL + 2])
-        for col in 1...3 {
-            let t = Double(col) / 4.0
-            let r = UInt8((Double(rgb[bL]) * (1 - t) + Double(rgb[bR]) * t).rounded())
-            let g = UInt8((Double(rgb[bL + 1]) * (1 - t) + Double(rgb[bR + 1]) * t).rounded())
-            let b = UInt8((Double(rgb[bL + 2]) * (1 - t) + Double(rgb[bR + 2]) * t).rounded())
-            writePixel(row: 1, col: col, r: r, g: g, b: b)
-        }
-        for i in 1..<65 {
-            let src = (68 + i) * 3
-            writePixel(row: 1, col: i + 3, r: rgb[src], g: rgb[src + 1], b: rgb[src + 2])
-        }
-
-        // Row 2: 68 LEDs (133..<201)
-        for col in 0..<68 {
-            let src = (133 + col) * 3
-            writePixel(row: 2, col: col, r: rgb[src], g: rgb[src + 1], b: rgb[src + 2])
-        }
-
-        let data = Data(pixels)
         guard let provider = CGDataProvider(data: data as CFData) else { return nil }
         let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue)
         return CGImage(

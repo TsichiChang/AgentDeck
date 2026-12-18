@@ -42,14 +42,6 @@ enum Made90AmbientSource {
     private var lastLiveMirrorAt: ContinuousClock.Instant?
     private var animationOrigin = ContinuousClock.now
     private var engine = Made90AmbientEngine()
-    private struct ObservedSession: Equatable {
-        let id: String
-        let state: DeckState
-        let stale: Bool
-        let settled: Bool
-    }
-    private var lastObservedSessions: [ObservedSession] = []
-    private var hasObservedSessions = false
     private final class WriteCancellation: @unchecked Sendable {
         private let lock = NSLock()
         private var cancelled = false
@@ -120,8 +112,6 @@ enum Made90AmbientSource {
         liveSink = live
         windowVisibleProvider = isWindowVisible
         engine.reset()
-        lastObservedSessions.removeAll()
-        hasObservedSessions = false
         animationOrigin = .now
         lastDiscoveryCheck = nil
         lastLiveMirrorAt = nil
@@ -145,28 +135,6 @@ enum Made90AmbientSource {
         next.tolerance = interval >= 0.5 ? interval * 0.2 : 0.002
         timer = next
         RunLoop.main.add(next, forMode: .common)
-    }
-
-    private func observeIfNeeded(_ sessions: [DeckSession], now: Double) {
-        var changed = !hasObservedSessions || sessions.count != lastObservedSessions.count
-        if !changed {
-            for (index, session) in sessions.enumerated() {
-                let prev = lastObservedSessions[index]
-                if prev.id != session.id
-                    || prev.state != session.state
-                    || prev.stale != session.stale
-                    || prev.settled != (session.thread.settled ?? false) {
-                    changed = true
-                    break
-                }
-            }
-        }
-        guard changed else { return }
-        hasObservedSessions = true
-        lastObservedSessions = sessions.map {
-            ObservedSession(id: $0.id, state: $0.state, stale: $0.stale, settled: $0.thread.settled ?? false)
-        }
-        engine.observe(sessions: sessions, now: now)
     }
 
     private func publishLive(_ snapshot: AmbientLiveSnapshot, force: Bool = false) {
@@ -200,8 +168,6 @@ enum Made90AmbientSource {
         if let manager { IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) }
         manager = nil; blockedDevice = nil
         engine.reset()
-        lastObservedSessions.removeAll()
-        hasObservedSessions = false
         publish("顶部氛围灯接入未启用。")
         liveSink?(.inactive)
         sourceProvider = nil; statusSink = nil; liveSink = nil; windowVisibleProvider = nil
@@ -215,8 +181,6 @@ enum Made90AmbientSource {
         if let manager { IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) }
         manager = nil; blockedDevice = nil
         engine.reset()
-        lastObservedSessions.removeAll()
-        hasObservedSessions = false
         sourceProvider = nil; statusSink = nil; liveSink = nil; windowVisibleProvider = nil
     }
 
@@ -277,7 +241,7 @@ enum Made90AmbientSource {
 
         let now = elapsedSeconds()
         if case .dynamic(let sessions, _) = source {
-            observeIfNeeded(sessions, now: now)
+            engine.observeIfChanged(sessions: sessions, now: now)
         }
 
         let discoveryInterval: Duration = device == nil ? .milliseconds(1400) : .milliseconds(2000)
