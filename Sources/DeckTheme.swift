@@ -782,6 +782,57 @@ struct QuietStatusLabel: View {
     }
 }
 
+/// Shared semantic status presentation for a `DeckSession` across Dashboard cards,
+/// Inspector badges, and Menu Bar popover rows so color/label semantics stay unified.
+struct DeckSessionSignal {
+    let dotColor: Color
+    let textColor: Color
+    let compactLabel: String
+    let detailLabel: String
+    let hasActiveSignal: Bool
+
+    init(session: DeckSession, mutedTextColor: Color = DeckPalette.textSecondary) {
+        if session.stale {
+            dotColor = DeckPalette.textTertiary
+            textColor = DeckPalette.textTertiary
+            compactLabel = "已断开"
+            detailLabel = "数据已过期"
+            hasActiveSignal = false
+            return
+        }
+        let isFailed = session.hasUnseenError || session.state == .error
+        if isFailed {
+            dotColor = DeckPalette.signalRed
+            textColor = DeckPalette.signalRed
+            compactLabel = session.hasUnseenError ? "失败" : session.state.title
+            detailLabel = session.state.title
+            hasActiveSignal = true
+            return
+        }
+        switch session.state {
+        case .waiting:
+            dotColor = DeckPalette.signalAmber
+            textColor = DeckPalette.signalAmber
+            let pending = session.thread.pendingRequestCount ?? 0
+            compactLabel = pending > 0 ? "待审批 \(pending)" : session.state.title
+            detailLabel = pending > 0 ? "等待处理 · \(pending)" : session.state.title
+            hasActiveSignal = true
+        case .running:
+            dotColor = DeckPalette.signalBlue
+            textColor = DeckPalette.textPrimary
+            compactLabel = session.state.title
+            detailLabel = session.state.title
+            hasActiveSignal = true
+        case .done, .idle, .unknown, .empty, .error:
+            dotColor = DeckPalette.textTertiary.opacity(0.55)
+            textColor = mutedTextColor
+            compactLabel = session.state.title
+            detailLabel = session.state.title
+            hasActiveSignal = false
+        }
+    }
+}
+
 /// Tactile pressable button style for cards and deck pads.
 struct TactilePadStyle: ButtonStyle {
     var scale: CGFloat = 0.982

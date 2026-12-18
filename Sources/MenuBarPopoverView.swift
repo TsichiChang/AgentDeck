@@ -1107,8 +1107,12 @@ private struct PopoverSessionRow: View {
     @State private var hovered = false
     @State private var cmdHovered = false
 
+    private var signal: DeckSessionSignal {
+        DeckSessionSignal(session: session, mutedTextColor: DeckPalette.textTertiary)
+    }
+
     private var isActiveOrUrgent: Bool {
-        emphasized || session.hasUnseenError || session.state == .waiting || session.state == .running || session.stale
+        emphasized || signal.hasActiveSignal || session.stale
     }
 
     private var isCompactQuietRow: Bool {
@@ -1119,33 +1123,9 @@ private struct PopoverSessionRow: View {
         hovered || focused || drawerOpen
     }
 
-    private var signalDotColor: Color {
-        if session.stale { return DeckPalette.textTertiary }
-        if session.hasUnseenError || session.state == .error { return DeckPalette.signalRed }
-        switch session.state {
-        case .waiting: return DeckPalette.signalAmber
-        case .running: return DeckPalette.signalBlue
-        case .done, .idle, .unknown, .empty: return DeckPalette.textTertiary.opacity(0.55)
-        case .error: return DeckPalette.signalRed
-        }
-    }
-
-    private var statusText: String {
-        if session.stale { return "已断开" }
-        if session.hasUnseenError { return "失败" }
-        if session.state == .waiting, let pending = session.thread.pendingRequestCount, pending > 0 {
-            return "待审批 \(pending)"
-        }
-        return session.state.title
-    }
-
-    private var statusTextColor: Color {
-        if session.stale { return DeckPalette.textTertiary }
-        if session.hasUnseenError { return DeckPalette.signalRed }
-        if session.state == .waiting { return DeckPalette.signalAmber }
-        if session.state == .running { return DeckPalette.textPrimary }
-        return DeckPalette.textTertiary
-    }
+    private var signalDotColor: Color { signal.dotColor }
+    private var statusText: String { signal.compactLabel }
+    private var statusTextColor: Color { signal.textColor }
 
     /// Clean non-redundant second-line metadata: project + relative time (stale status noted only if disconnected).
     private var subtitleLine: String {

@@ -178,14 +178,16 @@ struct DashboardView: View {
     // MARK: - Machined Concentric Console Stage
 
     private var superdockStage: some View {
-        VStack(alignment: .leading, spacing: 11) {
+        let currentSlots = store.slots
+        let currentFrame = store.frame
+        return VStack(alignment: .leading, spacing: 11) {
             if store.preferences.followSlot != -1 {
                 AmbientLightBarView(
                     live: store.ambientLive,
                     lightingConfig: store.preferences.lighting,
                     sessions: store.sessions,
                     followSlot: store.preferences.followSlot,
-                    fallbackHex: store.frame.ambient,
+                    fallbackHex: currentFrame.ambient,
                     height: 9,
                     showBezel: true,
                     ambientGlow: true
@@ -195,8 +197,8 @@ struct DashboardView: View {
             // 3x2 Agent Slot Grid
             LazyVGrid(columns: slotColumns, spacing: 11) {
                 ForEach(0..<SessionBoard.size, id: \.self) { index in
-                    let session = store.slots[index]
-                    let lightHex = store.frame.slots[index].color
+                    let session = currentSlots[index]
+                    let lightHex = currentFrame.slots[index].color
                     let selected = session != nil && session?.id == store.selectedID
                     let boundProject = store.page == 0 ? store.preferences.slotProject(at: index) : nil
                     let isFavorite = session.map { store.preferences.favorites.contains($0.id) || $0.thread.pinned == true } ?? false
@@ -422,28 +424,7 @@ struct DashboardView: View {
         let pending = session.thread.pendingRequestCount ?? 0
         let isWaiting = session.state == .waiting && !session.stale
         let isFailed = (session.hasUnseenError || session.state == .error) && !session.stale
-
-        let statusDotColor: Color = {
-            if session.stale { return DeckPalette.textTertiary }
-            if isFailed { return DeckPalette.signalRed }
-            switch session.state {
-            case .waiting: return DeckPalette.signalAmber
-            case .running: return DeckPalette.signalBlue
-            default: return DeckPalette.textTertiary.opacity(0.55)
-            }
-        }()
-        let statusTextColor: Color = {
-            if session.stale { return DeckPalette.textTertiary }
-            if isFailed { return DeckPalette.signalRed }
-            if isWaiting { return DeckPalette.signalAmber }
-            if session.state == .running { return DeckPalette.textPrimary }
-            return DeckPalette.textSecondary
-        }()
-        let statusLabel: String = {
-            if session.stale { return "数据已过期" }
-            if isWaiting && pending > 0 { return "等待处理 · \(pending)" }
-            return session.state.title
-        }()
+        let signal = DeckSessionSignal(session: session)
 
         let metaItems: [String] = {
             var parts = [session.project.name]
@@ -459,7 +440,7 @@ struct DashboardView: View {
         return VStack(alignment: .leading, spacing: 11) {
             // Status + Slot + Pin
             HStack(spacing: 8) {
-                QuietStatusLabel(title: statusLabel, dotColor: statusDotColor, textColor: statusTextColor)
+                QuietStatusLabel(title: signal.detailLabel, dotColor: signal.dotColor, textColor: signal.textColor)
                     .padding(.horizontal, 8.5)
                     .padding(.vertical, 4)
                     .background(DeckPalette.surface, in: Capsule())
@@ -769,31 +750,21 @@ private struct SlotPadCard: View {
     @State private var openHovered = false
 
     private var ledColor: Color { Color(deckHex: lightHex) }
-    private var inkColor: Color { Color.deckInk(hex: lightHex, scheme: scheme) }
     private var isNearWhiteLED: Bool {
         let (r, g, b) = Color.deckRGBComponents(lightHex)
         return (0.2126 * r + 0.7152 * g + 0.0722 * b) > 0.82
     }
 
-    private var isActivePulse: Bool {
-        guard let session, !session.stale else { return false }
-        return session.state == .running || session.state == .waiting
+    private var signal: DeckSessionSignal? {
+        session.map { DeckSessionSignal(session: $0) }
     }
 
     private var statusText: String {
-        guard let session else {
-            return boundProject != nil ? "待新建" : "空闲槽位"
-        }
-        if session.stale { return "已断开" }
-        if session.state == .waiting, let count = session.thread.pendingRequestCount, count > 0 {
-            return "待审批 \(count)"
-        }
-        return session.state.title
+        signal?.compactLabel ?? (boundProject != nil ? "待新建" : "空闲槽位")
     }
 
     private var hasActiveSignal: Bool {
-        guard let session, !session.stale else { return false }
-        return session.hasUnseenError || session.state == .error || session.state == .waiting || session.state == .running
+        signal?.hasActiveSignal ?? false
     }
 
     private var statusBarFill: Color {
@@ -804,29 +775,12 @@ private struct SlotPadCard: View {
         return ledColor
     }
 
-    private var focusRingColor: Color {
-        DeckPalette.accent
-    }
-
     private var quietDotColor: Color {
-        guard let session else { return DeckPalette.textTertiary.opacity(0.45) }
-        if session.stale { return DeckPalette.textTertiary }
-        if session.hasUnseenError || session.state == .error { return DeckPalette.signalRed }
-        switch session.state {
-        case .waiting: return DeckPalette.signalAmber
-        case .running: return DeckPalette.signalBlue
-        case .done, .idle, .unknown, .empty: return DeckPalette.textTertiary.opacity(0.55)
-        case .error: return DeckPalette.signalRed
-        }
+        signal?.dotColor ?? DeckPalette.textTertiary.opacity(0.45)
     }
 
     private var quietStatusColor: Color {
-        guard let session else { return DeckPalette.textTertiary }
-        if session.stale { return DeckPalette.textTertiary }
-        if session.hasUnseenError || session.state == .error { return DeckPalette.signalRed }
-        if session.state == .waiting { return DeckPalette.signalAmber }
-        if session.state == .running { return DeckPalette.textPrimary }
-        return DeckPalette.textSecondary
+        signal?.textColor ?? DeckPalette.textTertiary
     }
 
     var body: some View {

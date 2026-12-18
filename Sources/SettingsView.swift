@@ -51,99 +51,30 @@ struct CommandsView: View {
                 }
 
                 // Symmetric 4x2 Grid (C1–C7 + Quick Guide Card)
+                let canDraft = store.selection != nil && store.selection?.stale != true && !store.isSending
                 LazyVGrid(columns: columns, spacing: 14) {
                     ForEach(Array(store.preferences.commands.enumerated()), id: \.element.id) { index, command in
-                        commandEditorCard(index: index, command: command)
+                        CommandEditorCard(
+                            index: index,
+                            command: command,
+                            hotkeyLetter: hotkeyLetters.indices.contains(index) ? hotkeyLetters[index] : nil,
+                            canDraft: canDraft,
+                            onSaveTitle: { value in
+                                guard store.preferences.commands.contains(where: { $0.id == command.id }) else { return }
+                                store.edit(.commandTitle(command.id, value))
+                            },
+                            onSavePrompt: { value in
+                                guard store.preferences.commands.contains(where: { $0.id == command.id }) else { return }
+                                store.edit(.commandPrompt(command.id, value))
+                            },
+                            onTestDraft: { store.input(.command(index)) }
+                        )
                     }
                     commandGuideCard
                 }
             }
             .padding(20)
         }
-    }
-
-    private func commandEditorCard(index: Int, command: DeckCommand) -> some View {
-        let letter = hotkeyLetters.indices.contains(index) ? hotkeyLetters[index] : nil
-        let canDraft = store.selection != nil && store.selection?.stale != true && !store.isSending
-        let currentPrompt = store.preferences.commands.first(where: { $0.id == command.id })?.prompt ?? command.prompt
-
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 7) {
-                KeycapBadge(text: "C\(index + 1)", highlighted: false, fontSize: 11)
-                if let letter {
-                    Text("⌃⌥⌘\(letter)")
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(DeckPalette.textSecondary)
-                        .padding(.horizontal, 6.5)
-                        .padding(.vertical, 2.5)
-                        .background(DeckPalette.surfaceRecessed, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.75))
-                }
-                Spacer()
-                Button {
-                    store.input(.command(index))
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "paperplane")
-                            .font(.system(size: 9.5, weight: .semibold))
-                        Text("测试草稿")
-                    }
-                }
-                .buttonStyle(DeckSecondaryButtonStyle(compact: true))
-                .disabled(!canDraft)
-                .help(canDraft ? "使用当前选中的会话生成确认草稿" : "请先在控制台选择一个有效会话")
-            }
-
-            // Title input
-            HStack(spacing: 6) {
-                Image(systemName: "tag")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(DeckPalette.textTertiary)
-                TextField("命令名称", text: Binding(
-                    get: { store.preferences.commands.first(where: { $0.id == command.id })?.title ?? command.title },
-                    set: { value in store.edit(.commandTitle(command.id, value)) }
-                ))
-                .textFieldStyle(.plain)
-                .font(.system(size: 13.5, weight: .semibold))
-                .foregroundStyle(DeckPalette.textPrimary)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(DeckPalette.inputWell, in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 8.5, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 1))
-
-            // Prompt input
-            TextEditor(text: Binding(
-                get: { store.preferences.commands.first(where: { $0.id == command.id })?.prompt ?? command.prompt },
-                set: { value in store.edit(.commandPrompt(command.id, value)) }
-            ))
-            .font(.system(size: 12))
-            .foregroundStyle(DeckPalette.textPrimary)
-            .scrollContentBackground(.hidden)
-            .padding(6)
-            .frame(height: 76)
-            .background(DeckPalette.inputWell, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 1))
-
-            HStack {
-                Spacer()
-                Text("\(currentPrompt.count) 字")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(DeckPalette.textTertiary)
-            }
-        }
-        .padding(14)
-        .background(
-            ZStack {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(DeckPalette.surface)
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(DeckPalette.surfaceSheen(for: scheme))
-            }
-        )
-        .overlay(SpecularRimBorder(cornerRadius: 14, lineWidth: 0.9, emphasis: 1.0))
-        .shadow(color: DeckPalette.contactShadow(for: scheme).opacity(0.5), radius: 1, x: 0, y: 0.6)
-        .shadow(color: DeckPalette.cardShadow(for: scheme), radius: scheme == .dark ? 8 : 5, x: 0, y: 2)
     }
 
     private var commandGuideCard: some View {
@@ -189,6 +120,153 @@ struct CommandsView: View {
                 .font(.system(size: 11.5))
                 .foregroundStyle(DeckPalette.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+/// Debounced editor card for a single command macro so typing stays silky-smooth
+/// instead of performing synchronous atomic `preferences.json` writes on every character.
+private struct CommandEditorCard: View {
+    @Environment(\.colorScheme) private var scheme
+    let index: Int
+    let command: DeckCommand
+    let hotkeyLetter: String?
+    let canDraft: Bool
+    let onSaveTitle: (String) -> Void
+    let onSavePrompt: (String) -> Void
+    let onTestDraft: () -> Void
+
+    @State private var draftTitle: String
+    @State private var draftPrompt: String
+    @State private var saveTask: Task<Void, Never>?
+
+    init(
+        index: Int,
+        command: DeckCommand,
+        hotkeyLetter: String?,
+        canDraft: Bool,
+        onSaveTitle: @escaping (String) -> Void,
+        onSavePrompt: @escaping (String) -> Void,
+        onTestDraft: @escaping () -> Void
+    ) {
+        self.index = index
+        self.command = command
+        self.hotkeyLetter = hotkeyLetter
+        self.canDraft = canDraft
+        self.onSaveTitle = onSaveTitle
+        self.onSavePrompt = onSavePrompt
+        self.onTestDraft = onTestDraft
+        _draftTitle = State(initialValue: command.title)
+        _draftPrompt = State(initialValue: command.prompt)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 7) {
+                KeycapBadge(text: "C\(index + 1)", highlighted: false, fontSize: 11)
+                if let hotkeyLetter {
+                    Text("⌃⌥⌘\(hotkeyLetter)")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(DeckPalette.textSecondary)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 2.5)
+                        .background(DeckPalette.surfaceRecessed, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.75))
+                }
+                Spacer()
+                Button {
+                    flushPendingSaves()
+                    onTestDraft()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "paperplane")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("测试草稿")
+                    }
+                }
+                .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                .disabled(!canDraft)
+                .help(canDraft ? "使用当前选中的会话生成确认草稿" : "请先在控制台选择一个有效会话")
+            }
+
+            // Title input
+            HStack(spacing: 6) {
+                Image(systemName: "tag")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(DeckPalette.textTertiary)
+                TextField("命令名称", text: $draftTitle)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(DeckPalette.textPrimary)
+                    .onSubmit { flushPendingSaves() }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(DeckPalette.inputWell, in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8.5, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 1))
+
+            // Prompt input
+            TextEditor(text: $draftPrompt)
+                .font(.system(size: 12))
+                .foregroundStyle(DeckPalette.textPrimary)
+                .scrollContentBackground(.hidden)
+                .padding(6)
+                .frame(height: 76)
+                .background(DeckPalette.inputWell, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 1))
+
+            HStack {
+                Spacer()
+                Text("\(draftPrompt.count) 字")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(DeckPalette.textTertiary)
+            }
+        }
+        .padding(14)
+        .background(
+            ZStack {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(DeckPalette.surface)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(DeckPalette.surfaceSheen(for: scheme))
+            }
+        )
+        .overlay(SpecularRimBorder(cornerRadius: 14, lineWidth: 0.9, emphasis: 1.0))
+        .shadow(color: DeckPalette.contactShadow(for: scheme).opacity(0.5), radius: 1, x: 0, y: 0.6)
+        .shadow(color: DeckPalette.cardShadow(for: scheme), radius: scheme == .dark ? 8 : 5, x: 0, y: 2)
+        .onChange(of: draftTitle) { _, _ in scheduleSave() }
+        .onChange(of: draftPrompt) { _, _ in scheduleSave() }
+        .onChange(of: command) { _, updated in
+            if saveTask == nil {
+                if draftTitle != updated.title { draftTitle = updated.title }
+                if draftPrompt != updated.prompt { draftPrompt = updated.prompt }
+            }
+        }
+        .onDisappear { flushPendingSaves() }
+    }
+
+    private func scheduleSave() {
+        guard draftTitle != command.title || draftPrompt != command.prompt else {
+            saveTask?.cancel()
+            saveTask = nil
+            return
+        }
+        saveTask?.cancel()
+        saveTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            flushPendingSaves()
+        }
+    }
+
+    private func flushPendingSaves() {
+        saveTask?.cancel()
+        saveTask = nil
+        if draftTitle != command.title {
+            onSaveTitle(draftTitle)
+        }
+        if draftPrompt != command.prompt {
+            onSavePrompt(draftPrompt)
         }
     }
 }
@@ -1248,9 +1326,11 @@ struct SettingsWindowView: View {
 
                     StudioDivider()
 
+                    let currentSlots = store.page == 0 ? store.slots : Array(repeating: nil, count: SessionBoard.size)
+                    let currentFrame = store.frame
                     LazyVGrid(columns: slotGridColumns, spacing: 10) {
                         ForEach(0..<SessionBoard.size, id: \.self) { index in
-                            slotBinderTile(index)
+                            slotBinderTile(index, occupant: currentSlots[index], lightHex: currentFrame.slots[index].color)
                         }
                     }
                 }
@@ -1262,9 +1342,8 @@ struct SettingsWindowView: View {
         }
     }
 
-    private func slotBinderTile(_ index: Int) -> some View {
+    private func slotBinderTile(_ index: Int, occupant: DeckSession?, lightHex: String) -> some View {
         let bound = store.preferences.slotProject(at: index)
-        let occupant = store.page == 0 ? store.slots[index] : nil
         return VStack(alignment: .leading, spacing: 7) {
             HStack {
                 KeycapBadge(text: "A\(index + 1)", highlighted: bound != nil, fontSize: 10)
@@ -1324,7 +1403,7 @@ struct SettingsWindowView: View {
             if let occupant {
                 HStack(spacing: 4) {
                     Circle()
-                        .fill(Color(deckHex: store.frame.slots[index].color))
+                        .fill(Color(deckHex: lightHex))
                         .frame(width: 5, height: 5)
                     Text(occupant.thread.title)
                         .font(.system(size: 10))

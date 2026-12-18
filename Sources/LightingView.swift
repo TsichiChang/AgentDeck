@@ -46,8 +46,10 @@ struct LightingView: View {
     @StateObject private var localPreview = LocalAmbientPreviewModel()
     @State private var showFineTransition = false
     @State private var showKeyColors = false
+    @State private var draftLighting: AmbientLightingConfig?
+    @State private var lightingSaveTask: Task<Void, Never>?
 
-    private var lighting: AmbientLightingConfig { store.preferences.lighting }
+    private var lighting: AmbientLightingConfig { draftLighting ?? store.preferences.lighting }
 
     var body: some View {
         ScrollView {
@@ -62,6 +64,16 @@ struct LightingView: View {
             }
             .padding(20)
         }
+        .onChange(of: store.preferences.lighting) { _, updated in
+            if let draft = draftLighting, draft == updated {
+                draftLighting = nil
+            } else if lightingSaveTask == nil {
+                draftLighting = nil
+            }
+        }
+        .onDisappear {
+            flushLightingDraft()
+        }
     }
 
     // MARK: - Hero Optical Lightbar Stage & Visual Presets
@@ -74,7 +86,12 @@ struct LightingView: View {
                     live: store.ambientLive,
                     localActive: store.preferences.followSlot == SessionBoard.dynamicAmbient,
                     onDemo: { triggerPreview(.transitionDemo()) },
-                    onReset: { store.edit(.resetLighting) },
+                    onReset: {
+                        lightingSaveTask?.cancel()
+                        lightingSaveTask = nil
+                        draftLighting = nil
+                        store.edit(.resetLighting)
+                    },
                     canDemo: store.preferences.followSlot == SessionBoard.dynamicAmbient
                 )
 
@@ -226,6 +243,9 @@ struct LightingView: View {
     }
 
     private func applyPreset(_ preset: AmbientLightingConfig) {
+        lightingSaveTask?.cancel()
+        lightingSaveTask = nil
+        draftLighting = nil
         store.edit(.applyLightingPreset(preset))
     }
 
@@ -286,8 +306,10 @@ struct LightingView: View {
                                 .foregroundStyle(DeckPalette.textTertiary)
                             Slider(value: Binding(
                                 get: { lighting.brightness },
-                                set: { value in mutateLighting { $0.brightness = value } }
-                            ), in: 0.25...1.0, step: 0.05)
+                                set: { value in stageLighting { $0.brightness = value } }
+                            ), in: 0.25...1.0, step: 0.05) { editing in
+                                if !editing { flushLightingDraft() }
+                            }
                             Image(systemName: "sun.max.fill")
                                 .font(.system(size: 12))
                                 .foregroundStyle(DeckPalette.textSecondary)
@@ -320,6 +342,8 @@ struct LightingView: View {
                         onMoveUp: { mutateLighting { $0.movePriority(key, by: -1) } },
                         onMoveDown: { mutateLighting { $0.movePriority(key, by: 1) } },
                         onChange: { updated in mutateLighting { $0.setRule(updated, for: key) } },
+                        onStageChange: { updated in stageLighting { $0.setRule(updated, for: key) } },
+                        onCommitChange: { flushLightingDraft() },
                         onPreview: { triggerPreview(.state(key)) }
                     )
                 }
@@ -364,7 +388,7 @@ struct LightingView: View {
                             title: "常规切换时长",
                             value: Binding(
                                 get: { lighting.transitionSeconds },
-                                set: { value in mutateLighting { $0.transitionSeconds = value } }
+                                set: { value in stageLighting { $0.transitionSeconds = value } }
                             ),
                             range: 0.0...2.0,
                             step: 0.05,
@@ -374,7 +398,7 @@ struct LightingView: View {
                             title: "紧急闪烁切入",
                             value: Binding(
                                 get: { lighting.urgentTransitionSeconds },
-                                set: { value in mutateLighting { $0.urgentTransitionSeconds = value } }
+                                set: { value in stageLighting { $0.urgentTransitionSeconds = value } }
                             ),
                             range: 0.0...0.5,
                             step: 0.02,
@@ -535,14 +559,15 @@ struct LightingView: View {
                                 ColorPicker("", selection: Binding(
                                     get: { Color(deckHex: hex) },
                                     set: { value in
+                                        let hex = value.deckHex
                                         if synced, let key = AmbientStateKey.allCases.first(where: { $0.deckState == state }) {
-                                            mutateLighting { cfg in
+                                            stageLighting { cfg in
                                                 var r = cfg.rule(for: key)
-                                                r.color = value.deckHex
+                                                r.color = hex
                                                 cfg.setRule(r, for: key)
                                             }
                                         } else {
-                                            store.edit(.color(state, value.deckHex))
+                                            store.edit(.color(state, hex))
                                         }
                                     }
                                 ), supportsOpacity: false)
@@ -581,7 +606,9 @@ struct LightingView: View {
                 .font(.system(size: 12))
                 .foregroundStyle(DeckPalette.textSecondary)
                 .frame(width: 96, alignment: .leading)
-            Slider(value: value, in: range, step: step)
+            Slider(value: value, in: range, step: step) { editing in
+                if !editing { flushLightingDraft() }
+            }
             Text(readout)
                 .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                 .foregroundStyle(DeckPalette.textPrimary)
@@ -590,12 +617,40 @@ struct LightingView: View {
     }
 
     private func mutateLighting(_ transform: (inout AmbientLightingConfig) -> Void) {
+        lightingSaveTask?.cancel()
+        lightingSaveTask = nil
         var next = lighting
         transform(&next)
-        store.edit(.updateLighting(next))
+        let normalized = next.normalized()
+        draftLighting = nil
+        store.edit(.updateLighting(normalized))
+    }
+
+    private func stageLighting(_ transform: (inout AmbientLightingConfig) -> Void) {
+        var next = lighting
+        transform(&next)
+        let normalized = next.normalized()
+        draftLighting = normalized
+        lightingSaveTask?.cancel()
+        lightingSaveTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(220))
+            guard !Task.isCancelled else { return }
+            flushLightingDraft()
+        }
+    }
+
+    private func flushLightingDraft() {
+        lightingSaveTask?.cancel()
+        lightingSaveTask = nil
+        guard let pending = draftLighting else { return }
+        draftLighting = nil
+        if pending != store.preferences.lighting {
+            store.edit(.updateLighting(pending))
+        }
     }
 
     private func triggerPreview(_ request: AmbientPreviewRequest) {
+        flushLightingDraft()
         if store.preferences.followSlot != SessionBoard.dynamicAmbient {
             store.edit(.followSlot(SessionBoard.dynamicAmbient))
         }
@@ -619,6 +674,8 @@ private struct AmbientStateRuleCard: View {
     let onMoveUp: () -> Void
     let onMoveDown: () -> Void
     let onChange: (AmbientStateRule) -> Void
+    let onStageChange: (AmbientStateRule) -> Void
+    let onCommitChange: () -> Void
     let onPreview: () -> Void
     @State private var expanded = false
 
@@ -710,7 +767,7 @@ private struct AmbientStateRuleCard: View {
                 if rule.style != .releaseNative {
                     ColorPicker("", selection: Binding(
                         get: { Color(deckHex: rule.color) },
-                        set: { var next = rule; next.color = $0.deckHex; onChange(next) }
+                        set: { var next = rule; next.color = $0.deckHex; onStageChange(next) }
                     ), supportsOpacity: false)
                     .labelsHidden()
                     .frame(width: 30)
@@ -891,7 +948,7 @@ private struct AmbientStateRuleCard: View {
                     title: "完整周期",
                     value: Binding(
                         get: { rule.periodSeconds },
-                        set: { var next = rule; next.periodSeconds = $0; onChange(next) }
+                        set: { var next = rule; next.periodSeconds = $0; onStageChange(next) }
                     ),
                     range: 0.4...6.0,
                     step: 0.05,
@@ -903,7 +960,7 @@ private struct AmbientStateRuleCard: View {
                     title: "亮灯时长",
                     value: Binding(
                         get: { rule.flashOnSeconds },
-                        set: { var next = rule; next.flashOnSeconds = $0; onChange(next) }
+                        set: { var next = rule; next.flashOnSeconds = $0; onStageChange(next) }
                     ),
                     range: 0.10...1.50,
                     step: 0.05,
@@ -913,7 +970,7 @@ private struct AmbientStateRuleCard: View {
                     title: "灭灯间隔",
                     value: Binding(
                         get: { rule.flashGapSeconds },
-                        set: { var next = rule; next.flashGapSeconds = $0; onChange(next) }
+                        set: { var next = rule; next.flashGapSeconds = $0; onStageChange(next) }
                     ),
                     range: 0.10...1.00,
                     step: 0.05,
@@ -925,7 +982,7 @@ private struct AmbientStateRuleCard: View {
                     title: "最低亮度",
                     value: Binding(
                         get: { rule.minBrightness },
-                        set: { var next = rule; next.minBrightness = $0; onChange(next) }
+                        set: { var next = rule; next.minBrightness = $0; onStageChange(next) }
                     ),
                     range: 0.05...0.70,
                     step: 0.05,
@@ -936,7 +993,7 @@ private struct AmbientStateRuleCard: View {
                 title: rule.style == .steady ? "常亮亮度" : "最高亮度",
                 value: Binding(
                     get: { rule.maxBrightness },
-                    set: { var next = rule; next.maxBrightness = $0; onChange(next) }
+                    set: { var next = rule; next.maxBrightness = $0; onStageChange(next) }
                 ),
                 range: 0.20...1.00,
                 step: 0.05,
@@ -951,7 +1008,9 @@ private struct AmbientStateRuleCard: View {
                 .font(.system(size: 11.5))
                 .foregroundStyle(DeckPalette.textSecondary)
                 .frame(width: 72, alignment: .leading)
-            Slider(value: value, in: range, step: step)
+            Slider(value: value, in: range, step: step) { editing in
+                if !editing { onCommitChange() }
+            }
             Text(readout)
                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
                 .foregroundStyle(DeckPalette.textPrimary)
