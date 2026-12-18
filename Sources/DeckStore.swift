@@ -21,7 +21,6 @@ import Foundation
     @Published var hardwareMessage = "实体键盘接入未启用。"
     @Published private(set) var hardwareConnected = false
     @Published var ambientMessage = "顶部氛围灯接入未启用。"
-    @Published private(set) var activePreview: AmbientPreviewRequest?
     let ambientLive = AmbientLiveState()
     private let client: any T3Serving
     private let desktop: any T3DesktopControlling
@@ -75,7 +74,6 @@ import Foundation
         return board.frame(follow: preferences.followSlot, colors: effectiveColors)
     }
     func previewAmbient(_ request: AmbientPreviewRequest) {
-        activePreview = request
         ambientPreviewRequested?(request)
     }
     var pendingCount: Int { board.pendingCount }
@@ -105,11 +103,27 @@ import Foundation
 
     func startPolling() {
         guard polling == nil else { return }
+        launchPollingLoop(delayFirstTick: false)
+    }
+    private func reschedulePolling() {
+        guard polling != nil else { return }
+        polling?.cancel()
+        launchPollingLoop(delayFirstTick: true)
+    }
+    private func launchPollingLoop(delayFirstTick: Bool) {
         polling = Task { [weak self] in
+            var waitFirst = delayFirstTick
             while !Task.isCancelled {
                 guard let interval = self?.preferences.refreshSeconds else { return }
+                if waitFirst {
+                    waitFirst = false
+                    do { try await Task.sleep(for: .seconds(interval)) }
+                    catch { return }
+                    guard !Task.isCancelled else { return }
+                }
                 await self?.refresh(force: false)
-                do { try await Task.sleep(for: .seconds(interval)) }
+                guard let nextInterval = self?.preferences.refreshSeconds else { return }
+                do { try await Task.sleep(for: .seconds(nextInterval)) }
                 catch { return }
             }
         }
@@ -234,10 +248,23 @@ import Foundation
         let activeIDs = Set(allProjects.map(\.id))
         let removed = Set(previous.projects.map(\.id)).subtracting(activeIDs)
         for id in removed { board.removeProject(id); transitions.discardProject(id) }
-        board.setFavorites(preferences.favorites)
-        board.setSlotProjects(preferences.indexedSlotProjects)
-        if !removed.isEmpty || previous.slotProjects != preferences.slotProjects || previous.lighting != preferences.lighting || previous.colors != preferences.colors {
+        if previous.favorites != preferences.favorites {
+            board.setFavorites(preferences.favorites, autoSort: preferences.liveSlotOrder)
+        }
+        let nextSlots = preferences.indexedSlotProjects
+        if board.slotProjects != nextSlots {
+            board.setSlotProjects(nextSlots)
+        }
+        if !removed.isEmpty
+            || previous.slotProjects != preferences.slotProjects
+            || previous.favorites != preferences.favorites
+            || previous.followSlot != preferences.followSlot
+            || previous.lighting != preferences.lighting
+            || previous.colors != preferences.colors {
             publishBoardUpdate()
+        }
+        if previous.refreshSeconds != preferences.refreshSeconds {
+            reschedulePolling()
         }
         if previous.projects != preferences.projects || previous.watchAllT3Projects != preferences.watchAllT3Projects || previous.liveSlotOrder != preferences.liveSlotOrder {
             Task { await refresh() }

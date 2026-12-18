@@ -290,10 +290,9 @@ struct SettingsWindowView: View {
         .alert("重置全部槽位绑定", isPresented: $confirmResetBindings) {
             Button("取消", role: .cancel) {}
             Button("全部重置", role: .destructive) {
-                for idx in 0..<SessionBoard.size where store.preferences.slotProject(at: idx) != nil {
-                    store.bindSlot(idx, to: nil)
+                if store.edit(.clearSlotBindings) {
+                    navigation.showNotice("已重置全部 A1–A6 槽位为默认 ⌘1–6")
                 }
-                navigation.showNotice("已重置全部 A1–A6 槽位为默认 ⌘1–6")
             }
         } message: {
             Text("所有已固定绑定的槽位将恢复为默认触发 T3 快捷键 ⌘1–6。")
@@ -1679,7 +1678,7 @@ struct SettingsWindowView: View {
                     VStack(spacing: 7) {
                         ForEach(store.preferences.profiles) { profile in
                             let cfg = profile.lighting ?? .standard
-                            let isCurrentMatch = matchesActiveConfiguration(profile)
+                            let isCurrentMatch = profile.matches(store.preferences)
                             HStack(spacing: 10) {
                                 HStack(spacing: 4) {
                                     ForEach([AmbientStateKey.error, .waiting, .running, .idle], id: \.self) { k in
@@ -1900,18 +1899,6 @@ struct SettingsWindowView: View {
             .shadow(color: DeckPalette.contactShadow(for: scheme).opacity(0.55), radius: 1, x: 0, y: 0.5)
             .shadow(color: DeckPalette.cardShadow(for: scheme), radius: scheme == .dark ? 8 : 5, x: 0, y: 2)
         }
-    }
-
-    private func matchesActiveConfiguration(_ profile: DeckProfile) -> Bool {
-        let sameCommands = profile.commands.map { ($0.title, $0.prompt) }.elementsEqual(
-            store.preferences.commands.map { ($0.title, $0.prompt) },
-            by: ==
-        )
-        let savedLighting = (profile.lighting ?? .standard).normalized()
-        return sameCommands
-            && profile.colors == store.preferences.colors
-            && profile.followSlot == store.preferences.followSlot
-            && savedLighting == store.preferences.lighting.normalized()
     }
 
     private func permissionRow(_ req: DeckPermissionRequirement) -> some View {

@@ -209,7 +209,12 @@ private func check(_ condition: Bool, _ description: String) throws {
         do { _ = try prefsStore.apply(.commandTitle(commandID, "Obsolete"), to: prefs); throw Failure(description: "Obsolete command edited") }
         catch is PreferenceStore.Rejection { try check(true, "Replaced command IDs reject stale edits") }
         prefs = try prefsStore.apply(.applyProfile(prefs.profiles[0].id), to: prefs)
-        try check(prefs.commands[0].title == "My command" && prefs.colors["running"] == "ABCDEF" && prefs.followSlot == 3 && prefs.profiles[0].name == "Work" && prefs.globalHotkeys, "Profile restores only saved fields")
+        try check(prefs.commands[0].title == "My command" && prefs.colors["running"] == "ABCDEF" && prefs.followSlot == 3 && prefs.profiles[0].name == "Work" && prefs.globalHotkeys && prefs.profiles[0].matches(prefs), "Profile restores only saved fields and matches active preferences")
+        prefs = try prefsStore.apply(.applyLightingPreset(.focus), to: prefs)
+        try check(prefs.followSlot == SessionBoard.dynamicAmbient && prefs.lighting == .focus && !prefs.profiles[0].matches(prefs), "applyLightingPreset atomically enables dynamic ambient and updates lighting")
+        prefs = try prefsStore.apply(.bindSlotProject(0, prefs.projects[0].id), to: prefs)
+        prefs = try prefsStore.apply(.clearSlotBindings, to: prefs)
+        try check(prefs.slotProjects.isEmpty, "clearSlotBindings atomically clears all bound slots")
         prefs = try prefsStore.apply(.menuBarStyle(.statusDot), to: prefs)
         prefs = try prefsStore.apply(.openWindowOnLaunch(false), to: prefs)
         prefs = try prefsStore.apply(.followSlot(SessionBoard.dynamicAmbient), to: prefs)
@@ -1372,4 +1377,22 @@ private actor InteractionFlowFake: T3Serving {
     let secondWait = store.selectNextSession(matching: { !$0.stale && $0.state == .waiting })
     let wrappedWait = store.selectNextSession(matching: { !$0.stale && $0.state == .waiting })
     try check(firstWait?.id == "wait-1" && store.filter == nil && secondWait?.id == "wait-2" && wrappedWait?.id == "wait-1", "Telemetry counter jump cycles across waiting sessions and clears restrictive project filter")
+
+    // Reactive DeckStore checks: favorite toggle immediately promotes session under liveSlotOrder, followSlot triggers didUpdate, and explicit hardwareConnected governs isHardwareConnected
+    var boardUpdateCount = 0
+    store.didUpdate = { boardUpdateCount += 1 }
+    if let errSession = store.sessions.first(where: { $0.id == "err-1" }) {
+        store.toggleFavorite(errSession)
+    }
+    try check(store.slots[0]?.id == "err-1" && boardUpdateCount == 1,
+              "Toggling favorite immediately re-sorts board under liveSlotOrder and notifies listeners")
+    _ = store.edit(.followSlot(-1))
+    try check(boardUpdateCount == 2 && store.frame.ambient == nil,
+              "Changing followSlot publishes a board update immediately")
+    _ = store.edit(.nativeKeyboard(true))
+    store.hardwareMessage = "已连接 0.4.1" // text alone must not spoof connection state
+    try check(!store.isHardwareConnected, "Hardware connection status ignores text spoofing until explicit ready callback")
+    store.setHardwareConnected(true)
+    try check(store.isHardwareConnected && boardUpdateCount == 3,
+              "Explicit setHardwareConnected updates isHardwareConnected and notifies UI/menu bar")
 }

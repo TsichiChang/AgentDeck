@@ -226,10 +226,7 @@ struct LightingView: View {
     }
 
     private func applyPreset(_ preset: AmbientLightingConfig) {
-        if store.preferences.followSlot != SessionBoard.dynamicAmbient {
-            store.edit(.followSlot(SessionBoard.dynamicAmbient))
-        }
-        store.edit(.updateLighting(preset))
+        store.edit(.applyLightingPreset(preset))
     }
 
     // MARK: - Master Control

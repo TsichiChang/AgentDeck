@@ -890,7 +890,7 @@ struct MenuBarPopoverView: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 4) {
                             ForEach(store.preferences.profiles) { profile in
-                                let matched = isCurrentProfile(profile)
+                                let matched = profile.matches(store.preferences)
                                 Button {
                                     store.edit(.applyProfile(profile.id))
                                 } label: {
@@ -919,18 +919,6 @@ struct MenuBarPopoverView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
-    }
-
-    private func isCurrentProfile(_ profile: DeckProfile) -> Bool {
-        let sameCommands = profile.commands.map { ($0.title, $0.prompt) }.elementsEqual(
-            store.preferences.commands.map { ($0.title, $0.prompt) },
-            by: ==
-        )
-        let savedLighting = (profile.lighting ?? .standard).normalized()
-        return sameCommands
-            && profile.colors == store.preferences.colors
-            && profile.followSlot == store.preferences.followSlot
-            && savedLighting == store.preferences.lighting.normalized()
     }
 
     /// Authentic macOS Control Center tile: top-lit frosted glass container, unified System Blue luminous orb when ON.
@@ -1052,10 +1040,7 @@ struct MenuBarPopoverView: View {
     }
 
     private func applyLightingPreset(_ preset: AmbientLightingConfig) {
-        if store.preferences.followSlot != SessionBoard.dynamicAmbient {
-            store.edit(.followSlot(SessionBoard.dynamicAmbient))
-        }
-        store.edit(.updateLighting(preset))
+        store.edit(.applyLightingPreset(preset))
     }
 
     private func popoverIconButton(

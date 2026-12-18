@@ -22,6 +22,16 @@ struct DeckProfile: Codable, Identifiable, Sendable {
     var colors: [String: String]
     var followSlot: Int
     var lighting: AmbientLightingConfig?
+
+    func matches(_ preferences: DeckPreferences) -> Bool {
+        guard colors == preferences.colors,
+              followSlot == preferences.followSlot,
+              commands.count == preferences.commands.count else { return false }
+        for (lhs, rhs) in zip(commands, preferences.commands) {
+            if lhs.title != rhs.title || lhs.prompt != rhs.prompt { return false }
+        }
+        return (lighting ?? .standard).normalized() == preferences.lighting.normalized()
+    }
 }
 
 enum MenuBarDisplayStyle: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -119,12 +129,12 @@ extension DeckPreferences {
 enum PreferenceEdit {
     case addProject(String), removeProject(UUID), toggleFavorite(String)
     case watchAllT3Projects(Bool), liveSlotOrder(Bool)
-    case bindSlotProject(Int, UUID?)
+    case bindSlotProject(Int, UUID?), clearSlotBindings
     case commandTitle(UUID, String), commandPrompt(UUID, String), resetCommands
     case refreshInterval(Double), hotkeys(Bool), notifications(Bool), nativeKeyboard(Bool), nativeCommands(Bool), nativeAmbient(Bool)
     case menuBarStyle(MenuBarDisplayStyle), openWindowOnLaunch(Bool)
     case followSlot(Int), color(DeckState, String), resetColors
-    case updateLighting(AmbientLightingConfig), resetLighting
+    case updateLighting(AmbientLightingConfig), applyLightingPreset(AmbientLightingConfig), resetLighting
     case saveProfile(String), updateProfile(UUID), applyProfile(UUID), removeProfile(UUID)
 }
 
@@ -178,6 +188,8 @@ struct PreferenceStore {
             } else {
                 next.slotProjects.removeValue(forKey: key)
             }
+        case .clearSlotBindings:
+            next.slotProjects.removeAll()
         case .commandTitle(let id, let title):
             guard let i = next.commands.firstIndex(where: { $0.id == id }) else { throw Rejection(message: "该命令已被替换。") }; next.commands[i].title = title
         case .commandPrompt(let id, let prompt):
@@ -198,11 +210,14 @@ struct PreferenceStore {
             guard let color = Self.validColor(raw) else { throw Rejection(message: "颜色必须为六位 RGB HEX。") }; next.colors[state.rawValue] = color
         case .resetColors: next.colors.removeAll()
         case .updateLighting(let config): next.lighting = config.normalized()
+        case .applyLightingPreset(let config):
+            next.followSlot = SessionBoard.dynamicAmbient
+            next.lighting = config.normalized()
         case .resetLighting: next.lighting = .standard
         case .saveProfile(let raw):
             let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty else { throw Rejection(message: "请输入配置档名称。") }
-            next.profiles.append(DeckProfile(name: name, commands: next.commands, colors: next.colors, followSlot: next.followSlot, lighting: next.lighting))
+            next.profiles.append(DeckProfile(name: name, commands: Self.freshCommands(next.commands), colors: next.colors, followSlot: next.followSlot, lighting: next.lighting.normalized()))
         case .updateProfile(let id):
             guard let i = next.profiles.firstIndex(where: { $0.id == id }) else { throw Rejection(message: "该配置档不存在。") }
             next.profiles[i].commands = Self.freshCommands(next.commands)
