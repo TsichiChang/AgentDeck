@@ -586,14 +586,7 @@ enum Made90AmbientSource {
     }
 
     private static func solidRGBBytes(_ hex: String) -> [UInt8]? {
-        guard let value = DeckFrame.rgbValue(hex) else { return nil }
-        let r = UInt8((value >> 16) & 0xff), g = UInt8((value >> 8) & 0xff), b = UInt8(value & 0xff)
-        var out = [UInt8]()
-        out.reserveCapacity(Made90LightingPreview.ambientLampCount * 3)
-        for _ in 0..<Made90LightingPreview.ambientLampCount {
-            out.append(r); out.append(g); out.append(b)
-        }
-        return out
+        Made90LightingPreview.solidAmbientRGB(hex: hex)
     }
 }
 

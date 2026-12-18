@@ -21,16 +21,8 @@ struct Made90AmbientIdentity {
         self.hasRawLightingCollection = hasRawLightingCollection
     }
 
-    var matchesManufacturer: Bool {
-        manufacturer.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().contains("melgeek")
-    }
-
-    var matchesModel: Bool {
-        let name = product.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return ["made90", "made 90", "melgeek made90", "melgeek made 90"].contains { model in
-            name == model || name.hasPrefix(model + " ") || name.hasPrefix(model + "-")
-        }
-    }
+    var matchesManufacturer: Bool { Made90HardwareIdentity.matchesManufacturer(manufacturer) }
+    var matchesModel: Bool { Made90HardwareIdentity.matchesModel(product) }
 
     var target: Made90LightingPreview.Target {
         if (vendorID == 0x3854 && productID == 0x0303) || product.lowercased().contains("2.4g") {
@@ -40,15 +32,9 @@ struct Made90AmbientIdentity {
     }
 
     var rejectionReasons: [String] {
-        var reasons: [String] = []
-        if !Made90HardwareIdentity.candidateVendors.contains(vendorID) {
-            reasons.append("unsupportedVendorID")
-        } else if vendorID == Made90HardwareIdentity.codexUSBVendor {
-            if productID != Made90HardwareIdentity.codexUSBProduct { reasons.append("unsupportedProductID") }
-            if !matchesManufacturer { reasons.append("manufacturerMismatch") }
-        }
-        if productID <= 0 { reasons.append("missingProductID") }
-        if !matchesModel { reasons.append("productNameMismatch") }
+        var reasons = Made90HardwareIdentity.commonRejectionReasons(
+            vendorID: vendorID, productID: productID, manufacturer: manufacturer, product: product
+        )
         if !hasRawLightingCollection { reasons.append("missingRawLightingCollection") }
         return reasons
     }
@@ -83,13 +69,39 @@ enum Made90LightingPreview {
     static let lampCount = 298
     static let ambientLampCount = lampCount - ambientStart
 
+    private static let crc16Table: [UInt16] = {
+        var table = [UInt16](repeating: 0, count: 256)
+        for index in 0..<256 {
+            var crc = UInt16(index) << 8
+            for _ in 0..<8 {
+                crc = (crc & 0x8000) == 0 ? (crc << 1) : ((crc << 1) ^ 0x1021)
+            }
+            table[index] = crc
+        }
+        return table
+    }()
+
     static func controlPacket(command: UInt8, payload: [UInt8], target: Target) -> Data {
-        let crc = crc16(payload)
-        var report: [UInt8] = [0x0f, command, UInt8(payload.count), 0, target.rawValue, 0,
-                               UInt8(truncatingIfNeeded: crc), UInt8(crc >> 8)]
-        report += payload
-        report += Array(repeating: 0, count: max(0, 64 - report.count))
-        return Data(report.prefix(64))
+        let payloadLen = min(payload.count, 56)
+        let crc = payload.withUnsafeBytes { raw in
+            crc16(UnsafeRawBufferPointer(rebasing: raw.prefix(payloadLen)))
+        }
+        var data = Data(count: 64)
+        data.withUnsafeMutableBytes { raw in
+            guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            ptr[0] = 0x0f
+            ptr[1] = command
+            ptr[2] = UInt8(payloadLen)
+            ptr[3] = 0
+            ptr[4] = target.rawValue
+            ptr[5] = 0
+            ptr[6] = UInt8(truncatingIfNeeded: crc)
+            ptr[7] = UInt8(crc >> 8)
+            for i in 0..<payloadLen {
+                ptr[8 + i] = payload[i]
+            }
+        }
+        return data
     }
 
     static func takeover(_ enabled: Bool, target: Target) -> Data {
@@ -102,25 +114,40 @@ enum Made90LightingPreview {
     }
 
     static func parseAck(_ report: Data, command: UInt8, target: Target) -> AckStatus {
-        let bytes = Array(report)
-        guard bytes.count >= 12,
-              bytes[0] == 0x0f,
-              bytes[1] == (command & 0x7f),
-              bytes[4] == target.rawValue else { return .ignore }
-        let size = Int(bytes[2]) | (Int(bytes[3]) << 8)
-        guard size >= 4, 8 + size <= bytes.count else { return .ignore }
-        let body = Array(bytes[8..<(8 + size)])
-        let expectedCRC = UInt16(bytes[6]) | (UInt16(bytes[7]) << 8)
-        guard crc16(body) == expectedCRC else { return .ignore }
-        let status = UInt32(body[0]) | (UInt32(body[1]) << 8) | (UInt32(body[2]) << 16) | (UInt32(body[3]) << 24)
-        return status == 0 ? .ok : .rejected(status)
+        report.withUnsafeBytes { bytes in
+            guard bytes.count >= 12,
+                  bytes[0] == 0x0f,
+                  bytes[1] == (command & 0x7f),
+                  bytes[4] == target.rawValue else { return .ignore }
+            let size = Int(bytes[2]) | (Int(bytes[3]) << 8)
+            guard size >= 4, 8 + size <= bytes.count else { return .ignore }
+            let body = UnsafeRawBufferPointer(rebasing: bytes[8..<(8 + size)])
+            let expectedCRC = UInt16(bytes[6]) | (UInt16(bytes[7]) << 8)
+            guard crc16(body) == expectedCRC else { return .ignore }
+            let status = UInt32(body[0]) | (UInt32(body[1]) << 8) | (UInt32(body[2]) << 16) | (UInt32(body[3]) << 24)
+            return status == 0 ? .ok : .rejected(status)
+        }
+    }
+
+    static func solidAmbientRGB(hex: String) -> [UInt8]? {
+        guard let (r, g, b) = DeckFrame.rgbBytes(hex) else { return nil }
+        return solidAmbientRGB(r: r, g: g, b: b)
+    }
+
+    static func solidAmbientRGB(r: UInt8, g: UInt8, b: UInt8) -> [UInt8] {
+        var rgb = [UInt8](repeating: 0, count: ambientLampCount * 3)
+        var offset = 0
+        for _ in 0..<ambientLampCount {
+            rgb[offset] = r
+            rgb[offset + 1] = g
+            rgb[offset + 2] = b
+            offset += 3
+        }
+        return rgb
     }
 
     static func ambientReports(colorHex: String, target: Target) throws -> [Data] {
-        let color = try parse(colorHex)
-        var rgb: [UInt8] = []
-        rgb.reserveCapacity(ambientLampCount * 3)
-        for _ in 0..<ambientLampCount { rgb += color }
+        guard let rgb = solidAmbientRGB(hex: colorHex) else { throw InvalidFrame.color }
         return try ambientReports(rgb: rgb, target: target)
     }
 
@@ -133,51 +160,77 @@ enum Made90LightingPreview {
     /// Full preview sets non-Agent key LEDs to black; it is not an overlay.
     static func reports(for frame: DeckFrame, zone: Zone, target: Target = .wireless24G) throws -> [Data] {
         let start = zone == .ambientOnly ? ambientStart : 0
-        var rgb = Array(repeating: UInt8(0), count: (lampCount - start) * 3)
-        var seen = Set<Int>()
+        var rgb = [UInt8](repeating: 0, count: (lampCount - start) * 3)
+        var seenMask: UInt8 = 0
         for light in frame.slots {
-            guard (1...agentLampIDs.count).contains(light.slot), seen.insert(light.slot).inserted else {
-                throw InvalidFrame.slot
-            }
-            let color = try parse(light.color)
+            guard (1...agentLampIDs.count).contains(light.slot) else { throw InvalidFrame.slot }
+            let bit: UInt8 = 1 << (light.slot - 1)
+            guard (seenMask & bit) == 0 else { throw InvalidFrame.slot }
+            seenMask |= bit
+            let (r, g, b) = try parse(light.color)
             if zone == .fullPreview {
                 let offset = agentLampIDs[light.slot - 1] * 3
-                rgb.replaceSubrange(offset..<(offset + 3), with: color)
+                rgb[offset] = r; rgb[offset + 1] = g; rgb[offset + 2] = b
             }
         }
         if let ambient = frame.ambient {
-            let color = try parse(ambient)
+            let (r, g, b) = try parse(ambient)
             for id in ambientStart..<lampCount {
                 let offset = (id - start) * 3
-                rgb.replaceSubrange(offset..<(offset + 3), with: color)
+                rgb[offset] = r; rgb[offset + 1] = g; rgb[offset + 2] = b
             }
         }
         return chunkPackets(start: start, rgb: rgb, target: target)
     }
 
     private static func chunkPackets(start: Int, rgb: [UInt8], target: Target) -> [Data] {
-        stride(from: start, to: lampCount, by: 17).map { id in
-            let count = min(17, lampCount - id)
-            let offset = (id - start) * 3
-            let payload: [UInt8] = [id + count == lampCount ? 1 : 0, UInt8(count), 0,
-                                    UInt8(truncatingIfNeeded: id), UInt8(id >> 8)]
-                + rgb[offset..<(offset + count * 3)]
-            return controlPacket(command: cmdRGBChunk, payload: payload, target: target)
+        let totalChunks = (lampCount - start + 16) / 17
+        var packets: [Data] = []
+        packets.reserveCapacity(totalChunks)
+        rgb.withUnsafeBytes { rgbBytes in
+            guard let srcBase = rgbBytes.baseAddress else { return }
+            var id = start
+            while id < lampCount {
+                let count = min(17, lampCount - id)
+                let rgbByteCount = count * 3
+                let payloadLen = 5 + rgbByteCount
+                let srcOffset = (id - start) * 3
+                var packet = Data(count: 64)
+                packet.withUnsafeMutableBytes { raw in
+                    guard let dst = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                    dst[8] = (id + count == lampCount) ? 1 : 0
+                    dst[9] = UInt8(count)
+                    dst[10] = 0
+                    dst[11] = UInt8(truncatingIfNeeded: id)
+                    dst[12] = UInt8(id >> 8)
+                    memcpy(dst.advanced(by: 13), srcBase.advanced(by: srcOffset), rgbByteCount)
+                    let crc = crc16(UnsafeRawBufferPointer(start: dst.advanced(by: 8), count: payloadLen))
+                    dst[0] = 0x0f
+                    dst[1] = cmdRGBChunk
+                    dst[2] = UInt8(payloadLen)
+                    dst[3] = 0
+                    dst[4] = target.rawValue
+                    dst[5] = 0
+                    dst[6] = UInt8(truncatingIfNeeded: crc)
+                    dst[7] = UInt8(crc >> 8)
+                }
+                packets.append(packet)
+                id += count
+            }
         }
+        return packets
     }
 
-    private static func parse(_ hex: String) throws -> [UInt8] {
-        guard let value = DeckFrame.rgbValue(hex) else { throw InvalidFrame.color }
-        return [UInt8(value >> 16), UInt8(truncatingIfNeeded: value >> 8), UInt8(truncatingIfNeeded: value)]
+    private static func parse(_ hex: String) throws -> (UInt8, UInt8, UInt8) {
+        guard let rgb = DeckFrame.rgbBytes(hex) else { throw InvalidFrame.color }
+        return rgb
     }
 
-    private static func crc16(_ bytes: [UInt8]) -> UInt16 {
+    static func crc16(_ bytes: UnsafeRawBufferPointer) -> UInt16 {
         var crc: UInt16 = 0xffff
         for byte in bytes {
-            crc ^= UInt16(byte) << 8
-            for _ in 0..<8 {
-                crc = (crc & 0x8000) == 0 ? crc << 1 : (crc << 1) ^ 0x1021
-            }
+            let idx = Int(((crc >> 8) ^ UInt16(byte)) & 0xff)
+            crc = (crc << 8) ^ crc16Table[idx]
         }
         return crc
     }

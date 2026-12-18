@@ -92,6 +92,26 @@ private func check(_ condition: Bool, _ description: String) throws {
             _ = try Made90LightingPreview.reports(for: .init(slots: [], ambient: "-12345"), zone: .ambientOnly)
             throw Failure(description: "Invalid color accepted by lighting preview")
         } catch Made90LightingPreview.InvalidFrame.color { print("PASS: Invalid lighting colors rejected") }
+        let allBytes = Array(UInt8(0)...UInt8(255))
+        func referenceCRC16(_ bytes: [UInt8]) -> UInt16 {
+            var crc: UInt16 = 0xffff
+            for byte in bytes {
+                crc ^= UInt16(byte) << 8
+                for _ in 0..<8 {
+                    crc = (crc & 0x8000) == 0 ? crc << 1 : (crc << 1) ^ 0x1021
+                }
+            }
+            return crc
+        }
+        let tableCRCAll = allBytes.withUnsafeBytes { Made90LightingPreview.crc16($0) }
+        let singleByteMatches = allBytes.allSatisfy { b in
+            [b].withUnsafeBytes { Made90LightingPreview.crc16($0) } == referenceCRC16([b])
+        }
+        let solid = Made90LightingPreview.solidAmbientRGB(hex: "#112233")
+        try check(tableCRCAll == referenceCRC16(allBytes) && singleByteMatches
+            && solid?.count == 201 * 3 && solid?.prefix(3).elementsEqual([0x11, 0x22, 0x33]) == true
+            && solid?.suffix(3).elementsEqual([0x11, 0x22, 0x33]) == true,
+            "Table-driven CRC16 matches bit-by-bit reference across all 256 bytes and solidAmbientRGB builds 201-LED buffers")
         var device = Made90Simulator()
         device.receive(frame: frame)
         try check(device.keyDown(.agent(0)) == nil && device.displayedFrame == nil, "Disconnected simulator ignores input and light frames")

@@ -24,27 +24,37 @@ struct Made90HardwareIdentity {
     static let codexUSBProduct = 0x8360
     static let candidateVendors = melgeekVendors + [codexUSBVendor]
 
-    var matchesManufacturer: Bool {
+    static func matchesManufacturer(_ manufacturer: String) -> Bool {
         manufacturer.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().contains("melgeek")
     }
 
-    var matchesModel: Bool {
+    static func matchesModel(_ product: String) -> Bool {
         let name = product.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return ["made90", "made 90", "melgeek made90", "melgeek made 90"].contains { model in
             name == model || name.hasPrefix(model + " ") || name.hasPrefix(model + "-")
         }
     }
 
-    var rejectionReasons: [String] {
+    static func commonRejectionReasons(vendorID: Int, productID: Int, manufacturer: String, product: String) -> [String] {
         var reasons: [String] = []
-        if !Self.candidateVendors.contains(vendorID) {
+        if !candidateVendors.contains(vendorID) {
             reasons.append("unsupportedVendorID")
-        } else if vendorID == Self.codexUSBVendor {
-            if productID != Self.codexUSBProduct { reasons.append("unsupportedProductID") }
-            if !matchesManufacturer { reasons.append("manufacturerMismatch") }
+        } else if vendorID == codexUSBVendor {
+            if productID != codexUSBProduct { reasons.append("unsupportedProductID") }
+            if !matchesManufacturer(manufacturer) { reasons.append("manufacturerMismatch") }
         }
         if productID <= 0 { reasons.append("missingProductID") }
-        if !matchesModel { reasons.append("productNameMismatch") }
+        if !matchesModel(product) { reasons.append("productNameMismatch") }
+        return reasons
+    }
+
+    var matchesManufacturer: Bool { Self.matchesManufacturer(manufacturer) }
+    var matchesModel: Bool { Self.matchesModel(product) }
+
+    var rejectionReasons: [String] {
+        var reasons = Self.commonRejectionReasons(
+            vendorID: vendorID, productID: productID, manufacturer: manufacturer, product: product
+        )
         if !hasCodexCollection { reasons.append("missingCodexCollection") }
         return reasons
     }

@@ -1264,16 +1264,7 @@ struct AmbientLightBarView: View {
     }
 
     private static func solidRGB(_ hex: String) -> [UInt8] {
-        let value = DeckFrame.rgbValue(hex) ?? 0x51565F
-        let r = UInt8((value >> 16) & 0xFF)
-        let g = UInt8((value >> 8) & 0xFF)
-        let b = UInt8(value & 0xFF)
-        var out = [UInt8]()
-        out.reserveCapacity(Made90LightingPreview.ambientLampCount * 3)
-        for _ in 0..<Made90LightingPreview.ambientLampCount {
-            out.append(r); out.append(g); out.append(b)
-        }
-        return out
+        Made90LightingPreview.solidAmbientRGB(hex: hex) ?? Made90LightingPreview.solidAmbientRGB(r: 0x51, g: 0x56, b: 0x5F)
     }
 
     private static let srgbColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
