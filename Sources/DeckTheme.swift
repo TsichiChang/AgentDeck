@@ -48,8 +48,8 @@ enum DeckAppearance: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .system: "跟随系统"
-        case .light: "浅色工作室"
-        case .dark: "深空黑曜"
+        case .light: "浅色"
+        case .dark: "深色"
         }
     }
 
@@ -161,103 +161,109 @@ enum DeckPalette {
         NSColor(srgbRed: r / 255, green: g / 255, blue: b / 255, alpha: a)
     }
 
-    /// Window canvas background
+    /// Window canvas background (authentic macOS neutral graphite / system light)
     static let canvas = dynamic(
-        light: rgba(241, 243, 248),
-        dark: rgba(11, 13, 19)
+        light: rgba(245, 245, 247),
+        dark: rgba(24, 24, 26)
     )
 
     /// Elevated primary card surface
     static let surface = dynamic(
         light: rgba(255, 255, 255),
-        dark: rgba(20, 24, 34)
+        dark: rgba(34, 34, 37)
     )
 
     /// Slightly lifted surface (selected controls, hover cards, active pills)
     static let surfaceElevated = dynamic(
         light: rgba(255, 255, 255),
-        dark: rgba(27, 32, 46)
+        dark: rgba(45, 45, 49)
     )
 
     /// Recessed container / tray surface
     static let surfaceRecessed = dynamic(
-        light: rgba(232, 236, 244),
-        dark: rgba(15, 18, 26)
+        light: rgba(236, 236, 240),
+        dark: rgba(28, 28, 31)
     )
 
     /// Input / editor well surface
     static let inputWell = dynamic(
-        light: rgba(246, 247, 251),
-        dark: rgba(13, 16, 24)
+        light: rgba(248, 248, 250),
+        dark: rgba(21, 21, 24)
     )
 
     /// Right inspector panel surface
     static let inspector = dynamic(
-        light: rgba(248, 249, 252),
-        dark: rgba(15, 18, 27)
+        light: rgba(248, 248, 250),
+        dark: rgba(28, 28, 31)
     )
 
     /// Top bar / bottom bar chrome
     static let chrome = dynamic(
-        light: rgba(255, 255, 255, 0.90),
-        dark: rgba(16, 19, 28, 0.94)
+        light: rgba(247, 247, 249, 0.94),
+        dark: rgba(30, 30, 33, 0.94)
     )
 
     /// Hairline border
     static let border = dynamic(
-        light: rgba(15, 23, 42, 0.085),
+        light: rgba(0, 0, 0, 0.08),
         dark: rgba(255, 255, 255, 0.085)
     )
 
     /// Stronger interactive border
     static let borderStrong = dynamic(
-        light: rgba(15, 23, 42, 0.15),
-        dark: rgba(255, 255, 255, 0.16)
+        light: rgba(0, 0, 0, 0.14),
+        dark: rgba(255, 255, 255, 0.15)
     )
 
     /// Top specular highlight
     static let specular = dynamic(
         light: rgba(255, 255, 255, 0.90),
-        dark: rgba(255, 255, 255, 0.09)
+        dark: rgba(255, 255, 255, 0.08)
     )
 
     /// Primary ink
     static let textPrimary = dynamic(
-        light: rgba(17, 24, 39),
-        dark: rgba(241, 245, 252)
+        light: rgba(24, 24, 27),
+        dark: rgba(242, 242, 245)
     )
 
     /// Secondary ink
     static let textSecondary = dynamic(
-        light: rgba(82, 95, 114),
-        dark: rgba(148, 162, 184)
+        light: rgba(98, 98, 106),
+        dark: rgba(154, 154, 162)
     )
 
     /// Tertiary / muted ink
     static let textTertiary = dynamic(
-        light: rgba(134, 146, 166),
-        dark: rgba(94, 107, 128)
+        light: rgba(142, 142, 150),
+        dark: rgba(108, 108, 116)
     )
 
-    /// Primary interactive accent
+    /// Unified macOS System Accent Blue
     static let accent = dynamic(
-        light: rgba(37, 99, 235),
-        dark: rgba(76, 141, 255)
+        light: rgba(0, 122, 255),
+        dark: rgba(10, 132, 255)
     )
 
     static let accentSoft = dynamic(
-        light: rgba(37, 99, 235, 0.11),
-        dark: rgba(76, 141, 255, 0.18)
+        light: rgba(0, 122, 255, 0.10),
+        dark: rgba(10, 132, 255, 0.16)
     )
 
+    /// Restrained Apple-calibrated semantic signals (used surgically for status dots & key alerts)
+    static let signalRed = dynamic(light: rgba(215, 48, 42), dark: rgba(255, 86, 78))
+    static let signalAmber = dynamic(light: rgba(196, 118, 0), dark: rgba(245, 166, 35))
+    static let signalBlue = dynamic(light: rgba(0, 112, 238), dark: rgba(56, 148, 255))
+    static let signalGreen = dynamic(light: rgba(32, 138, 68), dark: rgba(56, 198, 106))
+
     /// Hardware anodized dark bezel (stays dark in both themes so LED optics pop)
-    static let hardwareStage = Color(red: 0.067, green: 0.078, blue: 0.110)
-    static let hardwareBezel = Color(red: 0.098, green: 0.114, blue: 0.157)
-    static let hardwareKeyBase = Color(red: 0.114, green: 0.133, blue: 0.184)
-    static let hardwareKeyDish = Color(red: 0.145, green: 0.169, blue: 0.227)
+    static let hardwareStage = Color(red: 0.085, green: 0.088, blue: 0.098)
+    static let hardwareBezel = Color(red: 0.115, green: 0.120, blue: 0.132)
+    static let hardwareKeyBase = Color(red: 0.135, green: 0.140, blue: 0.154)
+    static let hardwareKeyDish = Color(red: 0.165, green: 0.172, blue: 0.188)
 
     static func cardShadow(for scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color.black.opacity(0.42) : Color(red: 0.06, green: 0.09, blue: 0.16).opacity(0.06)
+        scheme == .dark ? Color.black.opacity(0.28) : Color.black.opacity(0.045)
     }
 }
 
@@ -344,20 +350,16 @@ struct StudioSectionCard<Trailing: View, Content: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .center, spacing: 10) {
+            HStack(alignment: .center, spacing: 8) {
                 if let icon {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill((accent ?? DeckPalette.accent).opacity(scheme == .dark ? 0.18 : 0.11))
-                        Image(systemName: icon)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(accent ?? DeckPalette.accent)
-                    }
-                    .frame(width: 28, height: 28)
+                    Image(systemName: icon)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(DeckPalette.textSecondary)
+                        .frame(width: 20, alignment: .center)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(DeckPalette.textPrimary)
                     if let subtitle {
                         Text(subtitle)
@@ -374,14 +376,14 @@ struct StudioSectionCard<Trailing: View, Content: View>: View {
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(DeckPalette.surface)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(DeckPalette.border, lineWidth: 1)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(DeckPalette.border, lineWidth: 0.9)
         )
-        .shadow(color: DeckPalette.cardShadow(for: scheme), radius: scheme == .dark ? 10 : 6, x: 0, y: 2)
+        .shadow(color: DeckPalette.cardShadow(for: scheme), radius: scheme == .dark ? 6 : 3, x: 0, y: 1)
     }
 }
 
@@ -505,15 +507,15 @@ struct StatusLEDOrb: View {
                     .fill(
                         RadialGradient(
                             colors: [
-                                ledColor.opacity(scheme == .dark ? 0.48 : 0.30),
+                                ledColor.opacity(scheme == .dark ? 0.24 : 0.15),
                                 ledColor.opacity(0)
                             ],
                             center: .center,
-                            startRadius: size * 0.25,
-                            endRadius: size * 0.95
+                            startRadius: size * 0.30,
+                            endRadius: size * 0.88
                         )
                     )
-                    .frame(width: size * 1.9, height: size * 1.9)
+                    .frame(width: size * 1.65, height: size * 1.65)
             }
 
             Circle()
@@ -589,33 +591,61 @@ struct KeycapBadge: View {
     }
 }
 
-/// Legible status capsule badge with LED indicator dot.
+/// Restrained macOS-style status pill: neutral container with crisp surgical LED dot.
 struct StatusPill: View {
     @Environment(\.colorScheme) private var scheme
     let title: String
     let hex: String
     var compact: Bool = false
     var pulse: Bool = false
+    var tinted: Bool = false
 
     private var ink: Color { Color.deckInk(hex: hex, scheme: scheme) }
-    private var fill: Color { Color.deckTintFill(hex: hex, scheme: scheme, emphasis: 1.15) }
 
     var body: some View {
-        HStack(spacing: compact ? 4 : 5) {
-            StatusLEDOrb(hex: hex, size: compact ? 6 : 7, active: true, pulse: pulse)
-                .frame(width: compact ? 9 : 11, height: compact ? 9 : 11)
+        HStack(spacing: compact ? 4.5 : 5.5) {
+            StatusLEDOrb(hex: hex, size: compact ? 6 : 6.5, active: true, pulse: pulse)
+                .frame(width: compact ? 8.5 : 10, height: compact ? 8.5 : 10)
             Text(title)
-                .font(.system(size: compact ? 10.5 : 11.5, weight: .semibold))
-                .foregroundStyle(ink)
+                .font(.system(size: compact ? 10.5 : 11.5, weight: .medium))
+                .foregroundStyle(tinted ? ink : DeckPalette.textPrimary)
                 .lineLimit(1)
         }
-        .padding(.horizontal, compact ? 7 : 9)
+        .padding(.horizontal, compact ? 7.5 : 9)
         .padding(.vertical, compact ? 3 : 4)
-        .background(fill, in: Capsule())
+        .background(
+            tinted
+                ? Color.deckTintFill(hex: hex, scheme: scheme, emphasis: 0.72)
+                : DeckPalette.surfaceRecessed,
+            in: Capsule()
+        )
         .overlay(
             Capsule()
-                .strokeBorder(ink.opacity(scheme == .dark ? 0.24 : 0.16), lineWidth: 0.75)
+                .strokeBorder(
+                    tinted ? ink.opacity(scheme == .dark ? 0.22 : 0.16) : DeckPalette.border,
+                    lineWidth: 0.75
+                )
         )
+    }
+}
+
+/// Pure macOS Control Center-style quiet status indicator: crisp 6pt dot + restrained label, zero pill noise.
+struct QuietStatusLabel: View {
+    @Environment(\.colorScheme) private var scheme
+    let title: String
+    let dotColor: Color
+    var textColor: Color? = nil
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 6, height: 6)
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(textColor ?? DeckPalette.textSecondary)
+                .lineLimit(1)
+        }
     }
 }
 
@@ -647,31 +677,25 @@ struct DeckProminentButtonStyle: ButtonStyle {
             .padding(.vertical, compact ? 6 : 8)
             .frame(maxWidth: fullWidth ? .infinity : nil)
             .background(
-                RoundedRectangle(cornerRadius: compact ? 8 : 9, style: .continuous)
+                RoundedRectangle(cornerRadius: compact ? 7.5 : 8.5, style: .continuous)
                     .fill(
-                        LinearGradient(
-                            colors: isEnabled
-                                ? [tint, tint.opacity(0.86)]
-                                : (scheme == .dark
-                                    ? [Color.white.opacity(0.08), Color.white.opacity(0.06)]
-                                    : [Color(red: 0.89, green: 0.91, blue: 0.95), Color(red: 0.86, green: 0.88, blue: 0.93)]),
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
+                        isEnabled
+                            ? tint
+                            : (scheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.06))
                     )
             )
             .overlay(
-                RoundedRectangle(cornerRadius: compact ? 8 : 9, style: .continuous)
+                RoundedRectangle(cornerRadius: compact ? 7.5 : 8.5, style: .continuous)
                     .strokeBorder(
-                        isEnabled ? Color.white.opacity(0.22) : DeckPalette.border,
-                        lineWidth: 1
+                        isEnabled ? Color.white.opacity(0.16) : DeckPalette.border,
+                        lineWidth: 0.75
                     )
             )
             .shadow(
-                color: isEnabled ? tint.opacity(configuration.isPressed ? 0.14 : 0.28) : .clear,
-                radius: configuration.isPressed ? 2 : 6,
+                color: isEnabled ? Color.black.opacity(configuration.isPressed ? 0.08 : 0.14) : .clear,
+                radius: configuration.isPressed ? 1 : 2.5,
                 x: 0,
-                y: configuration.isPressed ? 1 : 2
+                y: 1
             )
             .scaleEffect(configuration.isPressed ? 0.98 : 1.0)
             .animation(.spring(response: 0.18, dampingFraction: 0.78), value: configuration.isPressed)
@@ -795,5 +819,26 @@ struct StudioToggleRow: View {
         }
         .disabled(disabled)
         .opacity(disabled ? 0.55 : 1)
+    }
+}
+
+/// Native AppKit vibrancy backdrop for translucent Control Center panels and macOS Settings sidebars.
+struct StudioVisualEffectView: NSViewRepresentable {
+    let material: NSVisualEffectView.Material
+    var blendingMode: NSVisualEffectView.BlendingMode = .behindWindow
+    var state: NSVisualEffectView.State = .followsWindowActiveState
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = material
+        view.blendingMode = blendingMode
+        view.state = state
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        if nsView.material != material { nsView.material = material }
+        if nsView.blendingMode != blendingMode { nsView.blendingMode = blendingMode }
+        if nsView.state != state { nsView.state = state }
     }
 }

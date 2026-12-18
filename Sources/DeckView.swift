@@ -16,8 +16,7 @@ private enum DeckTab: Int, CaseIterable, Identifiable {
     case dashboard = 0
     case commands = 1
     case lighting = 2
-    case settings = 3
-    case simulator = 4
+    case simulator = 3
 
     var id: Int { rawValue }
 
@@ -26,7 +25,6 @@ private enum DeckTab: Int, CaseIterable, Identifiable {
         case .dashboard: "控制台"
         case .commands: "命令"
         case .lighting: "灯光"
-        case .settings: "设置"
         case .simulator: "模拟器"
         }
     }
@@ -36,7 +34,6 @@ private enum DeckTab: Int, CaseIterable, Identifiable {
         case .dashboard: "square.grid.2x2.fill"
         case .commands: "command"
         case .lighting: "sparkles"
-        case .settings: "slider.horizontal.3"
         case .simulator: "keyboard"
         }
     }
@@ -44,18 +41,40 @@ private enum DeckTab: Int, CaseIterable, Identifiable {
 
 struct DeckView: View {
     @ObservedObject var store: DeckStore
+    @ObservedObject var ui: DeckViewState
     @ObservedObject var visibility: DeckWindowVisibility
-    @StateObject private var ui: DeckViewState
+    @ObservedObject var permissions: DeckPermissionsMonitor
+    let onOpenSettings: (SettingsPane) -> Void
     @AppStorage("agentdeck.appearance") private var appearanceRaw = DeckAppearance.system.rawValue
     @Namespace private var tabNamespace
     @State private var hoveredTab: DeckTab?
 
-    @MainActor init(store: DeckStore, visibility: DeckWindowVisibility? = nil, initialTab: Int = 0) {
+    @MainActor init(
+        store: DeckStore,
+        ui: DeckViewState? = nil,
+        visibility: DeckWindowVisibility? = nil,
+        permissions: DeckPermissionsMonitor? = nil,
+        initialTab: Int = 0,
+        onOpenSettings: @escaping (SettingsPane) -> Void = { _ in }
+    ) {
         self.store = store
+        if let ui {
+            self.ui = ui
+        } else {
+            let state = DeckViewState()
+            state.tab = initialTab
+            self.ui = state
+        }
         self.visibility = visibility ?? DeckWindowVisibility()
-        let state = DeckViewState()
-        state.tab = initialTab
-        _ui = StateObject(wrappedValue: state)
+        self.permissions = permissions ?? DeckPermissionsMonitor()
+        self.onOpenSettings = onOpenSettings
+    }
+
+    private var missingPermissionCount: Int {
+        DeckPermissionRequirement
+            .evaluate(snapshot: permissions.snapshot, preferences: store.preferences)
+            .filter(\.needsAttention)
+            .count
     }
 
     private var appearance: DeckAppearance {
@@ -110,13 +129,16 @@ struct DeckView: View {
     private var activeTabContent: some View {
         switch DeckTab(rawValue: ui.tab) ?? .dashboard {
         case .dashboard:
-            DashboardView(store: store, ui: ui, editCommands: { withAnimation(.easeInOut(duration: 0.16)) { ui.tab = DeckTab.commands.rawValue } })
+            DashboardView(
+                store: store,
+                ui: ui,
+                editCommands: { withAnimation(.easeInOut(duration: 0.16)) { ui.tab = DeckTab.commands.rawValue } },
+                openWorkspacesSettings: { onOpenSettings(.workspaces) }
+            )
         case .commands:
             CommandsView(store: store)
         case .lighting:
             LightingView(store: store)
-        case .settings:
-            SettingsView(store: store, ui: ui, openLighting: { withAnimation(.easeInOut(duration: 0.16)) { ui.tab = DeckTab.lighting.rawValue } })
         case .simulator:
             Made90SimulatorView(store: store, device: $ui.simulator)
         }
@@ -142,41 +164,23 @@ struct DeckView: View {
     }
 
     private var brandCluster: some View {
-        HStack(spacing: 9) {
+        HStack(spacing: 8) {
             ZStack {
-                RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [
-                                Color(red: 0.16, green: 0.44, blue: 0.98),
-                                Color(red: 0.34, green: 0.25, blue: 0.92)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
+                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                    .fill(DeckPalette.surfaceRecessed)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.24), lineWidth: 1)
+                        RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                            .strokeBorder(DeckPalette.borderStrong, lineWidth: 0.75)
                     )
-                    .shadow(color: Color(red: 0.22, green: 0.38, blue: 0.96).opacity(0.32), radius: 5, x: 0, y: 2)
                 Image(systemName: "command")
-                    .font(.system(size: 13.5, weight: .bold))
-                    .foregroundStyle(.white)
-            }
-            .frame(width: 28, height: 28)
-
-            HStack(spacing: 6) {
-                Text("AgentDeck")
-                    .font(.system(size: 14.5, weight: .bold, design: .rounded))
+                    .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(DeckPalette.textPrimary)
-                Text("T3")
-                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                    .foregroundStyle(DeckPalette.accent)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
-                    .background(DeckPalette.accentSoft, in: RoundedRectangle(cornerRadius: 4.5, style: .continuous))
             }
+            .frame(width: 26, height: 26)
+
+            Text("AgentDeck")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(DeckPalette.textPrimary)
         }
     }
 
@@ -235,29 +239,46 @@ struct DeckView: View {
 
     private var telemetryAndActions: some View {
         HStack(spacing: 8) {
-            // Live counters capsule
-            HStack(spacing: 6) {
-                telemetryCounter(
-                    hex: store.preferences.lighting.rule(for: .running).color,
-                    count: store.runningCount,
-                    tooltip: "\(store.runningCount) 个运行中会话",
-                    pulse: store.runningCount > 0
-                )
-                telemetryCounter(
-                    hex: store.preferences.lighting.rule(for: .waiting).color,
-                    count: store.pendingCount,
-                    tooltip: "\(store.pendingCount) 个等待处理会话",
-                    pulse: store.pendingCount > 0,
-                    emphasize: store.pendingCount > 0
-                )
+            // Adaptive live telemetry counters: hidden when 0, labeled & prioritized by urgency when active
+            HStack(spacing: 5) {
                 if store.errorCount > 0 {
                     telemetryCounter(
-                        hex: store.preferences.lighting.rule(for: .error).color,
+                        label: "失败",
+                        dotColor: DeckPalette.signalRed,
                         count: store.errorCount,
-                        tooltip: "\(store.errorCount) 个未查看的失败会话",
-                        pulse: false,
-                        emphasize: true
-                    )
+                        tooltip: "\(store.errorCount) 个未查看的失败会话（点击定位）"
+                    ) {
+                        if store.selectNextSession(matching: \.hasUnseenError) != nil {
+                            ui.newMode = false
+                            withAnimation(.easeInOut(duration: 0.14)) { ui.tab = DeckTab.dashboard.rawValue }
+                        }
+                    }
+                }
+                if store.pendingCount > 0 {
+                    telemetryCounter(
+                        label: "待处理",
+                        dotColor: DeckPalette.signalAmber,
+                        count: store.pendingCount,
+                        tooltip: "\(store.pendingCount) 个等待处理会话（点击定位）"
+                    ) {
+                        if store.selectNextSession(matching: { !$0.stale && $0.state == .waiting }) != nil {
+                            ui.newMode = false
+                            withAnimation(.easeInOut(duration: 0.14)) { ui.tab = DeckTab.dashboard.rawValue }
+                        }
+                    }
+                }
+                if store.runningCount > 0 {
+                    telemetryCounter(
+                        label: "工作中",
+                        dotColor: DeckPalette.signalBlue,
+                        count: store.runningCount,
+                        tooltip: "\(store.runningCount) 个运行中会话（点击定位）"
+                    ) {
+                        if store.selectNextSession(matching: { !$0.stale && $0.state == .running }) != nil {
+                            ui.newMode = false
+                            withAnimation(.easeInOut(duration: 0.14)) { ui.tab = DeckTab.dashboard.rawValue }
+                        }
+                    }
                 }
             }
 
@@ -302,35 +323,61 @@ struct DeckView: View {
             }
             .buttonStyle(TactilePadStyle(scale: 0.94))
             .disabled(store.isRefreshing)
-            .help("立即刷新 T3 会话")
+            .help("立即刷新 T3 会话 (⌘R)")
+
+            // Dedicated Settings Window button (⌘,)
+            Button {
+                onOpenSettings(missingPermissionCount > 0 ? .permissions : .general)
+            } label: {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(DeckPalette.textSecondary)
+                        .frame(width: 28, height: 28)
+                        .background(DeckPalette.surfaceElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(DeckPalette.border, lineWidth: 1)
+                        )
+                    if missingPermissionCount > 0 {
+                        Circle()
+                            .fill(DeckPalette.signalAmber)
+                            .frame(width: 6.5, height: 6.5)
+                            .overlay(Circle().strokeBorder(DeckPalette.chrome, lineWidth: 1.2))
+                            .offset(x: 2, y: -2)
+                    }
+                }
+            }
+            .buttonStyle(TactilePadStyle(scale: 0.94))
+            .help(missingPermissionCount > 0 ? "打开设置（有 \(missingPermissionCount) 项权限待处理 · ⌘,）" : "打开设置窗口 (⌘,)")
         }
     }
 
-    private func telemetryCounter(hex: String, count: Int, tooltip: String, pulse: Bool, emphasize: Bool = false) -> some View {
-        HStack(spacing: 4) {
-            StatusLEDOrb(hex: hex, size: 7, active: count > 0, pulse: pulse)
-                .frame(width: 11, height: 11)
-            Text("\(count)")
-                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                .contentTransition(.numericText())
-                .foregroundStyle(count > 0 ? DeckPalette.textPrimary : DeckPalette.textTertiary)
+    private func telemetryCounter(label: String, dotColor: Color, count: Int, tooltip: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4.5) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 5.5, height: 5.5)
+                Text(label)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(DeckPalette.textSecondary)
+                Text("\(count)")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .contentTransition(.numericText())
+                    .foregroundStyle(DeckPalette.textPrimary)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4.5)
+            .background(DeckPalette.surfaceElevated, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(DeckPalette.border, lineWidth: 0.85)
+            )
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(
-            emphasize
-                ? Color(deckHex: hex).opacity(0.14)
-                : DeckPalette.surfaceElevated,
-            in: Capsule()
-        )
-        .overlay(
-            Capsule()
-                .strokeBorder(
-                    emphasize ? Color(deckHex: hex).opacity(0.35) : DeckPalette.border,
-                    lineWidth: 1
-                )
-        )
+        .buttonStyle(TactilePadStyle(scale: 0.96))
         .help(tooltip)
+        .accessibilityLabel(tooltip)
     }
 
     // MARK: - Floating Toast Banner
@@ -391,7 +438,7 @@ struct DeckView: View {
         }
     }
 
-    // MARK: - Compact Studio Status Bar
+    // MARK: - Quiet Contextual Status Bar
 
     private var statusBar: some View {
         HStack(spacing: 12) {
@@ -400,55 +447,86 @@ struct DeckView: View {
                     if visibility.isVisible {
                         ProgressView()
                             .controlSize(.mini)
-                            .scaleEffect(0.75)
+                            .scaleEffect(0.72)
                     }
-                    Text("正在同步 T3 会话…")
+                    Text("正在同步…")
                         .foregroundStyle(DeckPalette.textSecondary)
+                } else if !store.errors.isEmpty {
+                    Button {
+                        store.input(.refresh)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(DeckPalette.signalAmber)
+                                .frame(width: 6, height: 6)
+                            Text("同步异常 · 点击重试")
+                                .foregroundStyle(DeckPalette.signalAmber)
+                        }
+                    }
+                    .buttonStyle(.plain)
                 } else {
-                    let ok = store.errors.isEmpty && store.lastRefresh != nil
-                    Circle()
-                        .fill(ok ? Color(deckHex: "22C55E") : (store.errors.isEmpty ? DeckPalette.textTertiary : Color.orange))
-                        .frame(width: 6.5, height: 6.5)
-                    Text(store.lastRefresh.map { "已同步 \($0.formatted(date: .omitted, time: .standard))" } ?? "等待首次同步")
-                        .foregroundStyle(DeckPalette.textSecondary)
+                    Text(store.lastRefresh != nil ? "已同步 · \(store.sessions.count) 个会话" : "等待首次同步")
+                        .foregroundStyle(DeckPalette.textTertiary)
                         .monospacedDigit()
+                        .help(store.lastRefresh.map { "上次同步 \($0.formatted(date: .omitted, time: .standard))" } ?? "等待连接 T3 Code")
                 }
             }
 
             Spacer()
 
-            HStack(spacing: 6) {
-                statusBadge("T3 CLI", active: store.errors.isEmpty && store.lastRefresh != nil, hex: "22C55E")
+            HStack(spacing: 8) {
+                if missingPermissionCount > 0 {
+                    statusBadge("待授权 \(missingPermissionCount)", dotColor: DeckPalette.signalAmber, prominent: true, help: "点击打开权限与安全设置") {
+                        onOpenSettings(.permissions)
+                    }
+                }
                 if store.preferences.nativeKeyboard {
-                    let ready = store.hardwareMessage.contains("已连接") || store.hardwareMessage.contains("0.4.1")
-                    statusBadge("MADE90 HID", active: ready, hex: ready ? "2484FF" : "FFB800")
+                    let ready = store.isHardwareConnected
+                    statusBadge(
+                        ready ? "MADE90" : "MADE90 未连接",
+                        dotColor: ready ? DeckPalette.signalGreen : DeckPalette.signalAmber,
+                        prominent: !ready,
+                        help: store.hardwareMessage
+                    ) {
+                        onOpenSettings(.hardware)
+                    }
                 }
                 if store.preferences.nativeAmbient {
-                    statusBadge("201-LED", active: store.ambientLive.snapshot.hardwareActive, hex: store.ambientLive.snapshot.hardwareActive ? "68D99A" : "FFB800")
-                } else if !store.preferences.nativeKeyboard {
-                    statusBadge("虚拟控制台", active: false, hex: "9BA2AD")
+                    let ready = store.isAmbientHardwareActive
+                    statusBadge(
+                        ready ? "201-LED" : "201-LED 未就绪",
+                        dotColor: ready ? DeckPalette.signalGreen : DeckPalette.signalAmber,
+                        prominent: !ready,
+                        help: store.ambientMessage
+                    ) {
+                        withAnimation(.easeInOut(duration: 0.16)) { ui.tab = DeckTab.lighting.rawValue }
+                    }
                 }
             }
         }
         .font(.system(size: 11))
         .padding(.horizontal, 14)
-        .frame(height: 30)
+        .frame(height: 28)
         .background(DeckPalette.chrome)
     }
 
-    private func statusBadge(_ label: String, active: Bool, hex: String) -> some View {
-        HStack(spacing: 4.5) {
-            Circle()
-                .fill(active ? Color(deckHex: hex) : DeckPalette.textTertiary.opacity(0.45))
-                .frame(width: 5.5, height: 5.5)
-            Text(label)
-                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                .foregroundStyle(active ? DeckPalette.textPrimary : DeckPalette.textSecondary)
+    private func statusBadge(_ label: String, dotColor: Color, prominent: Bool, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4.5) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 5.5, height: 5.5)
+                Text(label)
+                    .font(.system(size: 10.5, weight: prominent ? .medium : .regular))
+                    .foregroundStyle(prominent ? DeckPalette.textPrimary : DeckPalette.textSecondary)
+            }
+            .padding(.horizontal, prominent ? 7.5 : 4)
+            .padding(.vertical, 2)
+            .background(prominent ? DeckPalette.surfaceRecessed : Color.clear, in: Capsule())
+            .overlay(Capsule().strokeBorder(prominent ? DeckPalette.border : .clear, lineWidth: 0.75))
         }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 2.5)
-        .background(DeckPalette.surfaceRecessed, in: Capsule())
-        .overlay(Capsule().strokeBorder(DeckPalette.border, lineWidth: 0.75))
+        .buttonStyle(.plain)
+        .help(help)
     }
 }
 
@@ -484,19 +562,20 @@ struct ConfirmationSheet: View {
             // Header
             HStack(spacing: 12) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .fill((isNewSession ? Color(deckHex: "10B981") : DeckPalette.accent).opacity(scheme == .dark ? 0.22 : 0.12))
-                    Image(systemName: isNewSession ? "sparkles" : "paperplane.fill")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(isNewSession ? Color(deckHex: "10B981") : DeckPalette.accent)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(DeckPalette.surfaceRecessed)
+                    Image(systemName: isNewSession ? "plus.bubble" : "paperplane")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(DeckPalette.textPrimary)
                 }
-                .frame(width: 40, height: 40)
+                .frame(width: 38, height: 38)
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.8))
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(isNewSession ? "确认新建 T3 会话" : "确认发送指令到 T3")
-                        .font(.system(size: 16, weight: .bold))
+                        .font(.system(size: 15.5, weight: .bold))
                         .foregroundStyle(DeckPalette.textPrimary)
-                    Text("单次确认 · 目标已锁定，不会随槽位切换变化")
+                    Text("目标已锁定，不会随槽位切换变化")
                         .font(.system(size: 11.5))
                         .foregroundStyle(DeckPalette.textSecondary)
                 }
@@ -575,7 +654,7 @@ struct ConfirmationSheet: View {
                             .opacity(0.75)
                     }
                 }
-                .buttonStyle(DeckProminentButtonStyle(tint: isNewSession ? Color(deckHex: "10B981") : DeckPalette.accent))
+                .buttonStyle(DeckProminentButtonStyle(tint: DeckPalette.accent))
                 .keyboardShortcut(.return, modifiers: .command)
             }
         }

@@ -53,12 +53,14 @@ import UserNotifications
 @MainActor final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var store: DeckStore!
     private var window: NSWindow!
-    private var statusItem: NSStatusItem!
-    private let windowVisibility = DeckWindowVisibility(isVisible: true)
+    private var menuBar: MenuBarController!
+    private var settingsWindow: SettingsWindowController!
+    private let deckUI = DeckViewState()
+    private let permissions = DeckPermissionsMonitor()
+    private let windowVisibility = DeckWindowVisibility(isVisible: false)
     private let hotkeys = Hotkeys()
     private let hardware = Made90HIDController()
     private let ambient = Made90AmbientController()
-    private var lastStatusCounts: (running: Int, pending: Int)?
     private var nativeKeyboardEnabled = false
     private var nativeCommandsEnabled = false
     private var nativeAmbientEnabled = false
@@ -69,9 +71,16 @@ import UserNotifications
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        setupMainMenu()
         let defaultProject = defaultProjectPath()
         store = DeckStore(client: T3Client.discover(), persistence: .standard(), defaultProject: defaultProject, desktop: MacT3DesktopController())
-        let hosting = NSHostingController(rootView: DeckView(store: store, visibility: windowVisibility))
+        let hosting = NSHostingController(rootView: DeckView(
+            store: store,
+            ui: deckUI,
+            visibility: windowVisibility,
+            permissions: permissions,
+            onOpenSettings: { [weak self] pane in self?.openSettings(pane: pane) }
+        ))
         window = NSWindow(contentViewController: hosting)
         window.delegate = self
         window.title = "AgentDeck · T3 Code"
@@ -85,22 +94,53 @@ import UserNotifications
         window.minSize = NSSize(width: 900, height: 640)
         window.isReleasedWhenClosed = false
         window.center()
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        let menu = NSMenu()
-        menu.addItem(withTitle: "打开 AgentDeck", action: #selector(showDashboard), keyEquivalent: "")
-        menu.addItem(withTitle: "立即刷新", action: #selector(refresh), keyEquivalent: "")
-        menu.addItem(.separator())
-        menu.addItem(withTitle: "退出 AgentDeck", action: #selector(quit), keyEquivalent: "q")
-        for item in menu.items { item.target = self }
-        statusItem.menu = menu
-        store.isWindowVisible = { [weak self] in self?.windowVisibility.isVisible ?? false }
+
+        settingsWindow = SettingsWindowController(
+            store: store,
+            deckUI: deckUI,
+            permissions: permissions,
+            onOpenLighting: { [weak self] in self?.showDashboard(tab: 2) },
+            onOpenSimulator: { [weak self] in self?.showDashboard(tab: 3) }
+        )
+
+        menuBar = MenuBarController(
+            store: store,
+            permissions: permissions,
+            actions: .init(
+                openDashboard: { [weak self] in self?.showDashboard(tab: 0) },
+                inspectSession: { [weak self] session in
+                    guard let self else { return }
+                    self.store.selectSession(session.id)
+                    self.deckUI.newMode = false
+                    self.showDashboard(tab: 0)
+                },
+                prepareCommand: { [weak self] session, prompt in
+                    guard let self else { return }
+                    self.store.selectSession(session.id)
+                    self.deckUI.newMode = false
+                    self.store.prepareSend(prompt)
+                    self.showDashboard(tab: 0)
+                },
+                openSettings: { [weak self] pane in self?.openSettings(pane: pane) },
+                openLighting: { [weak self] in self?.showDashboard(tab: 2) },
+                quit: { [weak self] in self?.quit() }
+            )
+        )
+
+        store.isWindowVisible = { [weak self] in
+            guard let self else { return false }
+            return self.windowVisibility.isVisible || self.menuBar.isPanelVisible || self.settingsWindow.isVisible
+        }
         store.didUpdate = { [weak self] in
             guard let self else { return }
-            self.updateStatusItem()
+            self.menuBar.updateStatusItem()
             if self.nativeKeyboardEnabled { self.hardware.syncNow() }
             if self.nativeAmbientEnabled { self.ambient.syncNow() }
         }
-        store.preferencesChanged = { [weak self] in self?.updatePreferences() }
+        store.preferencesChanged = { [weak self] in
+            self?.updatePreferences()
+            self?.menuBar.updateStatusItem()
+        }
         store.didTransition = { [weak self] session in self?.notify(session) }
         store.ambientPreviewRequested = { [weak self] request in
             guard let self, self.nativeAmbientEnabled else { return }
@@ -109,9 +149,71 @@ import UserNotifications
         hotkeys.action = { [weak self] input in
             guard let self else { return }
             if let input { self.store.input(input) }
-            self.showDashboard()
+            self.showDashboard(tab: 0)
         }
-        updatePreferences(requestPermission: false); updateStatusItem(); showDashboard(); syncWindowVisibility(); store.startPolling()
+        permissions.refresh()
+        updatePreferences(requestPermission: false)
+        menuBar.updateStatusItem(force: true)
+        if store.preferences.openWindowOnLaunch {
+            showDashboard()
+        }
+        syncWindowVisibility()
+        store.startPolling()
+    }
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        // App Menu
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu(title: "AgentDeck")
+        appMenu.addItem(withTitle: "打开主控制台", action: #selector(openMainWindow), keyEquivalent: "o")
+        appMenu.addItem(withTitle: "设置…", action: #selector(openSettingsMenuAction), keyEquivalent: ",")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "隐藏 AgentDeck", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideOthers = appMenu.addItem(withTitle: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(withTitle: "全部显示", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "退出 AgentDeck", action: #selector(quit), keyEquivalent: "q")
+        for item in appMenu.items where item.target == nil && (item.action == #selector(openMainWindow) || item.action == #selector(openSettingsMenuAction) || item.action == #selector(quit)) {
+            item.target = self
+        }
+        appItem.submenu = appMenu
+        mainMenu.addItem(appItem)
+
+        // Edit Menu (enables standard Cmd+C/V/X/A/Z across all TextFields & TextEditors)
+        let editItem = NSMenuItem()
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = editMenu.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+        mainMenu.addItem(editItem)
+
+        // View Menu
+        let viewItem = NSMenuItem()
+        let viewMenu = NSMenu(title: "显示")
+        let refreshItem = viewMenu.addItem(withTitle: "立即刷新 T3 会话", action: #selector(refresh), keyEquivalent: "r")
+        refreshItem.target = self
+        viewItem.submenu = viewMenu
+        mainMenu.addItem(viewItem)
+
+        // Window Menu
+        let windowItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowItem.submenu = windowMenu
+        mainMenu.addItem(windowItem)
+
+        NSApp.mainMenu = mainMenu
+        NSApp.windowsMenu = windowMenu
     }
     private func defaultProjectPath() -> String? {
         let args = CommandLine.arguments
@@ -135,22 +237,23 @@ import UserNotifications
     func windowDidDeminiaturize(_ notification: Notification) { syncWindowVisibility() }
     func applicationDidHide(_ notification: Notification) { windowVisibility.update(false) }
     func applicationDidUnhide(_ notification: Notification) { syncWindowVisibility() }
-    @objc private func showDashboard() {
+    @objc private func openMainWindow() {
+        showDashboard(tab: nil)
+    }
+    private func showDashboard(tab: Int? = nil) {
+        if let tab { deckUI.tab = tab }
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         syncWindowVisibility()
     }
+    @objc private func openSettingsMenuAction() {
+        openSettings(pane: nil)
+    }
+    private func openSettings(pane: SettingsPane?) {
+        settingsWindow.open(pane: pane)
+    }
     @objc private func refresh() { store.input(.refresh) }
     @objc private func quit() { NSApp.terminate(nil) }
-    private func updateStatusItem() {
-        let counts = (running: store.runningCount, pending: store.pendingCount)
-        if let last = lastStatusCounts, last == counts { return }
-        lastStatusCounts = counts
-        guard let button = statusItem.button else { return }
-        button.image = NSImage(systemSymbolName: "command.square", accessibilityDescription: "AgentDeck")
-        button.title = counts.pending > 0 ? " !\(counts.pending)" : counts.running > 0 ? " \(counts.running)" : ""
-        button.toolTip = "AgentDeck：\(counts.running) 工作中，\(counts.pending) 等待处理"
-    }
     private func updatePreferences(requestPermission: Bool = true) {
         if store.preferences.nativeKeyboard != nativeKeyboardEnabled || store.preferences.nativeCommands != nativeCommandsEnabled {
             nativeKeyboardEnabled = store.preferences.nativeKeyboard
@@ -219,7 +322,7 @@ import UserNotifications
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
-    func applicationWillTerminate(_ notification: Notification) { ambient.stopSynchronously(); hardware.stop(); store.stopPolling(); hotkeys.unregister() }
+    func applicationWillTerminate(_ notification: Notification) { menuBar?.shutdown(); ambient.stopSynchronously(); hardware.stop(); store.stopPolling(); hotkeys.unregister() }
 }
 
 @main struct AgentDeckMain {

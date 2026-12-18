@@ -190,14 +190,31 @@ struct CommandsView: View {
     }
 }
 
-// MARK: - Studio Settings View
+// MARK: - Dedicated Native macOS Settings Window View
 
-struct SettingsView: View {
+struct SettingsWindowView: View {
     @Environment(\.colorScheme) private var scheme
     @ObservedObject var store: DeckStore
     @ObservedObject var ui: DeckViewState
-    @StateObject private var permissions = DeckPermissionsMonitor()
+    @ObservedObject var permissions: DeckPermissionsMonitor
+    @ObservedObject var navigation: SettingsNavigationState
+    @ObservedObject var loginManager: LaunchAtLoginManager
+    @ObservedObject var visibility: DeckWindowVisibility
+    @AppStorage("agentdeck.appearance") private var appearanceRaw = DeckAppearance.system.rawValue
+    @FocusState private var searchFocused: Bool
+    @State private var hoveredPane: SettingsPane?
+    @State private var pendingDeleteProfile: DeckProfile?
+    @State private var confirmResetBindings = false
+    @State private var confirmResetTCC = false
+    @State private var showManualProjectInput = false
+    @State private var troubleshootingExpandedOverride: Bool? = nil
+
     let openLighting: () -> Void
+    let openSimulator: () -> Void
+
+    private var appearance: DeckAppearance {
+        DeckAppearance(rawValue: appearanceRaw) ?? .system
+    }
 
     private var projectPath: String {
         get { ui.projectPath }
@@ -208,332 +225,854 @@ struct SettingsView: View {
         nonmutating set { ui.profileName = newValue }
     }
 
+    private var permissionRequirements: [DeckPermissionRequirement] {
+        DeckPermissionRequirement.evaluate(snapshot: permissions.snapshot, preferences: store.preferences)
+    }
+
+    private var missingPermissionCount: Int {
+        permissionRequirements.filter(\.needsAttention).count
+    }
+
+    private var searchResults: [SettingsSearchEntry] {
+        SettingsSearchIndex.search(navigation.searchQuery)
+    }
+
     private let slotGridColumns = Array(repeating: GridItem(.flexible(), spacing: 10), count: 3)
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                permissionsSection
-                projectsSection
-                slotBindingSection
-                hardwareSection
-                syncAndHotkeysSection
-                profilesSection
-            }
-            .padding(20)
+        HStack(spacing: 0) {
+            sidebarColumn
+                .frame(width: 228)
+
+            Rectangle()
+                .fill(DeckPalette.border)
+                .frame(width: 1)
+
+            detailColumn
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .onAppear { permissions.refresh() }
+        .ignoresSafeArea(.container, edges: .top)
+        .frame(minWidth: 740, minHeight: 560)
+        .environment(\.deckWindowVisible, visibility.isVisible)
+        .preferredColorScheme(appearance.colorScheme)
+        .background(keyboardShortcutHooks)
+        .onAppear {
+            permissions.refresh()
+            loginManager.refresh()
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             permissions.refresh()
+            loginManager.refresh()
         }
         .onChange(of: permissions.snapshot) { _, _ in
             store.preferencesChanged?()
         }
+        .onChange(of: navigation.focusSearchTrigger) { _, _ in
+            searchFocused = true
+        }
+        .alert("删除配置档", isPresented: Binding(
+            get: { pendingDeleteProfile != nil },
+            set: { if !$0 { pendingDeleteProfile = nil } }
+        ), presenting: pendingDeleteProfile) { profile in
+            Button("取消", role: .cancel) { pendingDeleteProfile = nil }
+            Button("删除", role: .destructive) {
+                if store.edit(.removeProfile(profile.id)) {
+                    navigation.showNotice("已删除配置档「\(profile.name)」")
+                }
+                pendingDeleteProfile = nil
+            }
+        } message: { profile in
+            Text("确定要删除配置档「\(profile.name)」吗？此操作无法撤销。")
+        }
+        .alert("重置全部槽位绑定", isPresented: $confirmResetBindings) {
+            Button("取消", role: .cancel) {}
+            Button("全部重置", role: .destructive) {
+                for idx in 0..<SessionBoard.size where store.preferences.slotProject(at: idx) != nil {
+                    store.bindSlot(idx, to: nil)
+                }
+                navigation.showNotice("已重置全部 A1–A6 槽位为默认 ⌘1–6")
+            }
+        } message: {
+            Text("所有已固定绑定的槽位将恢复为默认触发 T3 快捷键 ⌘1–6。")
+        }
+        .alert("清理旧版本授权缓存", isPresented: $confirmResetTCC) {
+            Button("取消", role: .cancel) {}
+            Button("清理缓存", role: .destructive) {
+                permissions.resetStaleTCCEntries()
+            }
+        } message: {
+            Text("将通过系统 tccutil 重置 AgentDeck 的辅助功能与输入监控记录，随后需重新勾选授权一次。")
+        }
     }
 
-    // MARK: - 0. System Permissions & Quick Authorization
+    // MARK: - Keyboard Shortcuts (⌘1–⌘6, ⌘F)
 
-    private var permissionsSection: some View {
-        let requirements = DeckPermissionRequirement.evaluate(
-            snapshot: permissions.snapshot,
-            preferences: store.preferences
-        )
-        let missingRequired = requirements.filter(\.needsAttention).count
-        let granted = permissions.snapshot.grantedCount
-        let total = permissions.snapshot.totalCount
-        let summaryHex = missingRequired > 0 ? "F59E0B" : "22C55E"
+    private var keyboardShortcutHooks: some View {
+        Group {
+            ForEach(SettingsPane.allCases) { pane in
+                Button("") {
+                    navigation.searchQuery = ""
+                    navigation.selectedPane = pane
+                }
+                .keyboardShortcut(KeyEquivalent(Character(String(pane.shortcutNumber))), modifiers: .command)
+            }
+            Button("") {
+                searchFocused = true
+            }
+            .keyboardShortcut("f", modifiers: .command)
+        }
+        .frame(width: 0, height: 0)
+        .opacity(0)
+        .allowsHitTesting(false)
+    }
 
-        return StudioSectionCard(
-            "系统权限与授权",
-            subtitle: "按功能按需授权；基础会话监控、指令确认与全局快捷键 ⌃⌥⌘ 无需额外权限。",
-            icon: "checkmark.shield.fill",
-            accent: Color(deckHex: missingRequired > 0 ? "F59E0B" : "10B981"),
-            trailing: {
-                HStack(spacing: 8) {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(Color(deckHex: summaryHex))
-                            .frame(width: 6.5, height: 6.5)
-                        Text(missingRequired > 0 ? "待授权 \(missingRequired) 项" : "当前已就绪 · \(granted)/\(total)")
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(Color.deckInk(hex: summaryHex, scheme: scheme))
-                    }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(Color.deckTintFill(hex: summaryHex, scheme: scheme, emphasis: 1.1), in: Capsule())
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(Color.deckInk(hex: summaryHex, scheme: scheme).opacity(0.22), lineWidth: 0.75)
-                    )
+    // MARK: - Translucent Sidebar
 
-                    Button {
-                        permissions.refresh()
-                        store.preferencesChanged?()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 10.5, weight: .semibold))
-                            Text("重新检测")
+    private var sidebarColumn: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // Search Box below traffic lights
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(searchFocused ? DeckPalette.accent : DeckPalette.textTertiary)
+
+                TextField("搜索设置…", text: $navigation.searchQuery)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .foregroundStyle(DeckPalette.textPrimary)
+                    .focused($searchFocused)
+                    .onSubmit {
+                        if let first = searchResults.first {
+                            navigation.navigate(to: first.pane, highlight: first.id)
                         }
                     }
-                    .buttonStyle(DeckSecondaryButtonStyle(compact: true))
-                    .help("立即重新检测辅助功能、输入监控与通知权限状态")
+                    .onExitCommand {
+                        if !navigation.searchQuery.isEmpty {
+                            navigation.searchQuery = ""
+                        } else {
+                            searchFocused = false
+                        }
+                    }
+
+                if !navigation.searchQuery.isEmpty {
+                    if !searchResults.isEmpty {
+                        Text("↩")
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(DeckPalette.textTertiary)
+                    }
+                    Button {
+                        navigation.searchQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(DeckPalette.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("清空搜索（Esc）")
+                } else if !searchFocused {
+                    Text("⌘F")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(DeckPalette.textTertiary)
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            scheme == .dark ? Color.white.opacity(0.06) : Color.black.opacity(0.05),
+                            in: RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        )
                 }
             }
-        ) {
-            VStack(alignment: .leading, spacing: 10) {
-                VStack(spacing: 8) {
-                    ForEach(requirements, id: \.kind) { req in
-                        permissionRow(req)
-                    }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6.5)
+            .background(
+                scheme == .dark ? Color.white.opacity(0.07) : Color.white.opacity(0.75),
+                in: RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                    .strokeBorder(searchFocused ? DeckPalette.accent.opacity(0.65) : DeckPalette.borderStrong, lineWidth: searchFocused ? 1.25 : 0.8)
+            )
+            .padding(.top, 42)
+            .padding(.horizontal, 12)
+            .padding(.bottom, 12)
+
+            ScrollView(.vertical, showsIndicators: false) {
+                if !navigation.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    sidebarSearchResults
+                } else {
+                    sidebarNavigationGroups
                 }
+            }
 
-                if let note = permissions.statusNote {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "info.circle.fill")
-                            .font(.system(size: 12))
-                            .foregroundStyle(DeckPalette.accent)
-                            .padding(.top, 1)
-                        Text(note)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(DeckPalette.textPrimary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 4)
-                    }
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 8.5)
-                    .background(DeckPalette.accentSoft.opacity(scheme == .dark ? 0.65 : 0.75), in: RoundedRectangle(cornerRadius: 9.5, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 9.5, style: .continuous)
-                            .strokeBorder(DeckPalette.accent.opacity(0.28), lineWidth: 0.85)
-                    )
+            StudioDivider()
+
+            // Compact Version Footer (shows signing note only when non-stable)
+            HStack(spacing: 6) {
+                Text("AgentDeck")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(DeckPalette.textSecondary)
+                Text("v\(appVersion)")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(DeckPalette.textTertiary)
+                Spacer()
+                if !permissions.signingStatus.isStable {
+                    Text("临时签名")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(DeckPalette.textTertiary)
                 }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+        }
+        .background(
+            ZStack {
+                StudioVisualEffectView(material: .sidebar, blendingMode: .behindWindow, state: .followsWindowActiveState)
+                (scheme == .dark ? Color(red: 0.10, green: 0.10, blue: 0.11).opacity(0.50) : Color(red: 0.96, green: 0.96, blue: 0.97).opacity(0.35))
+            }
+        )
+    }
 
-                StudioDivider()
+    private var appVersion: String {
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.0"
+    }
 
-                HStack(spacing: 8) {
-                    HStack(spacing: 6) {
-                        Image(systemName: permissions.signingStatus.isStable ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(permissions.signingStatus.isStable ? Color(deckHex: "10B981") : Color(deckHex: "F59E0B"))
-                        Text(permissions.signingStatus.isStable
-                             ? "已用稳定证书签名（重编译授权不失效）；若系统里仍勾着旧版却无效，请先点「清理旧授权」。"
-                             : "当前为临时 ad-hoc 签名：每次重编译需点「清理旧授权」或删掉旧条目后重勾并重启。")
-                            .font(.system(size: 11))
-                            .foregroundStyle(DeckPalette.textTertiary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+    private var sidebarNavigationGroups: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            sidebarGroup(title: "常规与工作区", panes: [.general, .workspaces, .hardware])
+            sidebarGroup(title: "自动化与系统", panes: [.automation, .profiles, .permissions])
+        }
+        .padding(.horizontal, 10)
+        .padding(.bottom, 12)
+    }
 
-                    Spacer(minLength: 6)
+    private func sidebarGroup(title: String, panes: [SettingsPane]) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(DeckPalette.textTertiary)
+                .padding(.horizontal, 8)
+                .padding(.bottom, 2)
 
-                    Button {
-                        permissions.resetStaleTCCEntries()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "eraser")
-                                .font(.system(size: 10.5, weight: .medium))
-                            Text("清理旧授权")
-                        }
-                    }
-                    .buttonStyle(DeckSecondaryButtonStyle(compact: true))
-                    .help("运行系统 tccutil 清除旧签名残留的辅助功能与输入监控缓存，解决“已勾选但不生效”")
-
-                    Button {
-                        permissions.revealAppInFinder()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "folder")
-                                .font(.system(size: 10.5, weight: .medium))
-                            Text("访达定位")
-                        }
-                    }
-                    .buttonStyle(DeckSecondaryButtonStyle(compact: true))
-                    .help("在访达中定位 AgentDeck.app，方便拖拽添加到系统隐私列表")
-
-                    let highlightRelaunch = requirements.contains { $0.kind == .inputMonitoring && $0.needsAttention }
-                    Button {
-                        permissions.relaunchApp()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.triangle.2.circlepath")
-                                .font(.system(size: 10.5, weight: .semibold))
-                            Text("重启应用")
-                        }
-                    }
-                    .buttonStyle(DeckSecondaryButtonStyle(compact: true))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                            .strokeBorder(highlightRelaunch ? Color(deckHex: "F59E0B").opacity(0.55) : .clear, lineWidth: 1)
-                    )
-                    .help("安全释放键盘连接并重启 AgentDeck，使新授予的「输入监控」权限立即生效")
-                }
+            ForEach(panes) { pane in
+                sidebarRow(pane)
             }
         }
     }
 
-    private func permissionRow(_ req: DeckPermissionRequirement) -> some View {
-        let badgeHex: String = req.status.isGranted ? "22C55E" : (req.needsAttention ? "F59E0B" : "9BA2AD")
-        let badgeInk = Color.deckInk(hex: badgeHex, scheme: scheme)
-        let iconTint = req.status.isGranted
-            ? Color(deckHex: "10B981")
-            : (req.needsAttention ? Color(deckHex: "F59E0B") : DeckPalette.textSecondary)
+    private func sidebarRow(_ pane: SettingsPane) -> some View {
+        let selected = navigation.selectedPane == pane
+        let hovered = hoveredPane == pane
 
-        return HStack(alignment: .center, spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(
-                        req.status.isGranted
-                            ? Color(deckHex: "10B981").opacity(scheme == .dark ? 0.18 : 0.12)
-                            : (req.needsAttention
-                                ? Color(deckHex: "F59E0B").opacity(scheme == .dark ? 0.20 : 0.13)
-                                : DeckPalette.surface)
-                    )
-                Image(systemName: req.kind.icon)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(iconTint)
+        return Button {
+            withAnimation(.easeInOut(duration: 0.14)) {
+                navigation.selectedPane = pane
             }
-            .frame(width: 34, height: 34)
-            .overlay(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(
-                        req.needsAttention ? Color(deckHex: "F59E0B").opacity(0.32) : DeckPalette.border,
-                        lineWidth: 0.75
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: pane.icon)
+                    .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                    .foregroundStyle(selected ? DeckPalette.accent : DeckPalette.textSecondary)
+                    .frame(width: 20, height: 20, alignment: .center)
+
+                Text(pane.title)
+                    .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
+                    .foregroundStyle(selected ? DeckPalette.textPrimary : DeckPalette.textSecondary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                sidebarTrailingBadge(for: pane)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(
+                        selected
+                            ? (scheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.07))
+                            : (hovered ? (scheme == .dark ? Color.white.opacity(0.05) : Color.black.opacity(0.035)) : Color.clear)
                     )
             )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering in
+            hoveredPane = isHovering ? pane : (hoveredPane == pane ? nil : hoveredPane)
+        }
+    }
 
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(req.kind.title)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(DeckPalette.textPrimary)
-
-                    // Status pill
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(Color(deckHex: badgeHex))
-                            .frame(width: 5.5, height: 5.5)
-                        Text(req.status.badgeTitle)
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(badgeInk)
-                    }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(Color.deckTintFill(hex: badgeHex, scheme: scheme, emphasis: 1.0), in: Capsule())
-
-                    // Contextual usage chip
-                    Text(req.reasonBadge)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(req.needsAttention ? badgeInk : DeckPalette.textTertiary)
-                        .padding(.horizontal, 6.5)
-                        .padding(.vertical, 2)
-                        .background(DeckPalette.surface, in: Capsule())
-                        .overlay(Capsule().strokeBorder(DeckPalette.border, lineWidth: 0.75))
-                }
-
-                Text(req.kind.scopeSummary)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(DeckPalette.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                if req.needsAttention && req.kind.requiresRestartAfterGrant {
-                    Text("勾选授权后需点击下方「重启应用」生效 · \(req.kind.settingsPathHint)")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(Color.deckInk(hex: "F59E0B", scheme: scheme))
+    @ViewBuilder
+    private func sidebarTrailingBadge(for pane: SettingsPane) -> some View {
+        switch pane {
+        case .workspaces:
+            if store.allProjects.count > 0 {
+                Text("\(store.allProjects.count)")
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(DeckPalette.textTertiary)
+            }
+        case .hardware:
+            if store.isHardwareConnected || store.isAmbientHardwareActive {
+                Circle()
+                    .fill(DeckPalette.signalGreen)
+                    .frame(width: 5.5, height: 5.5)
+            } else if store.preferences.nativeKeyboard || store.preferences.nativeAmbient {
+                Circle()
+                    .fill(DeckPalette.signalAmber)
+                    .frame(width: 5.5, height: 5.5)
+            }
+        case .profiles:
+            if !store.preferences.profiles.isEmpty {
+                Text("\(store.preferences.profiles.count)")
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(DeckPalette.textTertiary)
+            }
+        case .permissions:
+            if missingPermissionCount > 0 {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(DeckPalette.signalAmber)
+                        .frame(width: 5.5, height: 5.5)
+                    Text("\(missingPermissionCount)")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(DeckPalette.signalAmber)
                 }
             }
+        default:
+            EmptyView()
+        }
+    }
 
-            Spacer(minLength: 10)
+    private var sidebarSearchResults: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text("搜索结果（\(searchResults.count)）")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(DeckPalette.textTertiary)
+                .padding(.horizontal, 8)
+                .padding(.bottom, 2)
 
-            if req.needsAttention {
-                Button {
-                    permissions.requestOrOpen(req.kind) {
-                        store.preferencesChanged?()
-                    }
-                } label: {
-                    HStack(spacing: 4.5) {
-                        Image(systemName: req.kind == .notifications && req.status == .notDetermined ? "bell.badge" : "arrow.up.forward.app")
-                            .font(.system(size: 10.5, weight: .semibold))
-                        Text(req.primaryActionTitle)
-                    }
+            if searchResults.isEmpty {
+                VStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 16))
+                        .foregroundStyle(DeckPalette.textTertiary)
+                    Text("没有找到匹配的设置")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(DeckPalette.textSecondary)
+                    Button("清空搜索") { navigation.searchQuery = "" }
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(DeckPalette.accent)
+                        .buttonStyle(.plain)
                 }
-                .buttonStyle(DeckProminentButtonStyle(tint: DeckPalette.accent, compact: true))
-                .help(req.kind.settingsPathHint)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 24)
             } else {
-                Button {
-                    permissions.requestOrOpen(req.kind) {
-                        store.preferencesChanged?()
+                ForEach(searchResults) { entry in
+                    Button {
+                        navigation.navigate(to: entry.pane, highlight: entry.id)
+                    } label: {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: entry.pane.icon)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(DeckPalette.textSecondary)
+                                .frame(width: 18, height: 18)
+                                .padding(.top, 1)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(entry.title)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(DeckPalette.textPrimary)
+                                    .lineLimit(1)
+                                Text(entry.pane.title)
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(DeckPalette.textTertiary)
+                                Text(entry.subtitle)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(DeckPalette.textSecondary)
+                                    .lineLimit(2)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 7)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                                .fill(navigation.selectedPane == entry.pane && navigation.highlightedEntryID == entry.id
+                                      ? DeckPalette.accentSoft
+                                      : (scheme == .dark ? Color.white.opacity(0.05) : Color.white.opacity(0.6)))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                                .strokeBorder(DeckPalette.border, lineWidth: 0.75)
+                        )
                     }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.bottom, 12)
+    }
+
+    // MARK: - Detail Column
+
+    private var detailColumn: some View {
+        ZStack(alignment: .bottom) {
+            VStack(spacing: 0) {
+                detailHeader
+                StudioDivider()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 13) {
+                        paneContent
+                    }
+                    .padding(18)
+                }
+            }
+            .background(DeckPalette.canvas)
+
+            if let notice = navigation.inlineNotice {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Color(deckHex: "22C55E"))
+                    Text(notice)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(DeckPalette.textPrimary)
+                    Spacer(minLength: 4)
+                    Button { navigation.inlineNotice = nil } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(DeckPalette.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8.5)
+                .background(DeckPalette.surfaceElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(DeckPalette.borderStrong, lineWidth: 1))
+                .shadow(color: Color.black.opacity(0.14), radius: 8, x: 0, y: 3)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 14)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.25, dampingFraction: 0.85), value: navigation.inlineNotice)
+    }
+
+    private var detailHeader: some View {
+        let pane = navigation.selectedPane
+
+        return HStack(spacing: 11) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(DeckPalette.surfaceRecessed)
+                Image(systemName: pane.icon)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(DeckPalette.textPrimary)
+            }
+            .frame(width: 30, height: 30)
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.75))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(pane.title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(DeckPalette.textPrimary)
+                Text(pane.subtitle)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(DeckPalette.textSecondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            detailHeaderTrailing
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 16)
+        .padding(.bottom, 13)
+        .background(DeckPalette.chrome)
+    }
+
+    @ViewBuilder
+    private var detailHeaderTrailing: some View {
+        switch navigation.selectedPane {
+        case .workspaces:
+            Text("\(store.allProjects.count) 个监控中")
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .foregroundStyle(DeckPalette.textSecondary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(DeckPalette.surfaceRecessed, in: Capsule())
+                .overlay(Capsule().strokeBorder(DeckPalette.border, lineWidth: 0.75))
+
+        case .hardware:
+            HStack(spacing: 6) {
+                hardwareBadge(
+                    store.isHardwareConnected ? "键盘已连接" : (store.preferences.nativeKeyboard ? "键盘未连接" : "键盘未启用"),
+                    enabled: store.preferences.nativeKeyboard,
+                    active: store.isHardwareConnected,
+                    help: "MADE90 Codex 键盘接口（0xFF00）"
+                )
+                hardwareBadge(
+                    store.isAmbientHardwareActive ? "光幕已接管" : (store.preferences.nativeAmbient ? "光幕待连接" : "光幕未启用"),
+                    enabled: store.preferences.nativeAmbient,
+                    active: store.isAmbientHardwareActive,
+                    help: "MADE90 顶部 201 颗氛围光幕（0xFF60）"
+                )
+            }
+
+        case .permissions:
+            HStack(spacing: 8) {
+                QuietStatusLabel(
+                    title: missingPermissionCount > 0 ? "待授权 \(missingPermissionCount) 项" : "已就绪 · \(permissions.snapshot.grantedCount)/\(permissions.snapshot.totalCount)",
+                    dotColor: missingPermissionCount > 0 ? DeckPalette.signalAmber : DeckPalette.signalGreen,
+                    textColor: missingPermissionCount > 0 ? DeckPalette.signalAmber : DeckPalette.textSecondary
+                )
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(DeckPalette.surfaceRecessed, in: Capsule())
+                .overlay(Capsule().strokeBorder(DeckPalette.border, lineWidth: 0.75))
+
+                Button {
+                    permissions.refresh()
+                    store.preferencesChanged?()
+                    navigation.showNotice("已重新检测系统权限状态")
                 } label: {
-                    HStack(spacing: 4.5) {
-                        Image(systemName: req.status.isGranted ? "gearshape" : "arrow.up.forward.app")
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.clockwise")
                             .font(.system(size: 10.5, weight: .medium))
-                        Text(req.primaryActionTitle)
+                        Text("重新检测")
                     }
                 }
                 .buttonStyle(DeckSecondaryButtonStyle(compact: true))
-                .help(req.kind.settingsPathHint)
             }
+
+        default:
+            EmptyView()
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(
-                    req.needsAttention
-                        ? Color.deckTintFill(hex: "F59E0B", scheme: scheme, emphasis: 0.55)
-                        : DeckPalette.surfaceRecessed.opacity(0.62)
-                )
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(
-                    req.needsAttention ? Color(deckHex: "F59E0B").opacity(0.36) : DeckPalette.border,
-                    lineWidth: req.needsAttention ? 1 : 0.75
-                )
-        )
     }
 
-    // MARK: - 1. T3 Projects
+    @ViewBuilder
+    private var paneContent: some View {
+        switch navigation.selectedPane {
+        case .general:
+            generalPane
+        case .workspaces:
+            workspacesPane
+        case .hardware:
+            hardwarePane
+        case .automation:
+            automationPane
+        case .profiles:
+            profilesPane
+        case .permissions:
+            permissionsPane
+        }
+    }
 
-    private var projectsSection: some View {
-        StudioSectionCard(
-            "T3 项目与工作区",
-            subtitle: "AgentDeck 仅以只读方式监控这些项目目录，不修改 T3 注册表。",
-            icon: "folder.badge.gearshape",
-            trailing: {
-                Text("\(store.allProjects.count) 个监控中")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(DeckPalette.accent)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(DeckPalette.accentSoft, in: Capsule())
+    private func highlightGlow(_ entryIDs: [String]) -> Color {
+        guard let active = navigation.highlightedEntryID, entryIDs.contains(active) else { return .clear }
+        return DeckPalette.accent.opacity(0.65)
+    }
+
+    // MARK: - Pane 1: General & Menu Bar
+
+    private var generalPane: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            StudioSectionCard(
+                "外观主题",
+                icon: "paintbrush.fill"
+            ) {
+                HStack(spacing: 10) {
+                    ForEach(DeckAppearance.allCases) { mode in
+                        appearanceOptionCard(mode)
+                    }
+                }
             }
-        ) {
-            VStack(alignment: .leading, spacing: 12) {
-                StudioToggleRow(
-                    title: "监听全局 T3 工程（自动发现本机全部 T3 项目）",
-                    subtitle: store.preferences.watchAllT3Projects
-                        ? "已开启自动发现，T3 新建工程后自动生效，无需逐个添加。"
-                        : "已关闭自动发现，仅监听下方手动添加的目录。",
-                    isOn: Binding(
-                        get: { store.preferences.watchAllT3Projects },
-                        set: { value in store.edit(.watchAllT3Projects(value)) }
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(highlightGlow(["appearance"]), lineWidth: 2)
+            )
+
+            StudioSectionCard(
+                "菜单栏样式",
+                icon: "menubar.rectangle"
+            ) {
+                HStack(alignment: .top, spacing: 10) {
+                    ForEach(MenuBarDisplayStyle.allCases) { style in
+                        menuBarStyleCard(style)
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(highlightGlow(["menubar-style"]), lineWidth: 2)
+            )
+
+            StudioSectionCard(
+                "启动行为",
+                icon: "power.circle.fill"
+            ) {
+                VStack(alignment: .leading, spacing: 11) {
+                    StudioToggleRow(
+                        title: "启动时打开主控制台",
+                        subtitle: store.preferences.openWindowOnLaunch
+                            ? "关闭窗口后继续驻留于顶部菜单栏"
+                            : "仅静默驻留于顶部菜单栏，点击图标呼出浮窗",
+                        isOn: Binding(
+                            get: { store.preferences.openWindowOnLaunch },
+                            set: { value in
+                                if store.edit(.openWindowOnLaunch(value)) {
+                                    navigation.showNotice(value ? "已设为启动时打开主控制台" : "已设为静默驻留菜单栏")
+                                }
+                            }
+                        )
                     )
+
+                    StudioDivider()
+
+                    StudioToggleRow(
+                        title: "登录时自动启动",
+                        subtitle: loginManager.requiresApproval
+                            ? "请在「系统设置 → 通用 → 登录项」中允许 AgentDeck"
+                            : "开机登录后自动在后台启动 AgentDeck",
+                        isOn: Binding(
+                            get: { loginManager.isEnabled },
+                            set: { value in loginManager.setEnabled(value) }
+                        )
+                    )
+
+                    if let note = loginManager.statusNote {
+                        HStack(spacing: 8) {
+                            Image(systemName: "info.circle.fill")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(DeckPalette.accent)
+                            Text(note)
+                                .font(.system(size: 11))
+                                .foregroundStyle(DeckPalette.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 4)
+                            if loginManager.requiresApproval {
+                                Button("打开登录项") { loginManager.openLoginItemsSettings() }
+                                    .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                            }
+                        }
+                        .padding(10)
+                        .background(DeckPalette.surfaceRecessed, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    }
+                }
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(highlightGlow(["launch-window", "login-item"]), lineWidth: 2)
+            )
+        }
+    }
+
+    private func appearanceOptionCard(_ mode: DeckAppearance) -> some View {
+        let selected = appearance == mode
+        return Button {
+            appearanceRaw = mode.rawValue
+        } label: {
+            VStack(alignment: .leading, spacing: 7) {
+                ZStack {
+                    switch mode {
+                    case .light:
+                        appearanceThumbnail(dark: false)
+                    case .dark:
+                        appearanceThumbnail(dark: true)
+                    case .system:
+                        GeometryReader { geo in
+                            HStack(spacing: 0) {
+                                appearanceThumbnail(dark: false)
+                                    .frame(width: geo.size.width * 0.5)
+                                    .clipped()
+                                appearanceThumbnail(dark: true)
+                                    .frame(width: geo.size.width * 0.5)
+                                    .clipped()
+                            }
+                        }
+                    }
+                }
+                .frame(height: 44)
+                .clipShape(RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                        .strokeBorder(selected ? DeckPalette.accent : DeckPalette.borderStrong, lineWidth: selected ? 1.5 : 0.8)
                 )
 
-                // Discovered project chips preview when auto-watch is on
-                if store.preferences.watchAllT3Projects && !store.discoveredProjects.isEmpty {
-                    HStack(spacing: 6) {
-                        Text("自动发现")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(DeckPalette.textTertiary)
+                HStack(spacing: 5) {
+                    Image(systemName: mode.icon)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(selected ? DeckPalette.accent : DeckPalette.textSecondary)
+                    Text(mode.title)
+                        .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                        .foregroundStyle(DeckPalette.textPrimary)
+                    Spacer()
+                    if selected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(DeckPalette.accent)
+                    }
+                }
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: 10.5, style: .continuous)
+                    .fill(selected ? DeckPalette.surfaceElevated : DeckPalette.surfaceRecessed.opacity(0.65))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10.5, style: .continuous)
+                    .strokeBorder(selected ? DeckPalette.accent : DeckPalette.border, lineWidth: selected ? 1.5 : 0.8)
+            )
+        }
+        .buttonStyle(TactilePadStyle(scale: 0.98))
+    }
+
+    private func appearanceThumbnail(dark: Bool) -> some View {
+        ZStack(alignment: .topLeading) {
+            Color(dark ? NSColor(srgbRed: 0.13, green: 0.13, blue: 0.145, alpha: 1) : NSColor(srgbRed: 0.95, green: 0.95, blue: 0.96, alpha: 1))
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 3) {
+                    Circle().fill(dark ? Color.white.opacity(0.24) : Color.black.opacity(0.18)).frame(width: 4, height: 4)
+                    Circle().fill(dark ? Color.white.opacity(0.24) : Color.black.opacity(0.18)).frame(width: 4, height: 4)
+                    Circle().fill(dark ? Color.white.opacity(0.24) : Color.black.opacity(0.18)).frame(width: 4, height: 4)
+                    Spacer()
+                }
+                HStack(spacing: 4) {
+                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                        .fill(dark ? Color.white.opacity(0.10) : Color.white)
+                        .frame(height: 18)
+                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                        .fill(dark ? Color.white.opacity(0.16) : Color.black.opacity(0.08))
+                        .frame(height: 18)
+                }
+            }
+            .padding(6)
+        }
+    }
+
+    private func menuBarStyleCard(_ style: MenuBarDisplayStyle) -> some View {
+        let selected = store.preferences.menuBarStyle == style
+        let previewCount = store.errorCount > 0 ? store.errorCount : (store.pendingCount > 0 ? store.pendingCount : max(1, store.runningCount))
+        let previewDotHex = store.errorCount > 0 ? "FF3B30" : (store.pendingCount > 0 ? "FF9F0A" : "0A84FF")
+
+        return Button {
+            _ = store.edit(.menuBarStyle(style))
+        } label: {
+            VStack(alignment: .leading, spacing: 7) {
+                // Realistic mini macOS Menu Bar slice preview
+                HStack(spacing: 6) {
+                    Spacer(minLength: 2)
+                    HStack(spacing: 3) {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: style == .iconOnly ? "command.square" : "command.square.fill")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(DeckPalette.textPrimary)
+                            if style != .iconOnly {
+                                Circle()
+                                    .fill(Color(deckHex: previewDotHex))
+                                    .frame(width: 4.8, height: 4.8)
+                                    .offset(x: 2, y: -1.5)
+                            }
+                        }
+                        if style == .smartCount {
+                            Text("\(previewCount)")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(DeckPalette.textPrimary)
+                        }
+                    }
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 3)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(DeckPalette.surface)
+                    )
+                    .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(DeckPalette.borderStrong, lineWidth: 0.7))
+
+                    Image(systemName: "wifi")
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(DeckPalette.textTertiary.opacity(0.75))
+                    Text("19:42")
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(DeckPalette.textTertiary.opacity(0.75))
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(scheme == .dark ? Color.black.opacity(0.35) : Color.black.opacity(0.055))
+                )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        Text(style.title)
+                            .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                            .foregroundStyle(DeckPalette.textPrimary)
+                        Spacer()
+                        if selected {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(DeckPalette.accent)
+                        }
+                    }
+                    Text(style.subtitle)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(DeckPalette.textSecondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(8.5)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(
+                RoundedRectangle(cornerRadius: 10.5, style: .continuous)
+                    .fill(selected ? DeckPalette.surfaceElevated : DeckPalette.surfaceRecessed.opacity(0.65))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10.5, style: .continuous)
+                    .strokeBorder(selected ? DeckPalette.accent : DeckPalette.border, lineWidth: selected ? 1.5 : 0.8)
+            )
+        }
+        .buttonStyle(TactilePadStyle(scale: 0.98))
+    }
+
+    // MARK: - Pane 2: Workspaces & Slot Binding
+
+    private var workspacesPane: some View {
+        let shouldShowManualEntry = !store.preferences.watchAllT3Projects
+            || !store.preferences.projects.isEmpty
+            || showManualProjectInput
+            || navigation.highlightedEntryID == "manual-projects"
+
+        return VStack(alignment: .leading, spacing: 14) {
+            StudioSectionCard(
+                "工程目录监控",
+                subtitle: "仅以只读方式监控本地 T3 工程。",
+                icon: "folder.badge.gearshape"
+            ) {
+                VStack(alignment: .leading, spacing: 11) {
+                    StudioToggleRow(
+                        title: "自动发现全部 T3 项目",
+                        subtitle: store.preferences.watchAllT3Projects
+                            ? "新建工程自动生效，无需逐个添加"
+                            : "仅监听下方手动添加的项目目录",
+                        isOn: Binding(
+                            get: { store.preferences.watchAllT3Projects },
+                            set: { value in store.edit(.watchAllT3Projects(value)) }
+                        )
+                    )
+
+                    if store.preferences.watchAllT3Projects && !store.discoveredProjects.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 6) {
                                 ForEach(store.discoveredProjects) { project in
                                     HStack(spacing: 4) {
-                                        Image(systemName: "folder.fill")
+                                        Image(systemName: "folder")
                                             .font(.system(size: 9.5))
-                                            .foregroundStyle(DeckPalette.accent)
+                                            .foregroundStyle(DeckPalette.textTertiary)
                                         Text(project.name)
                                             .font(.system(size: 11, weight: .medium))
                                             .foregroundStyle(DeckPalette.textPrimary)
@@ -547,117 +1086,151 @@ struct SettingsView: View {
                             }
                         }
                     }
-                }
 
-                // Manually added projects list
-                if !store.preferences.projects.isEmpty {
-                    StudioDivider()
-                    VStack(spacing: 6) {
-                        ForEach(store.preferences.projects) { project in
-                            HStack(spacing: 10) {
-                                Image(systemName: "folder.fill")
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(DeckPalette.accent)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(project.name)
-                                        .font(.system(size: 12.5, weight: .semibold))
-                                        .foregroundStyle(DeckPalette.textPrimary)
-                                    Text(project.path)
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundStyle(DeckPalette.textTertiary)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
+                    if !store.preferences.projects.isEmpty {
+                        StudioDivider()
+                        VStack(spacing: 6) {
+                            ForEach(store.preferences.projects) { project in
+                                HStack(spacing: 10) {
+                                    Image(systemName: "folder")
+                                        .font(.system(size: 12.5))
+                                        .foregroundStyle(DeckPalette.textSecondary)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(project.name)
+                                            .font(.system(size: 12.5, weight: .semibold))
+                                            .foregroundStyle(DeckPalette.textPrimary)
+                                        Text(project.path)
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .foregroundStyle(DeckPalette.textTertiary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                    Spacer()
+                                    Button {
+                                        store.removeProject(project.id)
+                                        navigation.showNotice("已移除监控目录「\(project.name)」")
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.system(size: 11))
+                                    }
+                                    .buttonStyle(DeckSecondaryButtonStyle(compact: true, destructive: true))
+                                    .help("仅从 AgentDeck 移除")
                                 }
-                                Spacer()
-                                Button {
-                                    store.removeProject(project.id)
-                                } label: {
-                                    Image(systemName: "trash")
-                                        .font(.system(size: 11))
-                                }
-                                .buttonStyle(DeckSecondaryButtonStyle(compact: true, destructive: true))
-                                .help("仅从 AgentDeck 移除")
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 8)
+                                .background(DeckPalette.surfaceRecessed.opacity(0.65), in: RoundedRectangle(cornerRadius: 9.5, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 9.5, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.75))
                             }
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 8)
-                            .background(DeckPalette.surfaceRecessed.opacity(0.65), in: RoundedRectangle(cornerRadius: 9.5, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 9.5, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.75))
                         }
                     }
-                }
 
-                // Add extra project path bar
-                HStack(spacing: 8) {
-                    HStack(spacing: 7) {
-                        Image(systemName: "folder.badge.plus")
-                            .font(.system(size: 12))
-                            .foregroundStyle(DeckPalette.textTertiary)
-                        TextField("手动添加额外项目路径（可选）", text: $ui.projectPath)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 12.5))
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7.5)
-                    .background(DeckPalette.inputWell, in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 8.5, style: .continuous).strokeBorder(DeckPalette.borderStrong, lineWidth: 1))
+                    if shouldShowManualEntry {
+                        HStack(spacing: 8) {
+                            HStack(spacing: 7) {
+                                Image(systemName: "folder.badge.plus")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(DeckPalette.textTertiary)
+                                TextField("输入项目目录路径…", text: $ui.projectPath)
+                                    .textFieldStyle(.plain)
+                                    .font(.system(size: 12.5))
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7.5)
+                            .background(DeckPalette.inputWell, in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 8.5, style: .continuous).strokeBorder(DeckPalette.borderStrong, lineWidth: 1))
 
-                    Button("添加") {
-                        if store.addProject(projectPath) { projectPath = "" }
-                    }
-                    .buttonStyle(DeckProminentButtonStyle(compact: true))
-                    .disabled(projectPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            Button("添加") {
+                                if store.addProject(projectPath) {
+                                    projectPath = ""
+                                    navigation.showNotice("已添加项目目录")
+                                }
+                            }
+                            .buttonStyle(DeckProminentButtonStyle(compact: true))
+                            .disabled(projectPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-                    Button("选择文件夹…") {
-                        let panel = NSOpenPanel()
-                        panel.canChooseFiles = false
-                        panel.canChooseDirectories = true
-                        panel.allowsMultipleSelection = false
-                        if panel.runModal() == .OK, let url = panel.url {
-                            store.addProject(url.path)
+                            Button("选择文件夹…") {
+                                let panel = NSOpenPanel()
+                                panel.canChooseFiles = false
+                                panel.canChooseDirectories = true
+                                panel.allowsMultipleSelection = false
+                                if panel.runModal() == .OK, let url = panel.url {
+                                    if store.addProject(url.path) {
+                                        navigation.showNotice("已添加「\(url.lastPathComponent)」")
+                                    }
+                                }
+                            }
+                            .buttonStyle(DeckSecondaryButtonStyle(compact: true))
                         }
+                    } else {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                showManualProjectInput = true
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                Text("手动添加额外目录…")
+                                    .font(.system(size: 11.5, weight: .medium))
+                            }
+                            .foregroundStyle(DeckPalette.textSecondary)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.top, 2)
                     }
-                    .buttonStyle(DeckSecondaryButtonStyle(compact: true))
                 }
             }
-        }
-    }
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(highlightGlow(["watch-all-t3", "manual-projects"]), lineWidth: 2)
+            )
 
-    // MARK: - 2. Visual 3x2 Slot Binding Grid
-
-    private var slotBindingSection: some View {
-        StudioSectionCard(
-            "槽位 A1–A6 工程绑定",
-            subtitle: "未绑定时按下直接触发 T3 的 ⌘1–6 快捷键；绑定后按下对应键直达该工程最新会话或新建。",
-            icon: "square.grid.3x2.fill"
-        ) {
-            VStack(alignment: .leading, spacing: 12) {
-                StudioToggleRow(
-                    title: "槽位实时排序（与 T3 左侧活跃列表同步）",
-                    subtitle: "控制面板卡片与 A1–A6 键位状态灯按 T3 活跃顺序实时同步。",
-                    isOn: Binding(
-                        get: { store.preferences.liveSlotOrder },
-                        set: { value in store.edit(.liveSlotOrder(value)) }
+            StudioSectionCard(
+                "槽位 A1–A6 绑定",
+                subtitle: "未绑定时触发 T3 ⌘1–6；绑定后直达该工程最新会话。",
+                icon: "square.grid.3x2.fill",
+                trailing: {
+                    if !store.preferences.slotProjects.isEmpty {
+                        Button("重置全部") {
+                            confirmResetBindings = true
+                        }
+                        .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                    }
+                }
+            ) {
+                VStack(alignment: .leading, spacing: 11) {
+                    StudioToggleRow(
+                        title: "与 T3 活跃列表实时同步顺序",
+                        isOn: Binding(
+                            get: { store.preferences.liveSlotOrder },
+                            set: { value in store.edit(.liveSlotOrder(value)) }
+                        )
                     )
-                )
 
-                StudioDivider()
+                    StudioDivider()
 
-                LazyVGrid(columns: slotGridColumns, spacing: 10) {
-                    ForEach(0..<SessionBoard.size, id: \.self) { index in
-                        slotBinderTile(index)
+                    LazyVGrid(columns: slotGridColumns, spacing: 10) {
+                        ForEach(0..<SessionBoard.size, id: \.self) { index in
+                            slotBinderTile(index)
+                        }
                     }
                 }
             }
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(highlightGlow(["live-slot-order", "slot-bindings"]), lineWidth: 2)
+            )
         }
     }
 
     private func slotBinderTile(_ index: Int) -> some View {
         let bound = store.preferences.slotProject(at: index)
-        return VStack(alignment: .leading, spacing: 8) {
+        let occupant = store.page == 0 ? store.slots[index] : nil
+        return VStack(alignment: .leading, spacing: 7) {
             HStack {
-                KeycapBadge(text: "A\(index + 1)", highlighted: bound != nil, fontSize: 10.5)
+                KeycapBadge(text: "A\(index + 1)", highlighted: bound != nil, fontSize: 10)
                 Spacer()
-                Text(bound != nil ? "已固定工程" : "自动匹配")
+                Text(bound != nil ? "固定工程" : "默认 ⌘\(index + 1)")
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(bound != nil ? DeckPalette.accent : DeckPalette.textTertiary)
             }
@@ -685,177 +1258,223 @@ struct SettingsView: View {
                     }
                 }
             } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: bound != nil ? "folder.fill" : "sparkles")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(bound != nil ? DeckPalette.accent : DeckPalette.textTertiary)
-                    Text(bound?.name ?? "默认 ⌘\(index + 1)")
-                        .font(.system(size: 12, weight: bound != nil ? .semibold : .medium))
+                HStack(spacing: 5) {
+                    if bound != nil {
+                        Image(systemName: "folder.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(DeckPalette.accent)
+                    }
+                    Text(bound?.name ?? "自动匹配")
+                        .font(.system(size: 11.5, weight: bound != nil ? .semibold : .medium))
                         .foregroundStyle(bound != nil ? DeckPalette.textPrimary : DeckPalette.textSecondary)
                         .lineLimit(1)
-                    Spacer(minLength: 4)
+                    Spacer(minLength: 2)
                     Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(.system(size: 8.5, weight: .semibold))
                         .foregroundStyle(DeckPalette.textTertiary)
                 }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6.5)
-                .background(DeckPalette.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(DeckPalette.borderStrong, lineWidth: 0.9))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(DeckPalette.surface, in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 7.5, style: .continuous).strokeBorder(DeckPalette.borderStrong, lineWidth: 0.8))
             }
             .menuStyle(.button)
             .buttonStyle(.plain)
             .menuIndicator(.hidden)
+
+            if let occupant {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(Color(deckHex: store.frame.slots[index].color))
+                        .frame(width: 5, height: 5)
+                    Text(occupant.thread.title)
+                        .font(.system(size: 10))
+                        .foregroundStyle(DeckPalette.textTertiary)
+                        .lineLimit(1)
+                }
+            } else {
+                Text("当前空闲")
+                    .font(.system(size: 10))
+                    .foregroundStyle(DeckPalette.textTertiary.opacity(0.7))
+            }
         }
-        .padding(11)
+        .padding(10)
         .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(bound != nil ? DeckPalette.accentSoft.opacity(scheme == .dark ? 0.5 : 0.45) : DeckPalette.surfaceRecessed.opacity(0.62))
+            RoundedRectangle(cornerRadius: 10.5, style: .continuous)
+                .fill(bound != nil ? DeckPalette.surfaceElevated : DeckPalette.surfaceRecessed.opacity(0.62))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(bound != nil ? DeckPalette.accent.opacity(0.42) : DeckPalette.border, lineWidth: 1)
+            RoundedRectangle(cornerRadius: 10.5, style: .continuous)
+                .strokeBorder(bound != nil ? DeckPalette.accent.opacity(0.65) : DeckPalette.border, lineWidth: bound != nil ? 1.25 : 0.8)
         )
     }
 
-    // MARK: - 3. MADE90 Hardware Integration
+    // MARK: - Pane 3: MADE90 Hardware
 
-    private var hardwareSection: some View {
-        StudioSectionCard(
-            "实体 MADE90 硬件接入",
-            subtitle: "原生有线 USB Codex 协议（0xFF00）与顶部 201 颗氛围光幕（0xFF60）",
-            icon: "keyboard.fill",
-            accent: Color(deckHex: "8B5CF6"),
-            trailing: {
-                HStack(spacing: 6) {
-                    hardwareBadge("0xFF00", enabled: store.preferences.nativeKeyboard)
-                    hardwareBadge("0xFF60", enabled: store.preferences.nativeAmbient)
-                }
-            }
-        ) {
-            VStack(alignment: .leading, spacing: 12) {
-                StudioToggleRow(
-                    title: "启用 MADE90 原生键盘接入（0xFF00）",
-                    subtitle: store.hardwareMessage,
-                    isOn: Binding(
-                        get: { store.preferences.nativeKeyboard },
-                        set: { value in store.edit(.nativeKeyboard(value)) }
+    private var hardwarePane: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            StudioSectionCard(
+                "MADE90 键盘",
+                subtitle: "USB 直连 A1–A6 按键与六键状态灯。",
+                icon: "keyboard.fill"
+            ) {
+                VStack(alignment: .leading, spacing: 11) {
+                    StudioToggleRow(
+                        title: "启用原生键盘接入",
+                        subtitle: store.hardwareMessage,
+                        isOn: Binding(
+                            get: { store.preferences.nativeKeyboard },
+                            set: { value in store.edit(.nativeKeyboard(value)) }
+                        )
                     )
-                )
 
-                StudioToggleRow(
-                    title: "将 ACT06–ACT12 功能键映射到命令 1–7（仅准备草稿）",
-                    subtitle: "触发后弹出确认弹窗，不会未经确认直接发送。",
-                    isOn: Binding(
-                        get: { store.preferences.nativeCommands },
-                        set: { value in store.edit(.nativeCommands(value)) }
-                    ),
-                    disabled: !store.preferences.nativeKeyboard
-                )
-
-                StudioDivider()
-
-                StudioToggleRow(
-                    title: "启用顶部 201 颗氛围灯控制（0xFF60）",
-                    subtitle: store.ambientMessage,
-                    isOn: Binding(
-                        get: { store.preferences.nativeAmbient },
-                        set: { value in store.edit(.nativeAmbient(value)) }
-                    )
-                )
-
-                // Quick-jump Studio Banner to Lighting Tab
-                HStack(spacing: 12) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(DeckPalette.hardwareStage)
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Color(deckHex: "58A7FF"))
-                    }
-                    .frame(width: 34, height: 34)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("光幕颜色、动效优先级与 6 键配色")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(DeckPalette.textPrimary)
-                        Text("在「灯光」工作室实时预览 201 颗光幕动效并微调缓动过渡。")
-                            .font(.system(size: 11))
-                            .foregroundStyle(DeckPalette.textSecondary)
-                    }
-                    Spacer()
-                    Button {
-                        openLighting()
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text("打开灯光工作室")
-                            Image(systemName: "arrow.right")
-                                .font(.system(size: 10.5, weight: .bold))
+                    if store.preferences.nativeKeyboard && !permissions.snapshot.inputMonitoring.isGranted {
+                        HStack(spacing: 8) {
+                            Image(systemName: "keyboard.badge.eye")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(DeckPalette.signalAmber)
+                            Text("需要「输入监控」权限，授权后重启生效。")
+                                .font(.system(size: 11))
+                                .foregroundStyle(DeckPalette.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 4)
+                            Button("前往授权") {
+                                navigation.navigate(to: .permissions, highlight: "perm-input")
+                            }
+                            .buttonStyle(DeckSecondaryButtonStyle(compact: true))
                         }
+                        .padding(10)
+                        .background(DeckPalette.surfaceRecessed, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.75))
                     }
-                    .buttonStyle(DeckProminentButtonStyle(compact: true))
+
+                    if store.preferences.nativeKeyboard {
+                        StudioDivider()
+
+                        StudioToggleRow(
+                            title: "功能键映射至命令 C1–C7",
+                            subtitle: "ACT06–ACT12 触发确认草稿，不静默发送",
+                            isOn: Binding(
+                                get: { store.preferences.nativeCommands },
+                                set: { value in store.edit(.nativeCommands(value)) }
+                            )
+                        )
+                    }
                 }
-                .padding(11)
-                .background(DeckPalette.surfaceRecessed.opacity(0.68), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 1))
             }
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(highlightGlow(["made90-hid", "made90-commands"]), lineWidth: 2)
+            )
+
+            StudioSectionCard(
+                "顶部 201 颗氛围光幕",
+                subtitle: "关闭或退出时自动交还原厂灯效。",
+                icon: "sparkles"
+            ) {
+                VStack(alignment: .leading, spacing: 11) {
+                    StudioToggleRow(
+                        title: "启用氛围光幕控制",
+                        subtitle: store.ambientMessage,
+                        isOn: Binding(
+                            get: { store.preferences.nativeAmbient },
+                            set: { value in store.edit(.nativeAmbient(value)) }
+                        )
+                    )
+
+                    if store.preferences.nativeAmbient {
+                        AmbientLightBarView(
+                            live: store.ambientLive,
+                            lightingConfig: store.preferences.lighting,
+                            sessions: store.sessions,
+                            followSlot: store.preferences.followSlot,
+                            fallbackHex: store.frame.ambient,
+                            height: 14,
+                            showBezel: true
+                        )
+                    }
+
+                    StudioDivider()
+
+                    HStack(spacing: 8) {
+                        Text("灯效配色、优先级与离线调试")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(DeckPalette.textSecondary)
+                        Spacer(minLength: 6)
+                        Button("模拟器") { openSimulator() }
+                            .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                        Button {
+                            openLighting()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text("灯光工作室")
+                                Image(systemName: "arrow.right")
+                                    .font(.system(size: 10, weight: .bold))
+                            }
+                        }
+                        .buttonStyle(DeckProminentButtonStyle(compact: true))
+                    }
+                }
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(highlightGlow(["made90-ambient"]), lineWidth: 2)
+            )
         }
     }
 
-    private func hardwareBadge(_ code: String, enabled: Bool) -> some View {
-        HStack(spacing: 4) {
+    private func hardwareBadge(_ label: String, enabled: Bool, active: Bool, help: String) -> some View {
+        let dotColor: Color = active ? DeckPalette.signalGreen : (enabled ? DeckPalette.signalAmber : DeckPalette.textTertiary.opacity(0.45))
+        return HStack(spacing: 4.5) {
             Circle()
-                .fill(enabled ? Color(deckHex: "22C55E") : DeckPalette.textTertiary.opacity(0.45))
-                .frame(width: 6, height: 6)
-            Text(code)
-                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .fill(dotColor)
+                .frame(width: 5.5, height: 5.5)
+            Text(label)
+                .font(.system(size: 10.5, weight: .medium))
                 .foregroundStyle(enabled ? DeckPalette.textPrimary : DeckPalette.textTertiary)
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 8.5)
         .padding(.vertical, 3.5)
         .background(DeckPalette.surfaceRecessed, in: Capsule())
         .overlay(Capsule().strokeBorder(DeckPalette.border, lineWidth: 0.75))
+        .help(help)
     }
 
-    // MARK: - 4. Sync, Hotkeys & Notifications
+    // MARK: - Pane 4: Automation (Sync, Hotkeys & Notifications)
 
-    private var syncAndHotkeysSection: some View {
-        StudioSectionCard(
-            "同步频率、全局快捷键与通知",
-            subtitle: "配置后台轮询节奏、系统级热键和状态变更通知。",
-            icon: "bolt.horizontal.circle.fill",
-            accent: Color(deckHex: "F59E0B")
-        ) {
-            VStack(alignment: .leading, spacing: 12) {
-                // Refresh interval pill row
+    private var automationPane: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            StudioSectionCard(
+                "后台同步",
+                icon: "arrow.triangle.2.circlepath.circle.fill"
+            ) {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("T3 轮询刷新间隔")
+                        Text("轮询间隔")
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(DeckPalette.textPrimary)
-                        Text("间隔越短状态越实时，同时略微增加本地 CLI 调用频次。")
+                        Text("空闲时采用本地变更缓存，低 CPU 占用")
                             .font(.system(size: 11.5))
                             .foregroundStyle(DeckPalette.textSecondary)
                     }
                     Spacer()
-                    HStack(spacing: 4) {
+                    HStack(spacing: 3) {
                         ForEach(DeckPreferences.refreshIntervals, id: \.self) { interval in
                             let active = store.preferences.refreshSeconds == interval
                             Button {
-                                store.edit(.refreshInterval(interval))
+                                if store.edit(.refreshInterval(interval)) {
+                                    navigation.showNotice("轮询间隔已更新为 \(Int(interval)) 秒")
+                                }
                             } label: {
                                 Text("\(Int(interval))s")
-                                    .font(.system(size: 11.5, weight: active ? .bold : .medium, design: .monospaced))
-                                    .foregroundStyle(active ? DeckPalette.accent : DeckPalette.textSecondary)
-                                    .frame(width: 42, height: 26)
+                                    .font(.system(size: 11.5, weight: active ? .semibold : .medium, design: .monospaced))
+                                    .foregroundStyle(active ? DeckPalette.textPrimary : DeckPalette.textSecondary)
+                                    .frame(width: 44, height: 26)
                                     .background(
-                                        active ? DeckPalette.accentSoft : Color.clear,
+                                        active ? DeckPalette.surfaceElevated : Color.clear,
                                         in: RoundedRectangle(cornerRadius: 6.5, style: .continuous)
                                     )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                                            .strokeBorder(active ? DeckPalette.accent.opacity(0.45) : .clear, lineWidth: 1)
-                                    )
+                                    .shadow(color: active ? Color.black.opacity(scheme == .dark ? 0.25 : 0.08) : .clear, radius: 1.5, x: 0, y: 0.5)
                             }
                             .buttonStyle(.plain)
                         }
@@ -864,64 +1483,115 @@ struct SettingsView: View {
                     .background(DeckPalette.surfaceRecessed, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.75))
                 }
-
-                StudioDivider()
-
-                StudioToggleRow(
-                    title: "启用全局快捷键（统一前缀 ⌃⌥⌘）",
-                    subtitle: store.hotkeyMessage ?? "支持组合键映射的实体键盘可直接使用以下热键；不区分键盘来源。",
-                    isOn: Binding(
-                        get: { store.preferences.globalHotkeys },
-                        set: { value in store.edit(.hotkeys(value)) }
-                    )
-                )
-
-                // Visual Shortcut Cheat-Sheet Strip
-                HStack(spacing: 8) {
-                    shortcutChip(keys: "⌃⌥⌘ 1–6", label: "选择 Agent")
-                    shortcutChip(keys: "⌃⌥⌘ Q–U", label: "命令 1–7")
-                    shortcutChip(keys: "⌃⌥⌘ [ ]", label: "翻页")
-                    shortcutChip(keys: "⌃⌥⌘ 0", label: "刷新")
-                    shortcutChip(keys: "⌃⌥⌘ D", label: "控制台")
-                }
-
-                StudioDivider()
-
-                StudioToggleRow(
-                    title: "任务完成、等待处理或失败时发送系统通知",
-                    subtitle: "锁屏及横幅通知不暴露项目或线程名，保障工作区隐私。",
-                    isOn: Binding(
-                        get: { store.preferences.notifications },
-                        set: { value in store.edit(.notifications(value)) }
-                    )
-                )
             }
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(highlightGlow(["refresh-interval"]), lineWidth: 2)
+            )
+
+            StudioSectionCard(
+                "全局快捷键",
+                icon: "command.square.fill"
+            ) {
+                VStack(alignment: .leading, spacing: 11) {
+                    StudioToggleRow(
+                        title: "启用系统级快捷键（⌃⌥⌘）",
+                        subtitle: store.hotkeyMessage ?? "在任意全屏应用下切换槽位、呼出草稿或控制台",
+                        isOn: Binding(
+                            get: { store.preferences.globalHotkeys },
+                            set: { value in store.edit(.hotkeys(value)) }
+                        )
+                    )
+
+                    if store.preferences.globalHotkeys {
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 7), count: 5), spacing: 7) {
+                            shortcutChip(keys: "⌃⌥⌘ 1–6", label: "选择槽位")
+                            shortcutChip(keys: "⌃⌥⌘ Q–U", label: "命令 1–7")
+                            shortcutChip(keys: "⌃⌥⌘ [ ]", label: "切换翻页")
+                            shortcutChip(keys: "⌃⌥⌘ 0", label: "立即刷新")
+                            shortcutChip(keys: "⌃⌥⌘ D", label: "主控制台")
+                        }
+                    }
+                }
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(highlightGlow(["global-hotkeys"]), lineWidth: 2)
+            )
+
+            StudioSectionCard(
+                "系统通知",
+                icon: "bell.badge.fill",
+                trailing: {
+                    if store.preferences.notifications && permissions.snapshot.notifications.isGranted {
+                        Button("发送测试") {
+                            permissions.sendTestNotification { feedback in
+                                navigation.showNotice(feedback)
+                            }
+                        }
+                        .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                    }
+                }
+            ) {
+                VStack(alignment: .leading, spacing: 10) {
+                    StudioToggleRow(
+                        title: "状态变更时推送通知",
+                        subtitle: "仅在完成、等待审批或失败时提醒，不暴露会话标题",
+                        isOn: Binding(
+                            get: { store.preferences.notifications },
+                            set: { value in store.edit(.notifications(value)) }
+                        )
+                    )
+
+                    if store.preferences.notifications && !permissions.snapshot.notifications.isGranted {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(DeckPalette.signalAmber)
+                            Text("尚未授予通知权限，横幅可能无法弹出。")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(DeckPalette.textSecondary)
+                            Spacer()
+                            Button("前往授权") {
+                                navigation.navigate(to: .permissions, highlight: "perm-notifications")
+                            }
+                            .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                        }
+                        .padding(10)
+                        .background(DeckPalette.surfaceRecessed, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.75))
+                    }
+                }
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(highlightGlow(["notifications"]), lineWidth: 2)
+            )
         }
     }
 
     private func shortcutChip(keys: String, label: String) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            KeycapBadge(text: keys, fontSize: 10.5)
+            KeycapBadge(text: keys, fontSize: 9.5)
             Text(label)
-                .font(.system(size: 11))
+                .font(.system(size: 10.5))
                 .foregroundStyle(DeckPalette.textSecondary)
                 .lineLimit(1)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 7.5)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(DeckPalette.surfaceRecessed.opacity(0.65), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.75))
     }
 
-    // MARK: - 5. Profiles
+    // MARK: - Pane 5: Profiles
 
-    private var profilesSection: some View {
+    private var profilesPane: some View {
         StudioSectionCard(
-            "配置档 Profiles",
-            subtitle: "一键保存并切换当前 7 个快捷命令、状态灯配色以及顶部光幕动效方案。",
-            icon: "tray.full.fill",
-            accent: Color(deckHex: "10B981")
+            "场景配置档",
+            subtitle: "保存当前命令键与光幕方案，可在菜单栏一键切换。",
+            icon: "tray.full.fill"
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
@@ -929,7 +1599,7 @@ struct SettingsView: View {
                         Image(systemName: "bookmark.fill")
                             .font(.system(size: 11.5))
                             .foregroundStyle(DeckPalette.textTertiary)
-                        TextField("输入新配置档名称（如：夜间专注 / Code Review）", text: $ui.profileName)
+                        TextField("输入新配置档名称（如：夜间专注）", text: $ui.profileName)
                             .textFieldStyle(.plain)
                             .font(.system(size: 12.5))
                     }
@@ -938,22 +1608,34 @@ struct SettingsView: View {
                     .background(DeckPalette.inputWell, in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 8.5, style: .continuous).strokeBorder(DeckPalette.borderStrong, lineWidth: 1))
 
-                    Button("保存当前配置") {
-                        if store.edit(.saveProfile(profileName)) { profileName = "" }
+                    Button("保存") {
+                        let name = profileName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if store.edit(.saveProfile(name)) {
+                            profileName = ""
+                            navigation.showNotice("已保存配置档「\(name)」")
+                        }
                     }
                     .buttonStyle(DeckProminentButtonStyle(compact: true))
                     .disabled(profileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
 
                 if store.preferences.profiles.isEmpty {
-                    Text("尚未保存配置档。输入名称后可将当前命令键和灯光方案存为快照。")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(DeckPalette.textTertiary)
-                        .padding(.vertical, 4)
+                    VStack(spacing: 6) {
+                        Image(systemName: "tray")
+                            .font(.system(size: 18))
+                            .foregroundStyle(DeckPalette.textTertiary)
+                        Text("尚未保存配置档")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(DeckPalette.textSecondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 22)
+                    .background(DeckPalette.surfaceRecessed.opacity(0.45), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                 } else {
                     VStack(spacing: 7) {
                         ForEach(store.preferences.profiles) { profile in
                             let cfg = profile.lighting ?? .standard
+                            let isCurrentMatch = matchesActiveConfiguration(profile)
                             HStack(spacing: 10) {
                                 HStack(spacing: 4) {
                                     ForEach([AmbientStateKey.error, .waiting, .running, .idle], id: \.self) { k in
@@ -961,31 +1643,303 @@ struct SettingsView: View {
                                             .frame(width: 9, height: 9)
                                     }
                                 }
-                                Text(profile.name)
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(DeckPalette.textPrimary)
-                                Text("\(profile.commands.count) 命令")
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundStyle(DeckPalette.textTertiary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(profile.name)
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(DeckPalette.textPrimary)
+                                        if isCurrentMatch {
+                                            QuietStatusLabel(title: "当前生效", dotColor: DeckPalette.accent, textColor: DeckPalette.textSecondary)
+                                        }
+                                    }
+                                    Text("\(profile.commands.count) 个命令 · 亮度 \(Int((cfg.brightness * 100).rounded()))%")
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(DeckPalette.textTertiary)
+                                }
                                 Spacer()
-                                Button("应用") { store.edit(.applyProfile(profile.id)) }
-                                    .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                                Button("更新") {
+                                    if store.edit(.updateProfile(profile.id)) {
+                                        navigation.showNotice("已更新「\(profile.name)」")
+                                    }
+                                }
+                                .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                                .help("使用当前配置覆写此快照")
+
+                                Button("应用") {
+                                    if store.edit(.applyProfile(profile.id)) {
+                                        navigation.showNotice("已切换至「\(profile.name)」")
+                                    }
+                                }
+                                .buttonStyle(DeckProminentButtonStyle(compact: true))
+                                .disabled(isCurrentMatch)
+
                                 Button {
-                                    store.edit(.removeProfile(profile.id))
+                                    pendingDeleteProfile = profile
                                 } label: {
                                     Image(systemName: "trash")
                                         .font(.system(size: 11))
                                 }
-                                .buttonStyle(DeckSecondaryButtonStyle(compact: true, destructive: true))
+                                .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                                .help("删除「\(profile.name)」")
                             }
                             .padding(.horizontal, 11)
-                            .padding(.vertical, 8)
-                            .background(DeckPalette.surfaceRecessed.opacity(0.65), in: RoundedRectangle(cornerRadius: 9.5, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 9.5, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.75))
+                            .padding(.vertical, 9)
+                            .background(
+                                DeckPalette.surfaceRecessed.opacity(0.65),
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(isCurrentMatch ? DeckPalette.borderStrong : DeckPalette.border, lineWidth: 0.85)
+                            )
                         }
                     }
                 }
             }
         }
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(highlightGlow(["profiles-save"]), lineWidth: 2)
+        )
+    }
+
+    // MARK: - Pane 6: Permissions & Security
+
+    private var isTroubleshootingExpanded: Bool {
+        troubleshootingExpandedOverride
+            ?? (missingPermissionCount > 0 || !permissions.signingStatus.isStable || navigation.highlightedEntryID == "perm-tcc-reset")
+    }
+
+    private var permissionsPane: some View {
+        // Critical-first ordering: permissions needing attention surface right at the top
+        let sortedRequirements = permissionRequirements.sorted { lhs, rhs in
+            if lhs.needsAttention != rhs.needsAttention {
+                return lhs.needsAttention && !rhs.needsAttention
+            }
+            return false
+        }
+        let highlightRelaunch = sortedRequirements.contains { $0.kind == .inputMonitoring && $0.needsAttention }
+
+        return VStack(alignment: .leading, spacing: 14) {
+            StudioSectionCard(
+                "系统授权",
+                subtitle: "基础 T3 监控与全局快捷键 ⌃⌥⌘ 无需额外权限。",
+                icon: "checkmark.shield.fill"
+            ) {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(sortedRequirements, id: \.kind) { req in
+                        permissionRow(req)
+                    }
+
+                    if let note = permissions.statusNote {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "info.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(DeckPalette.accent)
+                                .padding(.top, 1)
+                            Text(note)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(DeckPalette.textPrimary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 4)
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 8.5)
+                        .background(DeckPalette.surfaceRecessed, in: RoundedRectangle(cornerRadius: 9.5, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9.5, style: .continuous)
+                                .strokeBorder(DeckPalette.borderStrong, lineWidth: 0.85)
+                        )
+                    }
+                }
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(highlightGlow(["perm-accessibility", "perm-input", "perm-notifications"]), lineWidth: 2)
+            )
+
+            // Smart Progressive Troubleshooting Card: auto-expands when issues exist, collapses cleanly when healthy
+            VStack(alignment: .leading, spacing: isTroubleshootingExpanded ? 12 : 0) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        troubleshootingExpandedOverride = !isTroubleshootingExpanded
+                    }
+                } label: {
+                    HStack(spacing: 9) {
+                        Image(systemName: permissions.signingStatus.isStable ? "checkmark.seal" : "exclamationmark.triangle")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(permissions.signingStatus.isStable ? DeckPalette.textSecondary : DeckPalette.signalAmber)
+                            .frame(width: 20, height: 20)
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            Text("签名状态与授权排障")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(DeckPalette.textPrimary)
+                            Text(permissions.signingStatus.isStable ? "已使用稳定签名" : "临时签名 · 重编译后可能需要清理旧授权")
+                                .font(.system(size: 11))
+                                .foregroundStyle(DeckPalette.textSecondary)
+                        }
+                        Spacer()
+                        Image(systemName: isTroubleshootingExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(DeckPalette.textTertiary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if isTroubleshootingExpanded {
+                    StudioDivider()
+                    HStack(spacing: 8) {
+                        Button {
+                            confirmResetTCC = true
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "eraser")
+                                    .font(.system(size: 11, weight: .medium))
+                                Text("清理旧授权缓存")
+                            }
+                        }
+                        .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                        .help("运行 tccutil 清除旧签名残留权限记录")
+
+                        Button {
+                            permissions.revealAppInFinder()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "folder")
+                                    .font(.system(size: 11, weight: .medium))
+                                Text("在访达中定位")
+                            }
+                        }
+                        .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                        .help("在访达中显示 AgentDeck.app")
+
+                        Spacer()
+
+                        Button {
+                            permissions.relaunchApp()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text("安全重启")
+                            }
+                        }
+                        .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                .strokeBorder(highlightRelaunch ? DeckPalette.signalAmber.opacity(0.65) : .clear, lineWidth: 1.2)
+                        )
+                        .help("释放 MADE90 连接并重启应用以生效新权限")
+                    }
+                }
+            }
+            .padding(14)
+            .background(DeckPalette.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(highlightGlow(["perm-tcc-reset"]) == .clear ? DeckPalette.border : highlightGlow(["perm-tcc-reset"]), lineWidth: highlightGlow(["perm-tcc-reset"]) == .clear ? 1 : 2)
+            )
+            .shadow(color: DeckPalette.cardShadow(for: scheme), radius: scheme == .dark ? 8 : 5, x: 0, y: 2)
+        }
+    }
+
+    private func matchesActiveConfiguration(_ profile: DeckProfile) -> Bool {
+        let sameCommands = profile.commands.map { ($0.title, $0.prompt) }.elementsEqual(
+            store.preferences.commands.map { ($0.title, $0.prompt) },
+            by: ==
+        )
+        let savedLighting = (profile.lighting ?? .standard).normalized()
+        return sameCommands
+            && profile.colors == store.preferences.colors
+            && profile.followSlot == store.preferences.followSlot
+            && savedLighting == store.preferences.lighting.normalized()
+    }
+
+    private func permissionRow(_ req: DeckPermissionRequirement) -> some View {
+        let dotColor: Color = req.status.isGranted
+            ? DeckPalette.signalGreen
+            : (req.needsAttention ? DeckPalette.signalAmber : DeckPalette.textTertiary.opacity(0.5))
+        let statusColor: Color = req.needsAttention ? DeckPalette.signalAmber : DeckPalette.textSecondary
+
+        return HStack(alignment: .center, spacing: 11) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                    .fill(DeckPalette.surface)
+                Image(systemName: req.kind.icon)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(req.needsAttention ? DeckPalette.textPrimary : DeckPalette.textSecondary)
+            }
+            .frame(width: 30, height: 30)
+            .overlay(
+                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                    .strokeBorder(DeckPalette.border, lineWidth: 0.75)
+            )
+
+            VStack(alignment: .leading, spacing: 2.5) {
+                HStack(spacing: 8) {
+                    Text(req.kind.title)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(DeckPalette.textPrimary)
+
+                    QuietStatusLabel(title: req.status.badgeTitle, dotColor: dotColor, textColor: statusColor)
+
+                    if req.needsAttention {
+                        Text("· \(req.reasonBadge)")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(DeckPalette.textTertiary)
+                            .lineLimit(1)
+                    }
+                }
+
+                if req.needsAttention {
+                    Text(req.kind.scopeSummary)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(DeckPalette.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if req.kind.requiresRestartAfterGrant {
+                        Text("勾选授权后需点击下方「安全重启」生效")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(DeckPalette.signalAmber)
+                    }
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if req.needsAttention {
+                Button {
+                    permissions.requestOrOpen(req.kind) {
+                        store.preferencesChanged?()
+                    }
+                } label: {
+                    Text(req.primaryActionTitle)
+                }
+                .buttonStyle(DeckProminentButtonStyle(tint: DeckPalette.accent, compact: true))
+                .help(req.kind.settingsPathHint)
+            } else {
+                Button {
+                    permissions.requestOrOpen(req.kind) {
+                        store.preferencesChanged?()
+                    }
+                } label: {
+                    Text(req.status.isGranted ? "管理" : "前往设置")
+                }
+                .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                .help("\(req.kind.scopeSummary)（\(req.kind.settingsPathHint)）")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, req.needsAttention ? 10.5 : 8.5)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(req.needsAttention ? DeckPalette.surfaceElevated : DeckPalette.surfaceRecessed.opacity(0.55))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(req.needsAttention ? DeckPalette.borderStrong : DeckPalette.border, lineWidth: 0.85)
+        )
+        .help(req.needsAttention ? "" : req.kind.scopeSummary)
     }
 }

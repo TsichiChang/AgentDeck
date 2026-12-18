@@ -172,6 +172,13 @@ private func check(_ condition: Bool, _ description: String) throws {
         catch is PreferenceStore.Rejection { try check(true, "Replaced command IDs reject stale edits") }
         prefs = try prefsStore.apply(.applyProfile(prefs.profiles[0].id), to: prefs)
         try check(prefs.commands[0].title == "My command" && prefs.colors["running"] == "ABCDEF" && prefs.followSlot == 3 && prefs.profiles[0].name == "Work" && prefs.globalHotkeys, "Profile restores only saved fields")
+        prefs = try prefsStore.apply(.menuBarStyle(.statusDot), to: prefs)
+        prefs = try prefsStore.apply(.openWindowOnLaunch(false), to: prefs)
+        prefs = try prefsStore.apply(.followSlot(SessionBoard.dynamicAmbient), to: prefs)
+        prefs = try prefsStore.apply(.updateProfile(prefs.profiles[0].id), to: prefs)
+        let reloadedUX = prefsStore.load(defaultProject: nil).value
+        try check(reloadedUX.menuBarStyle == .statusDot && reloadedUX.openWindowOnLaunch == false && reloadedUX.profiles[0].followSlot == SessionBoard.dynamicAmbient, "Menu bar style, launch behavior, and in-place profile updates persist cleanly")
+        prefs = try prefsStore.apply(.followSlot(3), to: prefs)
         for invalid: PreferenceEdit in [.refreshInterval(0), .followSlot(6), .color(.running, "bad"), .saveProfile("  ")] {
             do { _ = try prefsStore.apply(invalid, to: prefs); throw Failure(description: "Invalid setting accepted") }
             catch is PreferenceStore.Rejection {}
@@ -187,7 +194,7 @@ private func check(_ condition: Bool, _ description: String) throws {
         let legacy = PreferenceStore(url: dir.appendingPathComponent("legacy.json"))
         try Data("{\"followSlot\":99,\"refreshSeconds\":0,\"commands\":[],\"colors\":{\"running\":\"#abcDEF\",\"error\":\"bad\"}}".utf8).write(to: legacy.url)
         let migrated = legacy.load(defaultProject: nil)
-        try check(migrated.warning == nil && migrated.value.commands.count == 7 && migrated.value.followSlot == SessionBoard.dynamicAmbient && migrated.value.refreshSeconds == 5 && migrated.value.colors == ["running": "ABCDEF"], "Legacy settings normalize missing and invalid values")
+        try check(migrated.warning == nil && migrated.value.commands.count == 7 && migrated.value.followSlot == SessionBoard.dynamicAmbient && migrated.value.refreshSeconds == 5 && migrated.value.colors == ["running": "ABCDEF"] && migrated.value.menuBarStyle == .smartCount && migrated.value.openWindowOnLaunch == true, "Legacy settings normalize missing and invalid values")
         var gate = CommandGate()
         let row = DeckSession(thread: thread("gate", status: "running"), project: project)
         try gate.prepareSend(selection: row, prompt: "first")
@@ -251,6 +258,7 @@ private func check(_ condition: Bool, _ description: String) throws {
         try await testSlotBindingAndActivation(dir: dir)
         try await testGlobalProjectDiscovery(dir: dir)
         try await testPerformanceOptimizations(dir: dir)
+        try await testInteractionFlows(dir: dir)
         let freshHardware = DeckPreferences.initial(project: nil)
         try check(!freshHardware.nativeKeyboard && !freshHardware.nativeCommands && !freshHardware.nativeAmbient, "Native HID, command mapping, and ambient light are opt-in")
         let hardwarePrefsStore = PreferenceStore(url: dir.appendingPathComponent("hardware-prefs.json"))
@@ -1138,4 +1146,46 @@ private actor FakeT3: T3Serving {
     func detail(id: String) async throws -> T3Thread { thread(id, status: id == "a" ? "running" : "completed", pending: 0) }
     func perform(_ intent: ActionIntent) async throws { sent.append(intent) }
     func openProject(_ project: DeckProject) async throws {}
+}
+
+private actor InteractionFlowFake: T3Serving {
+    let projects: [DeckProject]
+    let rows: [UUID: [T3Thread]]
+    init(projects: [DeckProject], rows: [UUID: [T3Thread]]) { self.projects = projects; self.rows = rows }
+    func listProjects() async -> [DeckProject] { projects }
+    func list(project: DeckProject) async throws -> [T3Thread] { rows[project.id] ?? [] }
+    func detail(id: String) async throws -> T3Thread {
+        for group in rows.values {
+            if let found = group.first(where: { $0.id == id }) { return found }
+        }
+        throw Failure(description: "missing")
+    }
+    func perform(_ intent: ActionIntent) async throws {}
+    func openProject(_ project: DeckProject) async throws {}
+}
+
+@MainActor private func testInteractionFlows(dir: URL) async throws {
+    let projA = DeckProject(path: dir.appendingPathComponent("ux-a").path)
+    let projB = DeckProject(path: dir.appendingPathComponent("ux-b").path)
+    try FileManager.default.createDirectory(atPath: projA.path, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(atPath: projB.path, withIntermediateDirectories: true)
+
+    let failedUnseen = T3Thread(threadId: "err-1", projectId: "a", title: "Failed Unseen", link: nil, status: "failed", model: "m", providerInstanceId: nil, updatedAt: "2026-12-18T08:00:00Z", pinned: false, settled: false, blockedOnThreadWait: false, pendingRequestCount: 0, archived: false, lastVisitedAt: "2026-12-18T07:00:00Z", lastRunAt: "2026-12-18T08:00:00Z")
+    let waitTwo = T3Thread(threadId: "wait-2", projectId: "a", title: "Wait Two", link: nil, status: "running", model: "m", providerInstanceId: nil, updatedAt: "2026-12-18T09:00:00Z", pinned: false, settled: nil, blockedOnThreadWait: false, pendingRequestCount: 2, archived: false)
+    let waitOne = T3Thread(threadId: "wait-1", projectId: "b", title: "Wait One", link: nil, status: "running", model: "m", providerInstanceId: nil, updatedAt: "2026-12-18T10:00:00Z", pinned: false, settled: nil, blockedOnThreadWait: false, pendingRequestCount: 1, archived: false)
+    let runA = T3Thread(threadId: "run-1", projectId: "a", title: "Run One", link: nil, status: "running", model: "m", providerInstanceId: nil, updatedAt: "2026-12-18T10:05:00Z", pinned: false, settled: nil, blockedOnThreadWait: false, pendingRequestCount: 0, archived: false)
+    let runB = T3Thread(threadId: "run-2", projectId: "b", title: "Run Two", link: nil, status: "running", model: "m", providerInstanceId: nil, updatedAt: "2026-12-18T10:06:00Z", pinned: false, settled: nil, blockedOnThreadWait: false, pendingRequestCount: 0, archived: false)
+
+    let client = InteractionFlowFake(projects: [projA, projB], rows: [projA.id: [failedUnseen, waitTwo, runA], projB.id: [waitOne, runB]])
+    let store = DeckStore(client: client, persistence: PreferenceStore(url: dir.appendingPathComponent("ux-prefs.json")), defaultProject: nil)
+    await store.refresh(force: true)
+
+    try check(store.attentionSessions.map(\.id) == ["err-1", "wait-2", "wait-1"], "Attention queue prioritizes unseen errors ahead of higher-pending waiting sessions")
+    // Select a non-waiting session under project A filter, then jump & cycle across all waiting sessions.
+    store.filter = projA.id
+    store.selectSession("run-1")
+    let firstWait = store.selectNextSession(matching: { !$0.stale && $0.state == .waiting })
+    let secondWait = store.selectNextSession(matching: { !$0.stale && $0.state == .waiting })
+    let wrappedWait = store.selectNextSession(matching: { !$0.stale && $0.state == .waiting })
+    try check(firstWait?.id == "wait-1" && store.filter == nil && secondWait?.id == "wait-2" && wrappedWait?.id == "wait-1", "Telemetry counter jump cycles across waiting sessions and clears restrictive project filter")
 }

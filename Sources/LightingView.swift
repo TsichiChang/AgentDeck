@@ -1064,13 +1064,19 @@ struct AmbientLightBarView: View {
         Group {
             if let rgb = live.snapshot.rgb, rgb.count == Made90LightingPreview.ambientLampCount * 3 {
                 opticalBar(rgb: rgb, overlayLabel: nil)
+            } else if !windowVisible, followSlot != -1, let fallbackHex {
+                opticalBar(rgb: Self.solidRGB(fallbackHex), overlayLabel: nil)
             } else if followSlot == SessionBoard.dynamicAmbient, let config = lightingConfig {
                 let paused = !windowVisible || !(activeSimulator.isAnimating || activeSimulator.shouldAnimate(sessions: sessions, config: config))
                 TimelineView(.animation(minimumInterval: frameInterval, paused: paused)) { context in
                     let output = activeSimulator.renderFrame(at: context.date, sessions: sessions, config: config)
                     switch output {
                     case .frame(_, _, let rgb):
-                        opticalBar(rgb: rgb, overlayLabel: nil)
+                        if paused, Self.isNearlyBlack(rgb), let fallbackHex {
+                            opticalBar(rgb: Self.solidRGB(fallbackHex), overlayLabel: nil)
+                        } else {
+                            opticalBar(rgb: rgb, overlayLabel: nil)
+                        }
                     case .releaseNative:
                         nativeFallbackBar(label: output.statusLabel)
                     }
@@ -1200,6 +1206,16 @@ struct AmbientLightBarView: View {
     }
 
     private static let srgbColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
+    private static func isNearlyBlack(_ rgb: [UInt8]) -> Bool {
+        guard !rgb.isEmpty else { return true }
+        var maxChannel: UInt8 = 0
+        for byte in rgb {
+            if byte > maxChannel { maxChannel = byte }
+            if maxChannel >= 18 { return false }
+        }
+        return true
+    }
 
     private static func uniformColor(_ rgb: [UInt8]) -> Color? {
         guard rgb.count >= 3 else { return nil }

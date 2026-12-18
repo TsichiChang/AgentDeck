@@ -5,6 +5,7 @@ struct DashboardView: View {
     @ObservedObject var store: DeckStore
     @ObservedObject var ui: DeckViewState
     let editCommands: () -> Void
+    var openWorkspacesSettings: () -> Void = {}
 
     private var prompt: String { ui.prompt }
     private var newMode: Bool {
@@ -24,7 +25,7 @@ struct DashboardView: View {
         HStack(spacing: 0) {
             // Left Main Command Deck Stage
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 13) {
                     toolbarRow
                     superdockStage
                     commandDeckSection
@@ -32,7 +33,7 @@ struct DashboardView: View {
                         emptySessionsBanner
                     }
                 }
-                .padding(18)
+                .padding(16)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -43,7 +44,7 @@ struct DashboardView: View {
             // Right Session Inspector & Composer
             ScrollView {
                 inspectorPanel
-                    .padding(18)
+                    .padding(16)
             }
             .frame(width: 332)
             .background(DeckPalette.inspector, ignoresSafeAreaEdges: [])
@@ -79,9 +80,9 @@ struct DashboardView: View {
                 }
             } label: {
                 HStack(spacing: 7) {
-                    Image(systemName: "folder.fill")
+                    Image(systemName: "folder")
                         .font(.system(size: 11.5))
-                        .foregroundStyle(DeckPalette.accent)
+                        .foregroundStyle(DeckPalette.textSecondary)
                     Text(activeProjectName)
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(DeckPalette.textPrimary)
@@ -111,17 +112,53 @@ struct DashboardView: View {
 
             Spacer()
 
+            if store.pageCount > 1 {
+                HStack(spacing: 4) {
+                    Button { store.input(.previousPage) } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 10, weight: .bold))
+                            .frame(width: 24, height: 24)
+                            .background(DeckPalette.surfaceElevated, in: RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 6.5, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.75))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(store.page == 0)
+                    .opacity(store.page == 0 ? 0.38 : 1)
+                    .keyboardShortcut("[", modifiers: .command)
+                    .help("上一页 (⌘[)")
+
+                    Text("\(store.page + 1) / \(store.pageCount)")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(DeckPalette.textSecondary)
+                        .frame(minWidth: 34)
+                        .multilineTextAlignment(.center)
+
+                    Button { store.input(.nextPage) } label: {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .bold))
+                            .frame(width: 24, height: 24)
+                            .background(DeckPalette.surfaceElevated, in: RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 6.5, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.75))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(store.page + 1 >= store.pageCount)
+                    .opacity(store.page + 1 >= store.pageCount ? 0.38 : 1)
+                    .keyboardShortcut("]", modifiers: .command)
+                    .help("下一页 (⌘])")
+                }
+            }
+
             Button {
                 store.prioritize()
             } label: {
-                HStack(spacing: 5.5) {
+                HStack(spacing: 5) {
                     Image(systemName: "arrow.up.arrow.down")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 10.5, weight: .semibold))
                     Text("优先排序")
                 }
             }
             .buttonStyle(DeckSecondaryButtonStyle(compact: true))
-            .help("固定会话优先，其次等待处理和运行中的会话")
+            .help("按置顶、待处理与工作中优先级重新排列")
         }
     }
 
@@ -137,69 +174,17 @@ struct DashboardView: View {
 
     private var superdockStage: some View {
         VStack(alignment: .leading, spacing: 11) {
-            // Stage Header
-            HStack(spacing: 8) {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(store.ambientLive.snapshot.hardwareActive ? Color(deckHex: "22C55E") : DeckPalette.accent)
-                        .frame(width: 6, height: 6)
-                    Text("SUPERDOCK")
-                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                        .tracking(1.1)
-                        .foregroundStyle(DeckPalette.textSecondary)
-                    Text("⌘1–6")
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .foregroundStyle(DeckPalette.textTertiary)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
-                        .background(DeckPalette.surface, in: RoundedRectangle(cornerRadius: 4.5, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 4.5, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.75))
-                }
-
-                Spacer()
-
-                // Compact inline pagination
-                HStack(spacing: 5) {
-                    Button { store.input(.previousPage) } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 10, weight: .bold))
-                            .frame(width: 22, height: 22)
-                            .background(DeckPalette.surface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.75))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(store.page == 0)
-                    .opacity(store.page == 0 ? 0.42 : 1)
-
-                    Text("\(store.page + 1) / \(store.pageCount)")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(DeckPalette.textSecondary)
-                        .frame(minWidth: 34)
-                        .multilineTextAlignment(.center)
-
-                    Button { store.input(.nextPage) } label: {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .bold))
-                            .frame(width: 22, height: 22)
-                            .background(DeckPalette.surface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.75))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(store.page + 1 >= store.pageCount)
-                    .opacity(store.page + 1 >= store.pageCount ? 0.42 : 1)
-                }
+            if store.preferences.followSlot != -1 {
+                AmbientLightBarView(
+                    live: store.ambientLive,
+                    lightingConfig: store.preferences.lighting,
+                    sessions: store.sessions,
+                    followSlot: store.preferences.followSlot,
+                    fallbackHex: store.frame.ambient,
+                    height: 8,
+                    showBezel: true
+                )
             }
-
-            // Machined 201-LED Ambient Optical Bar
-            AmbientLightBarView(
-                live: store.ambientLive,
-                lightingConfig: store.preferences.lighting,
-                sessions: store.sessions,
-                followSlot: store.preferences.followSlot,
-                fallbackHex: store.frame.ambient,
-                height: 14,
-                showBezel: true
-            )
 
             // 3x2 Agent Slot Grid
             LazyVGrid(columns: slotColumns, spacing: 11) {
@@ -250,18 +235,12 @@ struct DashboardView: View {
     // MARK: - Symmetric 4x2 Command Macro Deck
 
     private var commandDeckSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .firstTextBaseline) {
                 Text("快捷命令")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(DeckPalette.textPrimary)
-                Text("点击准备草稿 · 发送前确认")
-                    .font(.system(size: 11))
-                    .foregroundStyle(DeckPalette.textTertiary)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(DeckPalette.textSecondary)
                 Spacer()
-                if store.preferences.globalHotkeys {
-                    KeycapBadge(text: "⌃⌥⌘ Q–U", fontSize: 10)
-                }
             }
 
             let commandsDisabled = store.selection == nil || store.selection?.stale == true || store.isSending
@@ -304,6 +283,8 @@ struct DashboardView: View {
                     .foregroundStyle(DeckPalette.textSecondary)
             }
             Spacer()
+            Button("配置项目…", action: openWorkspacesSettings)
+                .buttonStyle(DeckProminentButtonStyle(compact: true))
             Button("刷新") { store.input(.refresh) }
                 .buttonStyle(DeckSecondaryButtonStyle(compact: true))
         }
@@ -326,18 +307,9 @@ struct DashboardView: View {
                 noSelectionCard
             }
 
-            composerCard
+            StudioDivider()
 
-            HStack(alignment: .top, spacing: 6.5) {
-                Image(systemName: "info.circle")
-                    .font(.system(size: 11))
-                    .foregroundStyle(DeckPalette.textTertiary)
-                    .padding(.top, 1.5)
-                Text("发送前需二次确认；中断任务、审批权限或切换模型请通过「打开 T3」完成。")
-                    .font(.system(size: 11))
-                    .foregroundStyle(DeckPalette.textTertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            composerCard
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -355,6 +327,8 @@ struct DashboardView: View {
                     }
                 }
             }
+            .keyboardShortcut("n", modifiers: .command)
+            .help("切换到新建 T3 会话模式 (⌘N)")
         }
         .padding(3)
         .background(DeckPalette.surfaceRecessed, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -386,74 +360,118 @@ struct DashboardView: View {
     }
 
     private func selectedSessionCard(_ session: DeckSession) -> some View {
-        let effectiveColors = store.preferences.lighting.effectiveKeyColors(overrides: store.preferences.colors)
-        let stateKey: DeckState = session.stale ? .unknown : session.state
-        let stateHex = effectiveColors[stateKey.rawValue] ?? stateKey.hex
         let isFav = store.preferences.favorites.contains(session.id)
-        let pending = session.thread.pendingRequestCount
+        let pending = session.thread.pendingRequestCount ?? 0
+        let isWaiting = session.state == .waiting && !session.stale
+        let isFailed = (session.hasUnseenError || session.state == .error) && !session.stale
 
-        return VStack(alignment: .leading, spacing: 12) {
-            // Status + Quick Actions
+        let statusDotColor: Color = {
+            if session.stale { return DeckPalette.textTertiary }
+            if isFailed { return DeckPalette.signalRed }
+            switch session.state {
+            case .waiting: return DeckPalette.signalAmber
+            case .running: return DeckPalette.signalBlue
+            default: return DeckPalette.textTertiary.opacity(0.55)
+            }
+        }()
+        let statusTextColor: Color = {
+            if session.stale { return DeckPalette.textTertiary }
+            if isFailed { return DeckPalette.signalRed }
+            if isWaiting { return DeckPalette.signalAmber }
+            if session.state == .running { return DeckPalette.textPrimary }
+            return DeckPalette.textSecondary
+        }()
+        let statusLabel: String = {
+            if session.stale { return "数据已过期" }
+            if isWaiting && pending > 0 { return "等待处理 · \(pending)" }
+            return session.state.title
+        }()
+
+        let metaItems: [String] = {
+            var parts = [session.project.name]
+            if let model = session.thread.model, !model.isEmpty {
+                parts.append(model)
+            }
+            if let rel = DeckTimeFormatter.shortRelative(session.thread.updatedAt) {
+                parts.append(rel)
+            }
+            return parts
+        }()
+
+        return VStack(alignment: .leading, spacing: 11) {
+            // Status + Slot + Pin
             HStack(spacing: 8) {
-                StatusPill(
-                    title: session.stale ? "数据已过期" : session.state.title,
-                    hex: stateHex,
-                    pulse: !session.stale && (session.state == .running || session.state == .waiting)
-                )
+                QuietStatusLabel(title: statusLabel, dotColor: statusDotColor, textColor: statusTextColor)
+                    .padding(.horizontal, 8.5)
+                    .padding(.vertical, 4)
+                    .background(DeckPalette.surface, in: Capsule())
+                    .overlay(Capsule().strokeBorder(DeckPalette.border, lineWidth: 0.8))
+
                 if let slotNum = store.selectedSlotNumber {
                     KeycapBadge(text: "A\(slotNum)", fontSize: 10)
                 }
+
                 Spacer()
+
                 Button {
                     store.toggleFavorite(session)
                 } label: {
                     Image(systemName: isFav ? "pin.fill" : "pin")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(isFav ? DeckPalette.accent : DeckPalette.textSecondary)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 26, height: 26)
                         .background(
                             isFav ? DeckPalette.accentSoft : DeckPalette.surfaceRecessed,
-                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            in: RoundedRectangle(cornerRadius: 7.5, style: .continuous)
                         )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(isFav ? DeckPalette.accent.opacity(0.35) : DeckPalette.border, lineWidth: 1)
+                            RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                .strokeBorder(isFav ? DeckPalette.accent.opacity(0.35) : DeckPalette.border, lineWidth: 0.9)
                         )
                 }
                 .buttonStyle(TactilePadStyle(scale: 0.94))
-                .help(isFav ? "取消固定" : "固定到收藏；优先排序时置顶")
+                .help(isFav ? "取消置顶" : "置顶该会话")
             }
 
-            // Session Title
-            Text(session.thread.title)
-                .font(.system(size: 15, weight: .bold))
-                .foregroundStyle(DeckPalette.textPrimary)
-                .lineSpacing(2)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
+            // Title + Compact Inline Metadata
+            VStack(alignment: .leading, spacing: 5) {
+                Text(session.thread.title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(DeckPalette.textPrimary)
+                    .lineSpacing(2)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
 
-            // Metadata Grid Card
-            VStack(spacing: 0) {
-                metaRow(icon: "folder.fill", label: "项目", value: session.project.name)
-                StudioDivider()
-                metaRow(icon: "cpu", label: "模型", value: session.thread.model ?? "—", monospaced: true)
-                StudioDivider()
-                metaRow(
-                    icon: "bell.badge",
-                    label: "待处理请求",
-                    value: pending.map { $0 > 0 ? "\($0) 项等待" : "无" } ?? "未查询",
-                    highlightHex: (pending ?? 0) > 0 ? "FFB800" : nil
+                Text(metaItems.joined(separator: " · "))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(DeckPalette.textSecondary)
+                    .lineLimit(2)
+                    .help("最近更新：\(DeckTimeFormatter.compact(session.thread.updatedAt))")
+            }
+
+            // Critical-Moment Contextual Banner (hidden when session is calm/running normally)
+            if isWaiting {
+                inspectorCallout(
+                    icon: "exclamationmark.triangle.fill",
+                    iconColor: DeckPalette.signalAmber,
+                    title: pending > 0 ? "有 \(pending) 项待审批请求" : "等待你的回复",
+                    detail: "请在 T3 原始会话中核对并处理，AgentDeck 不会自动批准。"
                 )
-                StudioDivider()
-                metaRow(
-                    icon: "clock",
-                    label: "最近更新",
-                    value: DeckTimeFormatter.compact(session.thread.updatedAt),
-                    monospaced: true
+            } else if isFailed {
+                inspectorCallout(
+                    icon: "exclamationmark.octagon.fill",
+                    iconColor: DeckPalette.signalRed,
+                    title: "会话执行失败",
+                    detail: "建议在 T3 Code 中查看运行日志并决定重试或调整指令。"
+                )
+            } else if session.stale {
+                inspectorCallout(
+                    icon: "wifi.exclamationmark",
+                    iconColor: DeckPalette.textSecondary,
+                    title: "连接已断开",
+                    detail: "刷新同步恢复连接后再发送新指令。"
                 )
             }
-            .background(DeckPalette.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 1))
 
             // Primary Open in T3 action
             Button {
@@ -466,47 +484,32 @@ struct DashboardView: View {
                 }
             }
             .buttonStyle(DeckProminentButtonStyle(fullWidth: true, compact: true))
-
-            if session.state == .waiting && !session.stale {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(Color.deckInk(hex: "FFB800", scheme: scheme))
-                        .padding(.top, 1)
-                    Text("请在 T3 原始会话中核对并处理待审批请求，AgentDeck 不会自动批准。")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Color.deckInk(hex: "FFB800", scheme: scheme))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.deckTintFill(hex: "FFB800", scheme: scheme, emphasis: 1.2), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Color.deckInk(hex: "FFB800", scheme: scheme).opacity(0.28), lineWidth: 1)
-                )
-            }
         }
     }
 
-    private func metaRow(icon: String, label: String, value: String, monospaced: Bool = false, highlightHex: String? = nil) -> some View {
-        HStack(spacing: 8) {
+    private func inspectorCallout(icon: String, iconColor: Color, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
             Image(systemName: icon)
-                .font(.system(size: 11))
-                .foregroundStyle(DeckPalette.textTertiary)
-                .frame(width: 15)
-            Text(label)
                 .font(.system(size: 11.5))
-                .foregroundStyle(DeckPalette.textSecondary)
-            Spacer(minLength: 6)
-            Text(value)
-                .font(monospaced ? .system(size: 11.5, weight: .medium, design: .monospaced) : .system(size: 12, weight: .semibold))
-                .foregroundStyle(highlightHex.map { Color.deckInk(hex: $0, scheme: scheme) } ?? DeckPalette.textPrimary)
-                .lineLimit(1)
-                .truncationMode(.middle)
+                .foregroundStyle(iconColor)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(DeckPalette.textPrimary)
+                Text(detail)
+                    .font(.system(size: 11))
+                    .foregroundStyle(DeckPalette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 8)
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(DeckPalette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(DeckPalette.borderStrong, lineWidth: 0.85)
+        )
     }
 
     private var newSessionCard: some View {
@@ -592,7 +595,7 @@ struct DashboardView: View {
 
         return VStack(alignment: .leading, spacing: 9) {
             HStack {
-                Text(newMode ? "初始指令" : "发送自定义指令")
+                Text(newMode ? "初始指令" : "发送指令")
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(DeckPalette.textPrimary)
                 Spacer()
@@ -641,7 +644,7 @@ struct DashboardView: View {
                 }
             }
             .buttonStyle(DeckProminentButtonStyle(
-                tint: newMode ? Color(deckHex: "10B981") : DeckPalette.accent,
+                tint: DeckPalette.accent,
                 fullWidth: true
             ))
             .disabled(!canSend)
@@ -681,13 +684,18 @@ private struct SlotPadCard: View {
 
     private var statusText: String {
         guard let session else {
-            return boundProject != nil ? "待新建" : "快捷位"
+            return boundProject != nil ? "待新建" : "空闲槽位"
         }
-        if session.stale { return "连接失效" }
+        if session.stale { return "已断开" }
         if session.state == .waiting, let count = session.thread.pendingRequestCount, count > 0 {
-            return "等待 · \(count)"
+            return "待审批 \(count)"
         }
         return session.state.title
+    }
+
+    private var hasActiveSignal: Bool {
+        guard let session, !session.stale else { return false }
+        return session.hasUnseenError || session.state == .error || session.state == .waiting || session.state == .running
     }
 
     private var statusBarFill: Color {
@@ -699,23 +707,43 @@ private struct SlotPadCard: View {
     }
 
     private var focusRingColor: Color {
-        if session == nil { return DeckPalette.accent }
-        return isNearWhiteLED && scheme == .light ? DeckPalette.accent : inkColor
+        DeckPalette.accent
+    }
+
+    private var quietDotColor: Color {
+        guard let session else { return DeckPalette.textTertiary.opacity(0.45) }
+        if session.stale { return DeckPalette.textTertiary }
+        if session.hasUnseenError || session.state == .error { return DeckPalette.signalRed }
+        switch session.state {
+        case .waiting: return DeckPalette.signalAmber
+        case .running: return DeckPalette.signalBlue
+        case .done, .idle, .unknown, .empty: return DeckPalette.textTertiary.opacity(0.55)
+        case .error: return DeckPalette.signalRed
+        }
+    }
+
+    private var quietStatusColor: Color {
+        guard let session else { return DeckPalette.textTertiary }
+        if session.stale { return DeckPalette.textTertiary }
+        if session.hasUnseenError || session.state == .error { return DeckPalette.signalRed }
+        if session.state == .waiting { return DeckPalette.signalAmber }
+        if session.state == .running { return DeckPalette.textPrimary }
+        return DeckPalette.textSecondary
     }
 
     var body: some View {
         Button(action: onSelect) {
             VStack(alignment: .leading, spacing: 8) {
-                // Top Row: Keycap + Metadata + Pin + LED
+                // Top Row: Keycap + Metadata + Pin
                 HStack(spacing: 6) {
                     KeycapBadge(
                         text: "A\(index + 1)",
                         highlighted: selected,
-                        accent: focusRingColor,
+                        accent: DeckPalette.accent,
                         fontSize: 10.5
                     )
 
-                    if let boundProject {
+                    if let boundProject, session != nil {
                         Text(boundProject.name)
                             .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(DeckPalette.textSecondary)
@@ -737,99 +765,99 @@ private struct SlotPadCard: View {
 
                     if isFavorite {
                         Image(systemName: "pin.fill")
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(DeckPalette.accent)
+                            .font(.system(size: 9))
+                            .foregroundStyle(DeckPalette.textTertiary)
                     }
-
-                    StatusLEDOrb(
-                        hex: lightHex,
-                        size: 8,
-                        active: session != nil,
-                        pulse: isActivePulse
-                    )
                 }
 
                 // Title & Project
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(session?.thread.title ?? (boundProject != nil ? "点击在 T3 新建会话" : "切到 T3 · ⌘\(index + 1)"))
-                        .font(.system(size: 12.5, weight: session != nil ? .semibold : .medium))
-                        .foregroundStyle(session != nil ? DeckPalette.textPrimary : DeckPalette.textSecondary)
-                        .lineLimit(2)
-                        .lineSpacing(1.5)
-                        .frame(height: 34, alignment: .topLeading)
+                if let session {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(session.thread.title)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(DeckPalette.textPrimary)
+                            .lineLimit(2)
+                            .lineSpacing(1.5)
+                            .frame(height: 34, alignment: .topLeading)
 
-                    HStack(spacing: 4) {
-                        Image(systemName: session != nil ? "folder" : "link")
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(DeckPalette.textTertiary)
-                        Text(session?.project.name ?? boundProject?.name ?? "未绑定工程")
+                        Text(session.project.name)
                             .font(.system(size: 11))
                             .foregroundStyle(DeckPalette.textSecondary)
                             .lineLimit(1)
                     }
+                } else {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(boundProject?.name ?? (isHovered ? "点击切到 T3" : "空闲槽位"))
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(boundProject != nil ? DeckPalette.textPrimary : DeckPalette.textTertiary)
+                            .lineLimit(1)
+                        if boundProject != nil {
+                            Text(isHovered ? "点击在 T3 新建会话" : "已绑定工程")
+                                .font(.system(size: 11))
+                                .foregroundStyle(DeckPalette.textTertiary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .frame(height: 50, alignment: .topLeading)
                 }
 
                 Spacer(minLength: 0)
 
-                // Bottom Status Row + Non-Overlapping Open Button
+                // Bottom Quiet Status Row + Progressive Open Button (revealed on hover or selection)
                 HStack(spacing: 6) {
-                    if session != nil {
-                        StatusPill(title: statusText, hex: lightHex, compact: true, pulse: false)
-                    } else {
+                    if hasActiveSignal {
+                        QuietStatusLabel(title: statusText, dotColor: quietDotColor, textColor: quietStatusColor)
+                    } else if session != nil {
                         Text(statusText)
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(DeckPalette.textTertiary)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(DeckPalette.surfaceRecessed, in: Capsule())
+                    } else {
+                        Text("")
+                            .font(.system(size: 10.5))
                     }
 
                     Spacer(minLength: 2)
 
-                    Button(action: onOpenT3) {
-                        Image(systemName: "arrow.up.right")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(openHovered ? DeckPalette.accent : DeckPalette.textSecondary)
-                            .frame(width: 22, height: 22)
-                            .background(
-                                openHovered ? DeckPalette.accentSoft : DeckPalette.surfaceRecessed.opacity(0.85),
-                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .strokeBorder(openHovered ? DeckPalette.accent.opacity(0.35) : DeckPalette.border, lineWidth: 0.75)
-                            )
+                    if isHovered || selected {
+                        Button(action: onOpenT3) {
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(openHovered ? DeckPalette.accent : DeckPalette.textSecondary)
+                                .frame(width: 22, height: 22)
+                                .background(
+                                    openHovered ? DeckPalette.accentSoft : DeckPalette.surfaceRecessed.opacity(0.85),
+                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .strokeBorder(openHovered ? DeckPalette.accent.opacity(0.35) : DeckPalette.border, lineWidth: 0.75)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .onHover { openHovered = $0 }
+                        .help(boundProject != nil ? "在 T3 打开该工程" : (page == 0 ? "切到 T3 并触发 ⌘\(index + 1)" : "在 T3 打开该会话"))
+                        .transition(.opacity)
+                    } else {
+                        Color.clear.frame(width: 22, height: 22)
                     }
-                    .buttonStyle(.plain)
-                    .onHover { openHovered = $0 }
-                    .help(boundProject != nil ? "在 T3 打开该工程" : (page == 0 ? "切到 T3 并触发 ⌘\(index + 1)" : "在 T3 打开该会话"))
                 }
 
-                // Bottom Recessed LED Bar
+                // Bottom Recessed Hardware LED Bar (sole hardware keycap color line)
                 Capsule()
                     .fill(statusBarFill)
-                    .frame(height: 3)
-                    .shadow(
-                        color: (session != nil && (!isNearWhiteLED || scheme == .dark))
-                            ? ledColor.opacity(scheme == .dark ? 0.65 : 0.35)
-                            : .clear,
-                        radius: 4,
-                        x: 0,
-                        y: 0
-                    )
+                    .frame(height: 2.5)
+                    .opacity(session != nil ? 0.88 : 0.35)
             }
-            .padding(11)
-            .frame(maxWidth: .infinity, minHeight: 132, alignment: .leading)
+            .padding(10.5)
+            .frame(maxWidth: .infinity, minHeight: 124, alignment: .leading)
             .background(cardBackground)
-            .clipShape(RoundedRectangle(cornerRadius: 12.5, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 11.5, style: .continuous))
             .overlay(cardBorder)
             .shadow(
-                color: selected
-                    ? focusRingColor.opacity(scheme == .dark ? 0.28 : 0.16)
-                    : DeckPalette.cardShadow(for: scheme),
-                radius: selected ? 9 : (isHovered ? 7 : 4),
+                color: DeckPalette.cardShadow(for: scheme),
+                radius: selected ? 6 : (isHovered ? 4 : 2),
                 x: 0,
-                y: selected ? 3 : 2
+                y: selected ? 2 : 1
             )
         }
         .buttonStyle(TactilePadStyle())
@@ -840,37 +868,26 @@ private struct SlotPadCard: View {
 
     @ViewBuilder
     private var cardBackground: some View {
-        ZStack {
-            if session != nil {
-                DeckPalette.surface
-                // Subtle luminous corner wash matched to slot status
-                LinearGradient(
-                    colors: [
-                        Color.deckTintFill(hex: lightHex, scheme: scheme, emphasis: selected ? 1.1 : 0.65),
-                        Color.clear
-                    ],
-                    startPoint: .topTrailing,
-                    endPoint: .bottomLeading
-                )
-            } else {
-                DeckPalette.surface.opacity(scheme == .dark ? 0.55 : 0.70)
-            }
+        if session != nil {
+            selected ? DeckPalette.surfaceElevated : DeckPalette.surface
+        } else {
+            DeckPalette.surface.opacity(scheme == .dark ? 0.50 : 0.65)
         }
     }
 
     @ViewBuilder
     private var cardBorder: some View {
         if session == nil && !selected {
-            RoundedRectangle(cornerRadius: 12.5, style: .continuous)
+            RoundedRectangle(cornerRadius: 11.5, style: .continuous)
                 .strokeBorder(
                     isHovered ? DeckPalette.borderStrong : DeckPalette.border,
                     style: StrokeStyle(lineWidth: 1, dash: [4, 3])
                 )
         } else {
-            RoundedRectangle(cornerRadius: 12.5, style: .continuous)
+            RoundedRectangle(cornerRadius: 11.5, style: .continuous)
                 .strokeBorder(
-                    selected ? focusRingColor : (isHovered ? DeckPalette.borderStrong : DeckPalette.border),
-                    lineWidth: selected ? 1.75 : 1
+                    selected ? DeckPalette.accent : (isHovered ? DeckPalette.borderStrong : DeckPalette.border),
+                    lineWidth: selected ? 1.5 : 0.9
                 )
         }
     }
@@ -895,14 +912,16 @@ private struct CommandMacroPad: View {
                 HStack(spacing: 4) {
                     KeycapBadge(text: "C\(index + 1)", fontSize: 10)
                     Spacer()
-                    if showHotkey, let letter = hotkeyLetter {
-                        Text("⌃⌥⌘\(letter)")
-                            .font(.system(size: 9, weight: .medium, design: .monospaced))
-                            .foregroundStyle(DeckPalette.textTertiary)
-                    } else {
-                        Image(systemName: "paperplane")
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(isHovered && !disabled ? DeckPalette.accent : DeckPalette.textTertiary.opacity(0.65))
+                    if isHovered && !disabled {
+                        if showHotkey, let letter = hotkeyLetter {
+                            Text("⌃⌥⌘\(letter)")
+                                .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                .foregroundStyle(DeckPalette.textSecondary)
+                        } else {
+                            Image(systemName: "paperplane")
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(DeckPalette.accent)
+                        }
                     }
                 }
                 Text(title)

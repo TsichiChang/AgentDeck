@@ -8,7 +8,8 @@ A native macOS control deck for T3 Code. No physical keyboard, vendor driver, HI
 - 每页六个虚拟 Agent 槽位；轮询状态时保持顺序，多页展示更多会话，支持项目过滤、收藏及手动优先排序。
 - 七个可编辑命令键和自定义指令；发送与新建会话都需要明确确认目标和内容。
 - 可选全局快捷键（统一前缀 `Ctrl+Option+Command`）：`1…6` 选择槽位，`Q/W/E/R/T/Y/U` 准备命令 1…7，`[` / `]` 翻页，`0` 刷新，`D` 打开控制台。支持组合键映射的实体键盘可以使用这些快捷键；不区分设备来源。应用内 `Command+1…6` 选择槽位。
-- 菜单栏入口、运行与待处理计数，可选系统通知。
+- 菜单栏实时浮窗（Control Center 风格非抢焦面板）：动态状态光点/计数图标、顶部 201 颗光幕预览、需处理会话置顶、键盘导航（`↑↓`/`↩`/`⌘K`/`1–6`/`Esc`）、内联快捷指令抽屉、浮窗钉住及右键菜单。
+- 独立原生 macOS 设置窗口（`⌘,`）：半透明侧边栏分组导航、实时全文检索（`⌘F`）、外观与菜单栏样式实时预览、开机自启（`SMAppService`）、槽位工程绑定、硬件与按需权限中心。
 - 虚拟 RGB、氛围灯跟随、配置档保存与切换。
 - MADE90 软件模拟器：在应用内模拟接入/拔出、六个 Agent 键、七个逻辑命令键、翻页及灯光帧；无需实体设备，不注册虚拟 HID。
 - 本地配置持久化，断开连接时保留上次数据并标记过期，禁用对过期会话的指令发送。
@@ -109,10 +110,13 @@ open -a "$PWD/dist/AgentDeck.app" --args --project /path/to/project
 | `Sources/SessionTransitions.swift` | 独立记录可靠状态变化，忽略过期和含糊的运行状态，避免重复通知 |
 | `Sources/T3Client.swift` | `T3Serving` 接口的本地 CLI adapter；直接参数调用、取消及超时 |
 | `Sources/DeckStore.swift` | 主线程状态发布、模块协调、轮询生命周期和用户操作路由 |
-| `Sources/DeckView.swift` | 窗口布局、标签导航、持续存在的界面草稿状态、确认对话框 |
+| `Sources/DeckView.swift` | 窗口布局、四标签导航、可交互遥测计数与状态栏深链、确认对话框 |
 | `Sources/DashboardView.swift` | 会话控制台、槽位、详情与指令输入 |
-| `Sources/SettingsView.swift` | 命令编辑和设置界面，通过类型化配置接口修改 |
-| `Sources/App.swift` | macOS 窗口、菜单栏、系统快捷键和通知权限 |
+| `Sources/MenuBarController.swift` | 动态菜单栏图标渲染、Control Center 浮窗定位与键盘事件、右键菜单 |
+| `Sources/MenuBarPopoverView.swift` | 菜单栏实时浮窗界面、筛选器、钉住模式与内联快捷指令抽屉 |
+| `Sources/SettingsWindowController.swift` | 独立设置窗口控制器、侧边栏导航与全文搜索索引、`SMAppService` 登录项 |
+| `Sources/SettingsView.swift` | 命令键工作室与六分区侧边栏设置界面，通过类型化配置接口修改 |
+| `Sources/App.swift` | macOS 主菜单栏、窗口协同、全局快捷键与系统通知 |
 
 ### 五轮架构优化
 

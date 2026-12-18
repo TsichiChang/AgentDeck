@@ -24,6 +24,30 @@ struct DeckProfile: Codable, Identifiable, Sendable {
     var lighting: AmbientLightingConfig?
 }
 
+enum MenuBarDisplayStyle: String, Codable, CaseIterable, Identifiable, Sendable {
+    case smartCount
+    case statusDot
+    case iconOnly
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .smartCount: "图标与计数"
+        case .statusDot: "图标与光点"
+        case .iconOnly: "极简图标"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .smartCount: "状态光点与活跃数量"
+        case .statusDot: "仅显示状态光点"
+        case .iconOnly: "纯单色图标，最省空间"
+        }
+    }
+}
+
 struct DeckPreferences: Codable, Sendable {
     var projects: [DeckProject]
     var watchAllT3Projects: Bool = true
@@ -37,6 +61,8 @@ struct DeckPreferences: Codable, Sendable {
     var nativeKeyboard: Bool = false
     var nativeCommands: Bool = false
     var nativeAmbient: Bool = false
+    var menuBarStyle: MenuBarDisplayStyle = .smartCount
+    var openWindowOnLaunch: Bool = true
     var colors: [String: String] = [:]
     var lighting: AmbientLightingConfig = .standard
     var profiles: [DeckProfile] = []
@@ -81,6 +107,8 @@ extension DeckPreferences {
         nativeKeyboard = try values.decodeIfPresent(Bool.self, forKey: .nativeKeyboard) ?? false
         nativeCommands = try values.decodeIfPresent(Bool.self, forKey: .nativeCommands) ?? false
         nativeAmbient = try values.decodeIfPresent(Bool.self, forKey: .nativeAmbient) ?? false
+        menuBarStyle = try values.decodeIfPresent(MenuBarDisplayStyle.self, forKey: .menuBarStyle) ?? .smartCount
+        openWindowOnLaunch = try values.decodeIfPresent(Bool.self, forKey: .openWindowOnLaunch) ?? true
         colors = try values.decodeIfPresent([String: String].self, forKey: .colors) ?? [:]
         lighting = try values.decodeIfPresent(AmbientLightingConfig.self, forKey: .lighting) ?? .standard
         profiles = try values.decodeIfPresent([DeckProfile].self, forKey: .profiles) ?? []
@@ -94,9 +122,10 @@ enum PreferenceEdit {
     case bindSlotProject(Int, UUID?)
     case commandTitle(UUID, String), commandPrompt(UUID, String), resetCommands
     case refreshInterval(Double), hotkeys(Bool), notifications(Bool), nativeKeyboard(Bool), nativeCommands(Bool), nativeAmbient(Bool)
+    case menuBarStyle(MenuBarDisplayStyle), openWindowOnLaunch(Bool)
     case followSlot(Int), color(DeckState, String), resetColors
     case updateLighting(AmbientLightingConfig), resetLighting
-    case saveProfile(String), applyProfile(UUID), removeProfile(UUID)
+    case saveProfile(String), updateProfile(UUID), applyProfile(UUID), removeProfile(UUID)
 }
 
 struct LoadedPreferences {
@@ -161,6 +190,8 @@ struct PreferenceStore {
         case .nativeKeyboard(let value): next.nativeKeyboard = value
         case .nativeCommands(let value): next.nativeCommands = value
         case .nativeAmbient(let value): next.nativeAmbient = value
+        case .menuBarStyle(let style): next.menuBarStyle = style
+        case .openWindowOnLaunch(let value): next.openWindowOnLaunch = value
         case .followSlot(let index):
             guard Self.isValidFollowSlot(index) else { throw Rejection(message: "无效的氛围灯槽位。") }; next.followSlot = index
         case .color(let state, let raw):
@@ -172,6 +203,12 @@ struct PreferenceStore {
             let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty else { throw Rejection(message: "请输入配置档名称。") }
             next.profiles.append(DeckProfile(name: name, commands: next.commands, colors: next.colors, followSlot: next.followSlot, lighting: next.lighting))
+        case .updateProfile(let id):
+            guard let i = next.profiles.firstIndex(where: { $0.id == id }) else { throw Rejection(message: "该配置档不存在。") }
+            next.profiles[i].commands = Self.freshCommands(next.commands)
+            next.profiles[i].colors = next.colors
+            next.profiles[i].followSlot = next.followSlot
+            next.profiles[i].lighting = next.lighting.normalized()
         case .applyProfile(let id):
             guard let profile = next.profiles.first(where: { $0.id == id }) else { throw Rejection(message: "该配置档不存在。") }
             next.commands = Self.freshCommands(profile.commands); next.colors = profile.colors; next.followSlot = profile.followSlot

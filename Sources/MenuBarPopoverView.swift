@@ -1,0 +1,1455 @@
+import AppKit
+import SwiftUI
+
+enum PopoverFilter: String, CaseIterable, Identifiable, Sendable {
+    case all
+    case attention
+    case running
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .all: "全部"
+        case .attention: "待处理"
+        case .running: "工作中"
+        }
+    }
+
+    var next: PopoverFilter {
+        switch self {
+        case .all: .attention
+        case .attention: .running
+        case .running: .all
+        }
+    }
+}
+
+@MainActor
+final class PopoverInteractionModel: ObservableObject {
+    @Published var filter: PopoverFilter = .all
+    @Published var selectedProjectID: UUID? = nil
+    @Published var focusedSessionID: String? = nil
+    @Published var quickCommandSessionID: String? = nil
+    @Published var quickPromptText: String = ""
+    @Published var isPinned: Bool = false
+
+    func resetTransientOnClose() {
+        quickCommandSessionID = nil
+        quickPromptText = ""
+        focusedSessionID = nil
+    }
+
+    func toggleFilter(_ target: PopoverFilter) {
+        filter = (filter == target) ? .all : target
+        quickCommandSessionID = nil
+    }
+
+    func toggleQuickCommands(for sessionID: String) {
+        if quickCommandSessionID == sessionID {
+            quickCommandSessionID = nil
+            quickPromptText = ""
+        } else {
+            focusedSessionID = sessionID
+            quickCommandSessionID = sessionID
+            quickPromptText = ""
+        }
+    }
+
+    /// Returns `true` if Escape cleared an inner state; `false` if the popover should dismiss.
+    func handleEscape() -> Bool {
+        if quickCommandSessionID != nil {
+            quickCommandSessionID = nil
+            quickPromptText = ""
+            return true
+        }
+        if filter != .all || selectedProjectID != nil {
+            filter = .all
+            selectedProjectID = nil
+            return true
+        }
+        return false
+    }
+
+    func matchesProject(_ session: DeckSession) -> Bool {
+        guard let selectedProjectID else { return true }
+        return session.project.id == selectedProjectID
+    }
+
+    func attentionSessions(in store: DeckStore) -> [DeckSession] {
+        guard filter != .running else { return [] }
+        return store.attentionSessions.filter { matchesProject($0) }
+    }
+
+    func secondarySessions(in store: DeckStore) -> [DeckSession] {
+        let attentionIDs = Set(attentionSessions(in: store).map(\.id))
+        switch filter {
+        case .attention:
+            return []
+        case .running:
+            return store.sessions.filter { !$0.stale && $0.state == .running && matchesProject($0) }
+        case .all:
+            return store.slots.compactMap { $0 }.filter { !attentionIDs.contains($0.id) && matchesProject($0) }
+        }
+    }
+
+    func visibleSessions(in store: DeckStore) -> [DeckSession] {
+        attentionSessions(in: store) + secondarySessions(in: store)
+    }
+
+    func moveFocus(by delta: Int, store: DeckStore) {
+        let list = visibleSessions(in: store)
+        guard !list.isEmpty else {
+            focusedSessionID = nil
+            return
+        }
+        guard let currentID = focusedSessionID,
+              let idx = list.firstIndex(where: { $0.id == currentID }) else {
+            focusedSessionID = delta >= 0 ? list.first?.id : list.last?.id
+            return
+        }
+        let nextIndex = (idx + delta + list.count) % list.count
+        focusedSessionID = list[nextIndex].id
+    }
+
+    func focusedSession(in store: DeckStore) -> DeckSession? {
+        let list = visibleSessions(in: store)
+        if let id = focusedSessionID, let found = list.first(where: { $0.id == id }) {
+            return found
+        }
+        return list.first
+    }
+}
+
+struct MenuBarPopoverView: View {
+    @Environment(\.colorScheme) private var scheme
+    @ObservedObject var store: DeckStore
+    @ObservedObject var visibility: DeckWindowVisibility
+    @ObservedObject var permissions: DeckPermissionsMonitor
+    @ObservedObject var interaction: PopoverInteractionModel
+    @AppStorage("agentdeck.appearance") private var appearanceRaw = DeckAppearance.system.rawValue
+
+    let onOpenDashboard: () -> Void
+    let onInspectSession: (DeckSession) -> Void
+    let onPrepareCommand: (DeckSession, String) -> Void
+    let onOpenSettings: (SettingsPane) -> Void
+    let onOpenLighting: () -> Void
+    let onQuit: () -> Void
+
+    private var appearance: DeckAppearance {
+        DeckAppearance(rawValue: appearanceRaw) ?? .system
+    }
+
+    private var missingPermissions: [DeckPermissionRequirement] {
+        DeckPermissionRequirement
+            .evaluate(snapshot: permissions.snapshot, preferences: store.preferences)
+            .filter(\.needsAttention)
+    }
+
+    private var missingPermissionCount: Int {
+        missingPermissions.count
+    }
+
+    private var attentionSessions: [DeckSession] {
+        interaction.attentionSessions(in: store)
+    }
+
+    private var secondarySessions: [DeckSession] {
+        interaction.secondarySessions(in: store)
+    }
+
+    private struct BoundEmptySlot: Identifiable {
+        let index: Int
+        let project: DeckProject
+        var id: String { "bound-empty-\(index)" }
+    }
+
+    private var boundEmptySlots: [BoundEmptySlot] {
+        guard interaction.filter == .all, store.page == 0 else { return [] }
+        var out: [BoundEmptySlot] = []
+        for index in 0..<SessionBoard.size {
+            if store.slots[index] == nil, let bound = store.preferences.slotProject(at: index) {
+                if interaction.selectedProjectID == nil || interaction.selectedProjectID == bound.id {
+                    out.append(BoundEmptySlot(index: index, project: bound))
+                }
+            }
+        }
+        return out
+    }
+
+    private func slotNumber(for sessionID: String) -> Int? {
+        guard let idx = store.slots.firstIndex(where: { $0?.id == sessionID }) else { return nil }
+        return idx + 1
+    }
+
+    private var activeProjectName: String {
+        guard let id = interaction.selectedProjectID,
+              let project = store.allProjects.first(where: { $0.id == id }) else {
+            return "全部工程"
+        }
+        return project.name
+    }
+
+    private var currentLightingLabel: String {
+        if store.preferences.followSlot == -1 { return "已关闭" }
+        if store.preferences.followSlot == SessionBoard.followSelected { return "跟随选中" }
+        if store.preferences.followSlot >= 0 { return "固定 A\(store.preferences.followSlot + 1)" }
+        let cfg = store.preferences.lighting
+        if cfg == .standard { return "默认动效" }
+        if cfg == .focus { return "静谧专注" }
+        if cfg == .minimal { return "极简纯色" }
+        return "自定义"
+    }
+
+    private var totalAttentionCount: Int {
+        store.attentionSessions.count
+    }
+
+    /// Show segmented filter pills only when there is active activity to slice.
+    private var showFilterSegments: Bool {
+        totalAttentionCount > 0 || store.runningCount > 0 || interaction.filter != .all
+    }
+
+    private var showToolbarRow: Bool {
+        showFilterSegments || store.allProjects.count > 1 || store.pageCount > 1
+    }
+
+    private var showAmbientStrip: Bool {
+        store.preferences.followSlot != -1 && !store.sessions.isEmpty
+    }
+
+    /// Contextual headline answering "what needs attention right now?" instead of static sync noise.
+    private var headerStatusSummary: (text: String, color: Color) {
+        if store.isRefreshing {
+            return ("正在同步…", DeckPalette.textSecondary)
+        }
+        if !store.errors.isEmpty {
+            return ("同步异常", DeckPalette.signalAmber)
+        }
+        var activeParts: [String] = []
+        if totalAttentionCount > 0 {
+            activeParts.append("\(totalAttentionCount) 项待处理")
+        }
+        if store.runningCount > 0 {
+            activeParts.append("\(store.runningCount) 个工作中")
+        }
+        if !activeParts.isEmpty {
+            return (activeParts.joined(separator: " · "), DeckPalette.textSecondary)
+        }
+        if store.sessions.isEmpty {
+            return ("等待本地 T3 会话", DeckPalette.textTertiary)
+        }
+        return ("全部空闲 · \(store.sessions.count) 个会话", DeckPalette.textTertiary)
+    }
+
+    private var refreshTooltip: String {
+        if let last = store.lastRefresh {
+            return "立即刷新（⌘R）· 上次同步 \(last.formatted(date: .omitted, time: .shortened))"
+        }
+        return "立即刷新 T3 会话（⌘R）"
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            headerSection
+            if showAmbientStrip {
+                ambientHairlineStrip
+            } else {
+                popoverDivider
+            }
+            if showToolbarRow {
+                filterToolbarSection
+            }
+            if !store.errors.isEmpty || missingPermissionCount > 0 {
+                alertStripSection
+            }
+            sessionListSection
+            popoverDivider
+            quickControlsSection
+            popoverDivider
+            footerSection
+        }
+        .frame(width: 376)
+        .background(
+            ZStack {
+                StudioVisualEffectView(material: .popover, blendingMode: .behindWindow, state: .active)
+                (scheme == .dark ? Color(red: 0.11, green: 0.11, blue: 0.12).opacity(0.74) : Color(red: 0.97, green: 0.97, blue: 0.98).opacity(0.70))
+            }
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(
+                    scheme == .dark ? Color.white.opacity(0.13) : Color.black.opacity(0.10),
+                    lineWidth: 1
+                )
+        )
+        .environment(\.deckWindowVisible, visibility.isVisible)
+        .preferredColorScheme(appearance.colorScheme)
+    }
+
+    // MARK: - Header (Single-Focus Contextual Summary)
+
+    private var headerSection: some View {
+        let status = headerStatusSummary
+        return HStack(spacing: 9) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(scheme == .dark ? Color.white.opacity(0.09) : Color.black.opacity(0.07))
+                Image(systemName: "command")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(DeckPalette.textPrimary)
+            }
+            .frame(width: 25, height: 25)
+
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 5.5) {
+                    Text("AgentDeck")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(DeckPalette.textPrimary)
+                    if store.isHardwareConnected {
+                        Text("MADE90")
+                            .font(.system(size: 9, weight: .medium, design: .monospaced))
+                            .foregroundStyle(DeckPalette.textTertiary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(neutralPillFill, in: Capsule())
+                    }
+                }
+                Text(status.text)
+                    .font(.system(size: 10.5, weight: totalAttentionCount > 0 ? .medium : .regular))
+                    .foregroundStyle(status.color)
+                    .monospacedDigit()
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 4) {
+                popoverIconButton(
+                    icon: interaction.isPinned ? "pin.fill" : "pin",
+                    active: interaction.isPinned,
+                    help: interaction.isPinned ? "取消钉住浮窗（⌘P）" : "钉住浮窗（⌘P）"
+                ) {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        interaction.isPinned.toggle()
+                    }
+                }
+
+                popoverIconButton(
+                    icon: "arrow.clockwise",
+                    spinning: store.isRefreshing && visibility.isVisible,
+                    help: refreshTooltip
+                ) {
+                    store.input(.refresh)
+                }
+                .disabled(store.isRefreshing)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9.5)
+    }
+
+    // MARK: - Ultra-Slim Ambient Optical Strip
+
+    private var ambientHairlineStrip: some View {
+        Button(action: onOpenLighting) {
+            AmbientLightBarView(
+                live: store.ambientLive,
+                lightingConfig: store.preferences.lighting,
+                sessions: store.sessions,
+                followSlot: store.preferences.followSlot,
+                fallbackHex: store.frame.ambient,
+                height: 3.5,
+                showBezel: false
+            )
+            .clipShape(Capsule())
+            .padding(.horizontal, 14)
+            .padding(.bottom, 7)
+        }
+        .buttonStyle(.plain)
+        .help("点击打开 201-LED 灯光工作室")
+    }
+
+    // MARK: - Adaptive Filter Toolbar (Appears Only When Needed)
+
+    private var filterToolbarSection: some View {
+        HStack(spacing: 6) {
+            if showFilterSegments {
+                HStack(spacing: 2) {
+                    segmentedFilterTab(
+                        title: "全部",
+                        count: nil,
+                        dotColor: nil,
+                        selected: interaction.filter == .all
+                    ) {
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            interaction.filter = .all
+                            interaction.quickCommandSessionID = nil
+                        }
+                    }
+
+                    if totalAttentionCount > 0 || interaction.filter == .attention {
+                        segmentedFilterTab(
+                            title: "待处理",
+                            count: totalAttentionCount,
+                            dotColor: store.errorCount > 0 ? DeckPalette.signalRed : (store.pendingCount > 0 ? DeckPalette.signalAmber : nil),
+                            selected: interaction.filter == .attention
+                        ) {
+                            withAnimation(.easeInOut(duration: 0.14)) {
+                                interaction.toggleFilter(.attention)
+                            }
+                        }
+                    }
+
+                    if store.runningCount > 0 || interaction.filter == .running {
+                        segmentedFilterTab(
+                            title: "工作中",
+                            count: store.runningCount,
+                            dotColor: store.runningCount > 0 ? DeckPalette.signalBlue : nil,
+                            selected: interaction.filter == .running
+                        ) {
+                            withAnimation(.easeInOut(duration: 0.14)) {
+                                interaction.toggleFilter(.running)
+                            }
+                        }
+                    }
+                }
+                .padding(2)
+                .background(neutralTrackFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            Spacer(minLength: 4)
+
+            if store.allProjects.count > 1 {
+                Menu {
+                    Button {
+                        interaction.selectedProjectID = nil
+                    } label: {
+                        HStack {
+                            Text("全部工程")
+                            if interaction.selectedProjectID == nil { Image(systemName: "checkmark") }
+                        }
+                    }
+                    Divider()
+                    ForEach(store.allProjects) { project in
+                        Button {
+                            interaction.selectedProjectID = project.id
+                        } label: {
+                            HStack {
+                                Text(project.name)
+                                if interaction.selectedProjectID == project.id { Image(systemName: "checkmark") }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Text(activeProjectName)
+                            .font(.system(size: 10.5, weight: interaction.selectedProjectID != nil ? .semibold : .medium))
+                            .foregroundStyle(interaction.selectedProjectID != nil ? DeckPalette.textPrimary : DeckPalette.textSecondary)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 7.5, weight: .semibold))
+                            .foregroundStyle(DeckPalette.textTertiary)
+                    }
+                    .padding(.horizontal, 7.5)
+                    .padding(.vertical, 4.5)
+                    .background(
+                        interaction.selectedProjectID != nil ? liftedThumbFill : neutralTrackFill,
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    )
+                }
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+                .menuIndicator(.hidden)
+                .fixedSize()
+            } else if store.pageCount > 1 {
+                pageControlPill
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, showAmbientStrip ? 2 : 8)
+        .padding(.bottom, 6)
+    }
+
+    private func segmentedFilterTab(
+        title: String,
+        count: Int?,
+        dotColor: Color?,
+        selected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if let dotColor {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 5, height: 5)
+                }
+                Text(title)
+                    .font(.system(size: 10.5, weight: selected ? .semibold : .medium))
+                    .foregroundStyle(selected ? DeckPalette.textPrimary : DeckPalette.textSecondary)
+                if let count, count > 0 {
+                    Text("\(count)")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(selected ? DeckPalette.textPrimary : DeckPalette.textTertiary)
+                }
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3.5)
+            .background(
+                selected ? liftedThumbFill : Color.clear,
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
+            .shadow(color: selected ? Color.black.opacity(scheme == .dark ? 0.22 : 0.08) : .clear, radius: 1.5, x: 0, y: 0.5)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var pageControlPill: some View {
+        HStack(spacing: 2) {
+            Button { store.input(.previousPage) } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 9, weight: .bold))
+                    .frame(width: 18, height: 18)
+            }
+            .buttonStyle(.plain)
+            .disabled(store.page == 0)
+            .opacity(store.page == 0 ? 0.32 : 0.85)
+
+            Text("\(store.page + 1)/\(store.pageCount)")
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundStyle(DeckPalette.textSecondary)
+
+            Button { store.input(.nextPage) } label: {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .bold))
+                    .frame(width: 18, height: 18)
+            }
+            .buttonStyle(.plain)
+            .disabled(store.page + 1 >= store.pageCount)
+            .opacity(store.page + 1 >= store.pageCount ? 0.32 : 0.85)
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 2)
+        .background(neutralTrackFill, in: Capsule())
+    }
+
+    // MARK: - Contextual Actionable Alert Strip
+
+    private var alertStripSection: some View {
+        VStack(spacing: 4) {
+            if let firstError = store.errors.first {
+                HStack(spacing: 7) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(DeckPalette.signalAmber)
+                    Text(firstError)
+                        .font(.system(size: 11))
+                        .foregroundStyle(DeckPalette.textSecondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button("重试") { store.input(.refresh) }
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(DeckPalette.accent)
+                        .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(neutralCardFill, in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8.5, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.7))
+            } else if let firstMissing = missingPermissions.first {
+                let message = missingPermissions.count == 1
+                    ? "需要「\(firstMissing.kind.title)」权限"
+                    : "需要「\(firstMissing.kind.title)」等 \(missingPermissions.count) 项权限"
+                HStack(spacing: 7) {
+                    Image(systemName: "checkmark.shield")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(DeckPalette.signalAmber)
+                    Text(message)
+                        .font(.system(size: 11))
+                        .foregroundStyle(DeckPalette.textSecondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button("前往授权") { onOpenSettings(.permissions) }
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(DeckPalette.accent)
+                        .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(neutralCardFill, in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8.5, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.7))
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.bottom, 5)
+    }
+
+    // MARK: - Progressive Two-Tier Session List
+
+    private var sessionListSection: some View {
+        let hasAnyVisible = !attentionSessions.isEmpty || !secondarySessions.isEmpty || !boundEmptySlots.isEmpty
+        let showContextualBar = interaction.focusedSessionID != nil
+            || interaction.filter != .all
+            || interaction.selectedProjectID != nil
+
+        return VStack(spacing: 0) {
+            if store.sessions.isEmpty && boundEmptySlots.isEmpty {
+                emptyPopoverState
+            } else if !hasAnyVisible {
+                filteredEmptyState
+            } else {
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 9) {
+                        if !attentionSessions.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                sectionCaption(title: "需要处理", count: attentionSessions.count)
+                                VStack(spacing: 4) {
+                                    ForEach(attentionSessions) { session in
+                                        sessionItemWithDrawer(session: session, emphasized: true)
+                                    }
+                                }
+                            }
+                        }
+
+                        if !secondarySessions.isEmpty || !boundEmptySlots.isEmpty {
+                            VStack(alignment: .leading, spacing: 3) {
+                                if !attentionSessions.isEmpty || store.pageCount > 1 || interaction.filter == .running {
+                                    HStack {
+                                        sectionCaption(
+                                            title: interaction.filter == .running
+                                                ? "工作中"
+                                                : (attentionSessions.isEmpty ? "会话" : "其他"),
+                                            count: secondarySessions.count + boundEmptySlots.count
+                                        )
+                                        if store.pageCount > 1 && store.allProjects.count > 1 && interaction.filter == .all {
+                                            pageControlPill
+                                        }
+                                    }
+                                }
+                                VStack(spacing: 2) {
+                                    ForEach(secondarySessions) { session in
+                                        sessionItemWithDrawer(session: session, emphasized: false)
+                                    }
+                                    ForEach(boundEmptySlots) { slot in
+                                        PopoverBoundEmptySlotRow(
+                                            slotNumber: slot.index + 1,
+                                            project: slot.project,
+                                            onActivate: { store.activateSlot(slot.index) }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.top, 4)
+                    .padding(.bottom, showContextualBar ? 5 : 8)
+                }
+                .frame(maxHeight: 332)
+
+                // Progressive keyboard/filter hint: invisible at rest, appears only when actively navigating or filtering
+                if showContextualBar {
+                    popoverDivider
+                        .opacity(0.6)
+                    HStack(spacing: 10) {
+                        if interaction.focusedSessionID != nil {
+                            Text("↩ 打开 T3 · ⌘K 指令 · Esc 返回")
+                                .font(.system(size: 10))
+                                .foregroundStyle(DeckPalette.textTertiary)
+                        }
+                        Spacer()
+                        if interaction.filter != .all || interaction.selectedProjectID != nil {
+                            Button("重置筛选") {
+                                withAnimation(.easeInOut(duration: 0.14)) {
+                                    interaction.filter = .all
+                                    interaction.selectedProjectID = nil
+                                }
+                            }
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(DeckPalette.accent)
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 5.5)
+                }
+            }
+        }
+    }
+
+    private func sessionItemWithDrawer(session: DeckSession, emphasized: Bool) -> some View {
+        let slotNum = slotNumber(for: session.id)
+        let isFocused = interaction.focusedSessionID == session.id
+        let isExpanded = interaction.quickCommandSessionID == session.id
+        let isPinnedFav = store.preferences.favorites.contains(session.id) || session.thread.pinned == true
+
+        return VStack(spacing: 0) {
+            PopoverSessionRow(
+                session: session,
+                slotNumber: slotNum,
+                emphasized: emphasized,
+                focused: isFocused,
+                drawerOpen: isExpanded,
+                isFavorite: isPinnedFav,
+                onOpenT3: {
+                    interaction.focusedSessionID = session.id
+                    if let slotNum, store.page == 0, !session.hasUnseenError, session.state != .waiting {
+                        store.activateSlot(slotNum - 1)
+                    } else {
+                        store.openSession(session)
+                    }
+                },
+                onToggleQuickCommands: {
+                    withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                        interaction.toggleQuickCommands(for: session.id)
+                    }
+                },
+                onInspect: { onInspectSession(session) },
+                onToggleFavorite: { store.toggleFavorite(session) }
+            )
+
+            if isExpanded {
+                QuickCommandDrawerView(
+                    session: session,
+                    commands: store.preferences.commands,
+                    promptText: $interaction.quickPromptText,
+                    disabled: session.stale || store.isSending,
+                    onSelectCommand: { prompt in
+                        interaction.quickCommandSessionID = nil
+                        interaction.quickPromptText = ""
+                        onPrepareCommand(session, prompt)
+                    },
+                    onInspectInDeck: {
+                        interaction.quickCommandSessionID = nil
+                        onInspectSession(session)
+                    }
+                )
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+    }
+
+    private func sectionCaption(title: String, count: Int) -> some View {
+        HStack(spacing: 5) {
+            Text(title)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(DeckPalette.textTertiary)
+            Text("\(count)")
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .foregroundStyle(DeckPalette.textTertiary.opacity(0.75))
+            Spacer()
+        }
+        .padding(.horizontal, 6)
+    }
+
+    private var filteredEmptyState: some View {
+        VStack(spacing: 7) {
+            Text("当前筛选下暂无会话")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(DeckPalette.textSecondary)
+            Button("查看全部") {
+                withAnimation(.easeInOut(duration: 0.14)) {
+                    interaction.filter = .all
+                    interaction.selectedProjectID = nil
+                }
+            }
+            .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+        }
+        .padding(.vertical, 22)
+        .frame(maxWidth: .infinity)
+    }
+
+    private var emptyPopoverState: some View {
+        VStack(spacing: 7) {
+            Image(systemName: "rectangle.stack")
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(DeckPalette.textTertiary)
+
+            Text("暂无活跃 T3 会话")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(DeckPalette.textPrimary)
+
+            Text("打开 T3 Code 或在设置中添加监控目录。")
+                .font(.system(size: 11))
+                .foregroundStyle(DeckPalette.textSecondary)
+
+            HStack(spacing: 7) {
+                Button("刷新") { store.input(.refresh) }
+                    .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                Button("配置项目…") { onOpenSettings(.workspaces) }
+                    .buttonStyle(DeckProminentButtonStyle(compact: true))
+            }
+            .padding(.top, 3)
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 20)
+        .frame(maxWidth: .infinity)
+    }
+
+    // MARK: - Streamlined Control Center Quick Modules
+
+    private var quickControlsSection: some View {
+        VStack(spacing: 7) {
+            HStack(spacing: 6) {
+                Menu {
+                    Button {
+                        applyLightingPreset(.standard)
+                    } label: {
+                        HStack {
+                            Text("默认动效")
+                            if store.preferences.followSlot == SessionBoard.dynamicAmbient && store.preferences.lighting == .standard {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                    Button {
+                        applyLightingPreset(.focus)
+                    } label: {
+                        HStack {
+                            Text("静谧专注")
+                            if store.preferences.followSlot == SessionBoard.dynamicAmbient && store.preferences.lighting == .focus {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                    Button {
+                        applyLightingPreset(.minimal)
+                    } label: {
+                        HStack {
+                            Text("极简纯色")
+                            if store.preferences.followSlot == SessionBoard.dynamicAmbient && store.preferences.lighting == .minimal {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                    Divider()
+                    Button {
+                        store.edit(.followSlot(-1))
+                    } label: {
+                        HStack {
+                            Text("关闭光幕")
+                            if store.preferences.followSlot == -1 { Image(systemName: "checkmark") }
+                        }
+                    }
+                    Divider()
+                    Button("打开灯光工作室…") { onOpenLighting() }
+                } label: {
+                    controlCenterModule(
+                        icon: "sparkles",
+                        title: "氛围灯",
+                        value: currentLightingLabel,
+                        active: store.preferences.followSlot != -1,
+                        hasChevron: true
+                    )
+                }
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+                .menuIndicator(.hidden)
+
+                Button {
+                    store.edit(.hotkeys(!store.preferences.globalHotkeys))
+                } label: {
+                    controlCenterModule(
+                        icon: "command",
+                        title: "快捷键",
+                        value: store.preferences.globalHotkeys ? "已开启" : "已关闭",
+                        active: store.preferences.globalHotkeys,
+                        hasChevron: false
+                    )
+                }
+                .buttonStyle(TactilePadStyle(scale: 0.97))
+
+                Button {
+                    store.edit(.notifications(!store.preferences.notifications))
+                } label: {
+                    controlCenterModule(
+                        icon: store.preferences.notifications ? "bell.fill" : "bell.slash",
+                        title: "通知",
+                        value: store.preferences.notifications ? "已开启" : "已关闭",
+                        active: store.preferences.notifications,
+                        hasChevron: false
+                    )
+                }
+                .buttonStyle(TactilePadStyle(scale: 0.97))
+            }
+
+            if !store.preferences.profiles.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "tray.full")
+                        .font(.system(size: 10))
+                        .foregroundStyle(DeckPalette.textTertiary)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 4) {
+                            ForEach(store.preferences.profiles) { profile in
+                                let matched = isCurrentProfile(profile)
+                                Button {
+                                    store.edit(.applyProfile(profile.id))
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        if matched {
+                                            Circle()
+                                                .fill(DeckPalette.accent)
+                                                .frame(width: 4.5, height: 4.5)
+                                        }
+                                        Text(profile.name)
+                                            .font(.system(size: 10.5, weight: matched ? .semibold : .medium))
+                                            .foregroundStyle(matched ? DeckPalette.textPrimary : DeckPalette.textSecondary)
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.horizontal, 7.5)
+                                    .padding(.vertical, 3)
+                                    .background(matched ? liftedThumbFill : neutralTrackFill, in: Capsule())
+                                }
+                                .buttonStyle(TactilePadStyle(scale: 0.96))
+                            }
+                        }
+                    }
+                }
+                .padding(.top, 1)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+    }
+
+    private func isCurrentProfile(_ profile: DeckProfile) -> Bool {
+        let sameCommands = profile.commands.map { ($0.title, $0.prompt) }.elementsEqual(
+            store.preferences.commands.map { ($0.title, $0.prompt) },
+            by: ==
+        )
+        let savedLighting = (profile.lighting ?? .standard).normalized()
+        return sameCommands
+            && profile.colors == store.preferences.colors
+            && profile.followSlot == store.preferences.followSlot
+            && savedLighting == store.preferences.lighting.normalized()
+    }
+
+    /// Authentic macOS Control Center tile: neutral frosted container, unified System Blue circular badge when ON.
+    private func controlCenterModule(
+        icon: String,
+        title: String,
+        value: String,
+        active: Bool,
+        hasChevron: Bool
+    ) -> some View {
+        HStack(spacing: 7.5) {
+            ZStack {
+                Circle()
+                    .fill(active ? DeckPalette.accent : (scheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.08)))
+                Image(systemName: icon)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(active ? Color.white : DeckPalette.textSecondary)
+            }
+            .frame(width: 23, height: 23)
+
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(DeckPalette.textPrimary)
+                        .lineLimit(1)
+                    if hasChevron {
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 7.5, weight: .semibold))
+                            .foregroundStyle(DeckPalette.textTertiary)
+                    }
+                }
+                Text(value)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(DeckPalette.textSecondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6.5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(neutralCardFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(DeckPalette.border, lineWidth: 0.7)
+        )
+    }
+
+    // MARK: - Footer
+
+    private var footerSection: some View {
+        HStack(spacing: 6) {
+            PopoverFooterButton(title: "打开控制台", shortcut: "⌘O", icon: "square.grid.2x2", action: onOpenDashboard)
+            Spacer()
+            PopoverFooterButton(title: "设置…", shortcut: "⌘,", icon: "gearshape", badgeDot: missingPermissionCount > 0) {
+                onOpenSettings(missingPermissionCount > 0 ? .permissions : .general)
+            }
+            PopoverFooterButton(title: "退出", shortcut: "⌘Q", icon: nil, action: onQuit)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7.5)
+    }
+
+    // MARK: - Neutral Material Tokens
+
+    private var neutralCardFill: Color {
+        scheme == .dark ? Color.white.opacity(0.055) : Color.white.opacity(0.76)
+    }
+
+    private var neutralPillFill: Color {
+        scheme == .dark ? Color.white.opacity(0.065) : Color.black.opacity(0.045)
+    }
+
+    private var neutralTrackFill: Color {
+        scheme == .dark ? Color.white.opacity(0.05) : Color.black.opacity(0.05)
+    }
+
+    private var liftedThumbFill: Color {
+        scheme == .dark ? Color.white.opacity(0.14) : Color.white
+    }
+
+    private var popoverDivider: some View {
+        Rectangle()
+            .fill(scheme == .dark ? Color.white.opacity(0.085) : Color.black.opacity(0.085))
+            .frame(height: 1)
+    }
+
+    private func applyLightingPreset(_ preset: AmbientLightingConfig) {
+        if store.preferences.followSlot != SessionBoard.dynamicAmbient {
+            store.edit(.followSlot(SessionBoard.dynamicAmbient))
+        }
+        store.edit(.updateLighting(preset))
+    }
+
+    private func popoverIconButton(
+        icon: String,
+        active: Bool = false,
+        spinning: Bool = false,
+        help: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Group {
+                if spinning {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.68)
+                } else {
+                    Image(systemName: icon)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(active ? DeckPalette.accent : DeckPalette.textSecondary)
+                }
+            }
+            .frame(width: 26, height: 26)
+            .background(active ? DeckPalette.accentSoft : neutralTrackFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(TactilePadStyle(scale: 0.94))
+        .help(help)
+        .accessibilityLabel(help)
+    }
+}
+
+// MARK: - Two-Tier Progressive Session Row & Inline Quick Command Drawer
+
+private struct PopoverSessionRow: View {
+    @Environment(\.colorScheme) private var scheme
+    let session: DeckSession
+    let slotNumber: Int?
+    let emphasized: Bool
+    let focused: Bool
+    let drawerOpen: Bool
+    let isFavorite: Bool
+    let onOpenT3: () -> Void
+    let onToggleQuickCommands: () -> Void
+    let onInspect: () -> Void
+    let onToggleFavorite: () -> Void
+
+    @State private var hovered = false
+    @State private var cmdHovered = false
+
+    private var isActiveOrUrgent: Bool {
+        emphasized || session.hasUnseenError || session.state == .waiting || session.state == .running || session.stale
+    }
+
+    private var isCompactQuietRow: Bool {
+        !isActiveOrUrgent && !focused && !drawerOpen
+    }
+
+    private var showQuickCommandTrigger: Bool {
+        hovered || focused || drawerOpen
+    }
+
+    private var signalDotColor: Color {
+        if session.stale { return DeckPalette.textTertiary }
+        if session.hasUnseenError || session.state == .error { return DeckPalette.signalRed }
+        switch session.state {
+        case .waiting: return DeckPalette.signalAmber
+        case .running: return DeckPalette.signalBlue
+        case .done, .idle, .unknown, .empty: return DeckPalette.textTertiary.opacity(0.55)
+        case .error: return DeckPalette.signalRed
+        }
+    }
+
+    private var statusText: String {
+        if session.stale { return "已断开" }
+        if session.hasUnseenError { return "失败" }
+        if session.state == .waiting, let pending = session.thread.pendingRequestCount, pending > 0 {
+            return "待审批 \(pending)"
+        }
+        return session.state.title
+    }
+
+    private var statusTextColor: Color {
+        if session.stale { return DeckPalette.textTertiary }
+        if session.hasUnseenError { return DeckPalette.signalRed }
+        if session.state == .waiting { return DeckPalette.signalAmber }
+        if session.state == .running { return DeckPalette.textPrimary }
+        return DeckPalette.textTertiary
+    }
+
+    /// Clean non-redundant second-line metadata: project + relative time (stale status noted only if disconnected).
+    private var subtitleLine: String {
+        let rel = DeckTimeFormatter.shortRelative(session.thread.updatedAt)
+        var parts: [String] = [session.project.name]
+        if let rel {
+            parts.append(rel)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Button(action: onOpenT3) {
+                HStack(spacing: 8) {
+                    slotIndicator
+
+                    if isCompactQuietRow {
+                        // Ultra-clean 1-line layout for quiet done/idle sessions
+                        HStack(spacing: 4) {
+                            Text(session.thread.title)
+                                .font(.system(size: 12, weight: .regular))
+                                .foregroundStyle(DeckPalette.textPrimary.opacity(0.92))
+                                .lineLimit(1)
+                            if isFavorite {
+                                Image(systemName: "pin.fill")
+                                    .font(.system(size: 7.5))
+                                    .foregroundStyle(DeckPalette.textTertiary)
+                            }
+                        }
+
+                        Spacer(minLength: 4)
+
+                        if !showQuickCommandTrigger {
+                            HStack(spacing: 3.5) {
+                                if session.state == .done {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 8.5, weight: .semibold))
+                                        .foregroundStyle(DeckPalette.textTertiary)
+                                }
+                                Text(DeckTimeFormatter.shortRelative(session.thread.updatedAt) ?? session.state.title)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(DeckPalette.textTertiary)
+                            }
+                            .fixedSize()
+                        }
+                    } else {
+                        // Rich 2-line layout for urgent, running, or focused sessions
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 4) {
+                                Text(session.thread.title)
+                                    .font(.system(size: 12, weight: emphasized ? .semibold : .medium))
+                                    .foregroundStyle(DeckPalette.textPrimary)
+                                    .lineLimit(1)
+                                if isFavorite {
+                                    Image(systemName: "pin.fill")
+                                        .font(.system(size: 8))
+                                        .foregroundStyle(DeckPalette.textTertiary)
+                                }
+                            }
+
+                            Text(subtitleLine)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(DeckPalette.textSecondary)
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        QuietStatusLabel(title: statusText, dotColor: signalDotColor, textColor: statusTextColor)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("\(session.thread.title)（\(session.project.name)）· 点击或按 ↩ 在 T3 Code 中打开")
+
+            // Progressive quick-command trigger: hidden at rest to avoid repetitive stacked boxes
+            if showQuickCommandTrigger {
+                Button(action: onToggleQuickCommands) {
+                    Image(systemName: drawerOpen ? "chevron.up" : "paperplane")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle((drawerOpen || cmdHovered) ? DeckPalette.accent : DeckPalette.textSecondary)
+                        .frame(width: 22, height: 22)
+                        .background(
+                            (drawerOpen || cmdHovered)
+                                ? DeckPalette.accentSoft
+                                : (scheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.06)),
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+                .onHover { cmdHovered = $0 }
+                .help(drawerOpen ? "收起快捷指令（Esc）" : "发送快捷指令（⌘K）")
+                .transition(.opacity)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, isCompactQuietRow ? 6 : 7.5)
+        .background(rowBackground, in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                .strokeBorder(rowBorder, lineWidth: focused ? 1.15 : 0.7)
+        )
+        .onHover { hovered = $0 }
+        .contextMenu {
+            Button("在 T3 Code 中打开", action: onOpenT3)
+            Button("发送快捷指令…", action: onToggleQuickCommands)
+            Button("在主控制台查看", action: onInspect)
+            Divider()
+            Button(isFavorite ? "取消固定收藏" : "固定到收藏", action: onToggleFavorite)
+            Button("拷贝会话标题") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(session.thread.title, forType: .string)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var slotIndicator: some View {
+        if let slotNumber {
+            Text("A\(slotNumber)")
+                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(focused ? .white : (emphasized ? DeckPalette.textPrimary : DeckPalette.textTertiary))
+                .frame(width: 24, height: 19)
+                .background(
+                    focused
+                        ? DeckPalette.accent
+                        : (emphasized
+                            ? (scheme == .dark ? Color.white.opacity(0.09) : Color.black.opacity(0.06))
+                            : (scheme == .dark ? Color.white.opacity(0.045) : Color.black.opacity(0.035))),
+                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                )
+        } else {
+            Circle()
+                .fill(signalDotColor)
+                .frame(width: 6.5, height: 6.5)
+                .frame(width: 24)
+        }
+    }
+
+    private var rowBackground: Color {
+        if focused {
+            return scheme == .dark ? Color.white.opacity(0.11) : Color.white.opacity(0.95)
+        }
+        if hovered {
+            return scheme == .dark ? Color.white.opacity(0.075) : Color.black.opacity(0.045)
+        }
+        if emphasized {
+            return scheme == .dark ? Color.white.opacity(0.05) : Color.white.opacity(0.78)
+        }
+        return Color.clear
+    }
+
+    private var rowBorder: Color {
+        if focused { return DeckPalette.accent.opacity(0.78) }
+        if emphasized { return DeckPalette.border.opacity(0.9) }
+        return Color.clear
+    }
+}
+
+private struct QuickCommandDrawerView: View {
+    @Environment(\.colorScheme) private var scheme
+    let session: DeckSession
+    let commands: [DeckCommand]
+    @Binding var promptText: String
+    let disabled: Bool
+    let onSelectCommand: (String) -> Void
+    let onInspectInDeck: () -> Void
+
+    private var canSubmitCustom: Bool {
+        !disabled && !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text("快捷指令")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(DeckPalette.textSecondary)
+                Spacer()
+                Button("在控制台展开") { onInspectInDeck() }
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(DeckPalette.accent)
+                    .buttonStyle(.plain)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(Array(commands.enumerated()), id: \.element.id) { idx, cmd in
+                        Button {
+                            onSelectCommand(cmd.prompt)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text("C\(idx + 1)")
+                                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(DeckPalette.textTertiary)
+                                Text(cmd.title)
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(DeckPalette.textPrimary)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 7.5)
+                            .padding(.vertical, 4.5)
+                            .background(DeckPalette.surface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(DeckPalette.borderStrong, lineWidth: 0.75))
+                        }
+                        .buttonStyle(TactilePadStyle(scale: 0.96))
+                        .disabled(disabled)
+                        .help(cmd.prompt)
+                    }
+                }
+                .padding(.trailing, 14)
+            }
+            .mask(
+                HStack(spacing: 0) {
+                    Rectangle().fill(.black)
+                    LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                        .frame(width: 18)
+                }
+            )
+
+            HStack(spacing: 6) {
+                TextField("输入自定义指令…", text: $promptText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(DeckPalette.textPrimary)
+                    .onSubmit {
+                        if canSubmitCustom {
+                            onSelectCommand(promptText)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5.5)
+                    .background(DeckPalette.inputWell, in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 7.5, style: .continuous).strokeBorder(DeckPalette.borderStrong, lineWidth: 0.8))
+
+                Button {
+                    onSelectCommand(promptText)
+                } label: {
+                    Image(systemName: "paperplane.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 26, height: 24)
+                        .background(
+                            canSubmitCustom ? DeckPalette.accent : DeckPalette.textTertiary.opacity(0.35),
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSubmitCustom)
+            }
+        }
+        .padding(9)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(scheme == .dark ? Color.black.opacity(0.24) : Color.black.opacity(0.03))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(DeckPalette.borderStrong, lineWidth: 0.75)
+        )
+        .padding(.top, 4)
+    }
+}
+
+private struct PopoverBoundEmptySlotRow: View {
+    @Environment(\.colorScheme) private var scheme
+    let slotNumber: Int
+    let project: DeckProject
+    let onActivate: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: onActivate) {
+            HStack(spacing: 8) {
+                Text("A\(slotNumber)")
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(DeckPalette.textTertiary)
+                    .frame(width: 24, height: 19)
+                    .background(
+                        scheme == .dark ? Color.white.opacity(0.045) : Color.black.opacity(0.035),
+                        in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    )
+                Text(project.name)
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(DeckPalette.textSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(hovered ? "新建会话" : "已绑定")
+                    .font(.system(size: 10))
+                    .foregroundStyle(hovered ? DeckPalette.accent : DeckPalette.textTertiary)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(
+                hovered ? (scheme == .dark ? Color.white.opacity(0.075) : Color.black.opacity(0.045)) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+    }
+}
+
+private struct PopoverFooterButton: View {
+    @Environment(\.colorScheme) private var scheme
+    let title: String
+    let shortcut: String
+    let icon: String?
+    var badgeDot: Bool = false
+    var destructive: Bool = false
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if let icon {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: icon)
+                            .font(.system(size: 11, weight: .medium))
+                        if badgeDot {
+                            Circle()
+                                .fill(DeckPalette.signalAmber)
+                                .frame(width: 5, height: 5)
+                                .offset(x: 2.5, y: -2)
+                        }
+                    }
+                }
+                Text(title)
+                    .font(.system(size: 11.5, weight: .medium))
+                Text(shortcut)
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(DeckPalette.textTertiary)
+            }
+            .foregroundStyle(destructive ? DeckPalette.signalRed : DeckPalette.textPrimary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                hovered ? (scheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.055)) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+    }
+}

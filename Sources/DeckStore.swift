@@ -80,6 +80,22 @@ import Foundation
     var pendingCount: Int { board.pendingCount }
     var runningCount: Int { board.runningCount }
     var errorCount: Int { board.errorCount }
+    var isHardwareConnected: Bool {
+        preferences.nativeKeyboard && (hardwareMessage.contains("已连接") || hardwareMessage.contains("0.4.1"))
+    }
+    var isAmbientHardwareActive: Bool {
+        preferences.nativeAmbient && ambientLive.snapshot.hardwareActive
+    }
+    var attentionSessions: [DeckSession] {
+        sessions.filter { !$0.stale && ($0.hasUnseenError || $0.state == .waiting) }
+            .sorted { lhs, rhs in
+                if lhs.hasUnseenError != rhs.hasUnseenError { return lhs.hasUnseenError }
+                let lPending = lhs.thread.pendingRequestCount ?? 0
+                let rPending = rhs.thread.pendingRequestCount ?? 0
+                if lPending != rPending { return lPending > rPending }
+                return (lhs.thread.updatedAt ?? "") > (rhs.thread.updatedAt ?? "")
+            }
+    }
 
     func startPolling() {
         guard polling == nil else { return }
@@ -171,6 +187,25 @@ import Foundation
         }
     }
     func prioritize() { board.prioritize(favorites: preferences.favorites); publishBoardUpdate() }
+    func selectSession(_ id: String) { board.selectSession(id); publishBoardUpdate() }
+    @discardableResult
+    func selectNextSession(matching predicate: (DeckSession) -> Bool) -> DeckSession? {
+        let matches = sessions.filter(predicate)
+        guard !matches.isEmpty else { return nil }
+        let next: DeckSession
+        if let currentID = selectedID,
+           let idx = matches.firstIndex(where: { $0.id == currentID }) {
+            next = matches[(idx + 1) % matches.count]
+        } else {
+            next = matches[0]
+        }
+        if let activeFilter = board.filter, activeFilter != next.project.id {
+            board.setFilter(nil)
+        }
+        board.selectSession(next.id)
+        publishBoardUpdate()
+        return next
+    }
     func toggleFavorite(_ session: DeckSession) { edit(.toggleFavorite(session.id)) }
     @discardableResult
     func addProject(_ path: String) -> Bool { edit(.addProject(path)) }

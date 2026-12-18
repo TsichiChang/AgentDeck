@@ -31,11 +31,11 @@ enum DeckPermissionKind: String, CaseIterable, Identifiable, Sendable {
     var scopeSummary: String {
         switch self {
         case .accessibility:
-            "按下未绑定工程的 A1–A6 槽位时，自动切到 T3 Code 并触发 ⌘1–6 快捷键。"
+            "未绑定槽位自动切到 T3 并触发 ⌘1–6 快捷键。"
         case .inputMonitoring:
-            "连接 MADE90 实体键盘 0xFF00 Codex 专有接口，接收六键输入并同步按键状态灯（不监听普通打字）。"
+            "读取 MADE90 专有接口并同步六键状态灯，不监听普通打字。"
         case .notifications:
-            "任务完成、等待审批或失败时推送隐私安全横幅（锁屏与横幅不暴露项目名和会话标题）。"
+            "任务完成、等待审批或失败时推送隐私安全通知横幅。"
         }
     }
 
@@ -140,19 +140,19 @@ struct DeckPermissionRequirement: Equatable, Sendable {
                 kind: .accessibility,
                 status: snapshot.accessibility,
                 neededByCurrentConfig: hasUnboundSlot,
-                reasonBadge: hasUnboundSlot ? "A1–A6 快捷切 T3" : "全槽位已绑定 · 可选"
+                reasonBadge: hasUnboundSlot ? "未绑定槽位需要" : "可选"
             ),
             DeckPermissionRequirement(
                 kind: .inputMonitoring,
                 status: snapshot.inputMonitoring,
                 neededByCurrentConfig: preferences.nativeKeyboard,
-                reasonBadge: preferences.nativeKeyboard ? "实体 MADE90 已开启" : "仅实体键盘需要"
+                reasonBadge: preferences.nativeKeyboard ? "实体键盘已开启" : "未启用"
             ),
             DeckPermissionRequirement(
                 kind: .notifications,
                 status: snapshot.notifications,
                 neededByCurrentConfig: preferences.notifications,
-                reasonBadge: preferences.notifications ? "系统通知已开启" : "未开启通知 · 可选"
+                reasonBadge: preferences.notifications ? "通知已开启" : "未启用"
             )
         ]
     }
@@ -285,6 +285,27 @@ enum DeckSigningStatus: Equatable, Sendable {
     func openSystemSettings(for kind: DeckPermissionKind) {
         guard let url = kind.systemSettingsURL else { return }
         NSWorkspace.shared.open(url)
+    }
+
+    func sendTestNotification(completion: @escaping @MainActor (String) -> Void) {
+        guard Bundle.main.bundleIdentifier != nil else {
+            completion("当前运行环境未包含应用包标识，无法发送系统通知。")
+            return
+        }
+        let content = UNMutableNotificationContent()
+        content.title = "AgentDeck · 通知测试"
+        content.body = "这是一条隐私安全测试横幅，不包含任何项目或会话名称。"
+        content.sound = .default
+        let req = UNNotificationRequest(identifier: "agentdeck-test-\(UUID().uuidString)", content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req) { error in
+            Task { @MainActor in
+                if let error {
+                    completion("测试通知发送失败：\(error.localizedDescription)")
+                } else {
+                    completion("已发送测试通知；若未弹出请检查系统专注模式设置。")
+                }
+            }
+        }
     }
 
     func revealAppInFinder() {
