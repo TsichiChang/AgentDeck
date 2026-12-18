@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import SQLite3
@@ -23,10 +24,12 @@ extension T3Serving {
 
 struct T3Client: T3Serving, Sendable {
     let executable: String
+    private let stateDatabasePath: String?
     private let stateCache: StateCache?
 
     init(executable: String, stateDatabasePath: String? = nil) {
         self.executable = executable
+        self.stateDatabasePath = stateDatabasePath
         self.stateCache = stateDatabasePath.map { StateCache(databasePath: $0) }
     }
 
@@ -54,10 +57,32 @@ struct T3Client: T3Serving, Sendable {
         if let stateCache, let cached = await stateCache.cachedProjects() {
             return cached
         }
-        let dbPath = Self.defaultDatabasePath()
+        let dbPath = stateDatabasePath ?? Self.defaultDatabasePath()
         return await Task.detached(priority: .utility) {
             Self.readProjects(databasePath: dbPath)
         }.value
+    }
+
+    static func normalizePath(_ raw: String) -> String {
+        URL(fileURLWithPath: (raw as NSString).expandingTildeInPath).standardizedFileURL.path
+    }
+
+    /// Stable RFC 4122-shaped deterministic UUID for non-UUID SQLite `project_id` values
+    /// so discovered projects keep consistent identity across refreshes without breaking filters or slot bindings.
+    static func stableProjectID(rawID: String?, normalizedPath: String) -> UUID {
+        if let rawID, let parsed = UUID(uuidString: rawID) {
+            return parsed
+        }
+        let seed = (rawID?.isEmpty == false ? rawID! : normalizedPath)
+        var digest = Array(SHA256.hash(data: Data(("agentdeck.project:" + seed).utf8)))
+        digest[6] = (digest[6] & 0x0F) | 0x50
+        digest[8] = (digest[8] & 0x3F) | 0x80
+        return UUID(uuid: (
+            digest[0], digest[1], digest[2], digest[3],
+            digest[4], digest[5], digest[6], digest[7],
+            digest[8], digest[9], digest[10], digest[11],
+            digest[12], digest[13], digest[14], digest[15]
+        ))
     }
 
     /// Strictly read-only discovery of active T3 project folders from T3 Code's
@@ -66,7 +91,7 @@ struct T3Client: T3Serving, Sendable {
     static func readProjects(databasePath: String) -> [DeckProject] {
         guard FileManager.default.isReadableFile(atPath: databasePath) else { return [] }
         var db: OpaquePointer?
-        guard sqlite3_open_v2(databasePath, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
+        guard sqlite3_open_v2(databasePath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK, let db else {
             if let db { sqlite3_close(db) }
             return []
         }
@@ -85,19 +110,14 @@ struct T3Client: T3Serving, Sendable {
         var projects: [DeckProject] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
             guard let pathPtr = sqlite3_column_text(stmt, 1) else { continue }
-            let rawPath = String(cString: pathPtr)
-            let normalized = URL(fileURLWithPath: (rawPath as NSString).expandingTildeInPath).standardizedFileURL.path
+            let normalized = normalizePath(String(cString: pathPtr))
             var isDir: ObjCBool = false
             guard !normalized.isEmpty,
                   FileManager.default.fileExists(atPath: normalized, isDirectory: &isDir),
                   isDir.boolValue,
                   seen.insert(normalized).inserted else { continue }
-            let id: UUID
-            if let idPtr = sqlite3_column_text(stmt, 0), let parsed = UUID(uuidString: String(cString: idPtr)) {
-                id = parsed
-            } else {
-                id = UUID()
-            }
+            let rawID = sqlite3_column_text(stmt, 0).map { String(cString: $0) }
+            let id = stableProjectID(rawID: rawID, normalizedPath: normalized)
             projects.append(DeckProject(id: id, path: normalized))
         }
         return projects
@@ -216,7 +236,12 @@ struct T3Client: T3Serving, Sendable {
         process.arguments = args
         var env = ProcessInfo.processInfo.environment
         let home = fm.homeDirectoryForCurrentUser.path
-        env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:" + (env["PATH"] ?? "")
+        let defaultPATH = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        if let existing = env["PATH"], !existing.isEmpty {
+            env["PATH"] = "\(defaultPATH):\(existing)"
+        } else {
+            env["PATH"] = defaultPATH
+        }
         process.environment = env
         process.standardInput = inp; process.standardOutput = out; process.standardError = err
         process.terminationHandler = { _ in controller.markTerminated() }
@@ -227,8 +252,15 @@ struct T3Client: T3Serving, Sendable {
         }
         if process.isRunning {
             process.terminate()
-            // Give the owned CLI process time to exit before removing its temporary files.
+            // Give the owned CLI process time to exit cleanly before escalating to SIGKILL.
             controller.waitForGracefulExit(timeout: 0.25)
+            if process.isRunning {
+                let pid = process.processIdentifier
+                if pid > 0 {
+                    _ = Darwin.kill(pid, SIGKILL)
+                    controller.waitForGracefulExit(timeout: 0.15)
+                }
+            }
             if controller.isCancelled || Task.isCancelled { throw CancellationError() }
             throw T3Failure(message: "T3 请求超时。若操作已被接受，请到 T3 查看，不要直接重试。")
         }
@@ -377,7 +409,7 @@ struct T3Client: T3Serving, Sendable {
         }
 
         private static func normalizePath(_ raw: String) -> String {
-            URL(fileURLWithPath: (raw as NSString).expandingTildeInPath).standardizedFileURL.path
+            T3Client.normalizePath(raw)
         }
 
         private static func readFileStamp(databasePath: String) -> FileStamp? {
@@ -398,7 +430,7 @@ struct T3Client: T3Serving, Sendable {
         private static func readSnapshot(databasePath: String) -> Snapshot? {
             guard FileManager.default.isReadableFile(atPath: databasePath) else { return nil }
             var db: OpaquePointer?
-            guard sqlite3_open_v2(databasePath, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
+            guard sqlite3_open_v2(databasePath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK, let db else {
                 if let db { sqlite3_close(db) }
                 return nil
             }
@@ -469,7 +501,7 @@ struct T3Client: T3Serving, Sendable {
                       isDir.boolValue,
                       seen.insert(normalized).inserted else { continue }
                 let idStr = colText(projStmt, 0)
-                let id = UUID(uuidString: idStr) ?? UUID()
+                let id = T3Client.stableProjectID(rawID: idStr, normalizedPath: normalized)
                 projects.append(DeckProject(id: id, path: normalized))
                 let stamp = "\(globalWaitTag)|\(colText(projStmt, 2))|\(colText(projStmt, 3))|\(colText(projStmt, 4))|\(colText(projStmt, 5))|\(colText(projStmt, 6))|\(colText(projStmt, 7))"
                 projectStamps[normalized] = stamp

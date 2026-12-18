@@ -340,6 +340,18 @@ private func check(_ condition: Bool, _ description: String) throws {
         try await Task.sleep(for: .milliseconds(100)); readTask.cancel()
         do { _ = try await readTask.value; throw Failure(description: "Canceled process returned success") }
         catch is CancellationError { try check(Date().timeIntervalSince(started) < 2, "CLI cancellation terminates an in-flight read promptly") }
+
+        let stubbornCLI = dir.appendingPathComponent("stubborn-t3")
+        try Data("#!/bin/sh\ntrap '' TERM\n/bin/sleep 10\n".utf8).write(to: stubbornCLI)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stubbornCLI.path)
+        let stubbornStart = Date()
+        let stubbornTask = Task { try await T3Client(executable: stubbornCLI.path).list(project: project) }
+        try await Task.sleep(for: .milliseconds(100)); stubbornTask.cancel()
+        do { _ = try await stubbornTask.value; throw Failure(description: "Stubborn canceled process returned success") }
+        catch is CancellationError {
+            try check(Date().timeIntervalSince(stubbornStart) < 1.5,
+                      "CLI cancellation escalates to SIGKILL when a subprocess ignores SIGTERM")
+        }
     }
 
     private static func testHardwareHandshake() throws {
@@ -949,6 +961,19 @@ private func check(_ condition: Bool, _ description: String) throws {
             let text = try String(contentsOf: counterFile, encoding: .utf8)
             return text.split(separator: "\n").count
         }
+
+        // Cold listProjects() honors custom stateDatabasePath and produces deterministic UUIDs for non-UUID project_id rows
+        let nonUUIDDir = dir.appendingPathComponent("non-uuid-proj", isDirectory: true)
+        try FileManager.default.createDirectory(at: nonUUIDDir, withIntermediateDirectories: true)
+        try execSQL("INSERT INTO projection_projects VALUES ('proj_custom_slug_42', '\(nonUUIDDir.path)', '2026-12-18T00:00:02Z', NULL, NULL);")
+        let coldClient = T3Client(executable: countingCLI.path, stateDatabasePath: dbURL.path)
+        let firstColdProjects = await coldClient.listProjects()
+        let secondColdProjects = T3Client.readProjects(databasePath: dbURL.path)
+        let customFirst = firstColdProjects.first { $0.path == nonUUIDDir.path }
+        let customSecond = secondColdProjects.first { $0.path == nonUUIDDir.path }
+        try check(customFirst != nil && customFirst?.id == customSecond?.id
+            && firstColdProjects.contains(where: { $0.path == cachedProjectDir.path }),
+            "T3Client.listProjects honors custom stateDatabasePath and assigns deterministic IDs to non-UUID project rows")
 
         // First poll populates cache (1 list + 1 detail = 2 calls)
         await cachedClient.prepareRefresh(force: false)
