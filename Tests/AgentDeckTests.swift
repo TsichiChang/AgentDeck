@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import SQLite3
+import SwiftUI
 
 private func thread(_ id: String, status: String, pending: Int? = nil) -> T3Thread {
     T3Thread(threadId: id, projectId: "project", title: "Thread \(id)", link: nil, status: status, model: "test-model", providerInstanceId: nil, updatedAt: "2026-01-01T00:00:00Z", pinned: false, settled: nil, blockedOnThreadWait: false, pendingRequestCount: pending, archived: false)
@@ -1395,4 +1396,61 @@ private actor InteractionFlowFake: T3Serving {
     store.setHardwareConnected(true)
     try check(store.isHardwareConnected && boardUpdateCount == 3,
               "Explicit setHardwareConnected updates isHardwareConnected and notifies UI/menu bar")
+
+    // PopoverInteractionModel: partitioning, stale project auto-fallback, layered Escape, focus wraparound
+    let popover = PopoverInteractionModel()
+    let initialParts = popover.partitionSessions(in: store)
+    try check(initialParts.attention.map(\.id) == ["err-1", "wait-2", "wait-1"]
+        && !initialParts.secondary.contains(where: { $0.id == "err-1" || $0.id == "wait-2" || $0.id == "wait-1" }),
+        "PopoverInteractionModel partitions attention and secondary sessions without duplicates")
+    popover.selectedProjectID = UUID() // stale/removed project ID
+    try check(popover.effectiveProjectID(in: store) == nil && popover.visibleSessions(in: store).count == 5,
+              "PopoverInteractionModel falls back gracefully when selectedProjectID no longer exists")
+    popover.selectedProjectID = projA.id
+    popover.toggleFilter(.running)
+    popover.toggleQuickCommands(for: "run-1")
+    try check(popover.handleEscape() && popover.quickCommandSessionID == nil && popover.filter == .running,
+              "First Escape in popover dismisses quick-command drawer only")
+    try check(popover.handleEscape() && popover.filter == .all && popover.selectedProjectID == nil,
+              "Second Escape in popover resets active filters")
+    try check(!popover.handleEscape(), "Third Escape signals popover dismissal")
+    popover.moveFocus(by: 1, store: store)
+    let firstFocus = popover.focusedSessionID
+    popover.moveFocus(by: -1, store: store)
+    let wrappedFocus = popover.focusedSessionID
+    try check(firstFocus == "err-1" && wrappedFocus == popover.visibleSessions(in: store).last?.id,
+              "PopoverInteractionModel keyboard focus wraps cleanly at list boundaries")
+
+    // StatusBarIconRenderer tone/badge/tooltip priority & SettingsSearchIndex multi-token search
+    let errSig = MenuBarStatusSignature(running: 2, pending: 1, errors: 3, hasSyncError: true, style: .smartCount, hardwareConnected: true, ambientActive: true)
+    let waitSig = MenuBarStatusSignature(running: 2, pending: 4, errors: 0, hasSyncError: false, style: .statusDot, hardwareConnected: false, ambientActive: false)
+    let syncSig = MenuBarStatusSignature(running: 0, pending: 0, errors: 0, hasSyncError: true, style: .smartCount, hardwareConnected: false, ambientActive: false)
+    try check(StatusBarIconRenderer.tone(for: errSig) == .error
+        && StatusBarIconRenderer.badgeTitle(for: errSig) == " 3"
+        && StatusBarIconRenderer.tooltip(for: errSig).contains("MADE90 已连接")
+        && StatusBarIconRenderer.tone(for: waitSig) == .waiting
+        && StatusBarIconRenderer.badgeTitle(for: waitSig).isEmpty
+        && StatusBarIconRenderer.tone(for: syncSig) == .syncWarning,
+        "StatusBarIconRenderer prioritizes error > waiting > running > syncWarning and respects display style")
+
+    let searchHits = SettingsSearchIndex.search("made90 201")
+    let searchEmpty = SettingsSearchIndex.search("   ")
+    try check(searchHits.map(\.id) == ["made90-ambient"] && searchEmpty.isEmpty,
+              "SettingsSearchIndex precomputed haystack matches multi-token queries cleanly")
+
+    // DeckTimeFormatter relative labels & Color.deckHex sRGB round-trip
+    let refNow = DeckSession.parseISO8601("2026-12-18T12:00:00Z")!
+    try check(DeckTimeFormatter.shortRelative("2026-12-18T11:59:30Z", now: refNow) == "刚刚"
+        && DeckTimeFormatter.shortRelative("2026-12-18T11:45:00Z", now: refNow) == "15m"
+        && DeckTimeFormatter.shortRelative("2026-12-18T09:00:00Z", now: refNow) == "3h"
+        && DeckTimeFormatter.shortRelative("2026-12-16T12:00:00Z", now: refNow) == "2d"
+        && Color(deckHex: "2484FF").deckHex == "2484FF",
+        "DeckTimeFormatter formats relative intervals and Color.deckHex round-trips sRGB cleanly")
+
+    // CLI option parsers reject duplicates & out-of-range values
+    try check(Made90ArrivalCheck.Options(arguments: ["--made90-check", "--seconds", "45", "--lights"])?.seconds == 45
+        && Made90ArrivalCheck.Options(arguments: ["--made90-check", "--seconds", "999"]) == nil
+        && Made90AmbientCheck.Options(arguments: ["--made90-ambient-check", "--seconds", "10"])?.seconds == 10
+        && Made90AmbientCheck.Options(arguments: ["--made90-ambient-check", "--seconds", "0"]) == nil,
+        "MADE90 CLI diagnostic option parsers validate ranges and reject invalid flags")
 }

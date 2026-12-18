@@ -91,8 +91,8 @@ enum SettingsSearchIndex {
 
         // Hardware
         SettingsSearchEntry(id: "made90-hid", pane: .hardware, title: "MADE90 原生键盘接入（0xFF00）", subtitle: "有线 USB Codex 协议与六键状态灯", keywords: ["made90", "usb", "hid", "0xff00", "codex", "keyboard", "键盘", "实体"]),
-        SettingsSearchEntry(id: "made90-commands", pane: .hardware, title: "ACT06–ACT12 功能键映射", subtitle: "将硬件功能键映射到快捷命令 C1–C7（仅准备草稿）", keywords: ["act06", "act12", "macro", "command", "功能键", "映射", "宏"]),
-        SettingsSearchEntry(id: "made90-ambient", pane: .hardware, title: "顶部 201 颗氛围灯控制（0xFF60）", subtitle: "接管顶部光学光幕并按 Agent 状态动态渲染", keywords: ["201", "led", "ambient", "0xff60", "light", "rgb", "氛围灯", "光幕", "灯光"]),
+        SettingsSearchEntry(id: "made90-commands", pane: .hardware, title: "ACT06–ACT12 功能键映射", subtitle: "将硬件功能键映射到快捷命令 C1–C7（仅准备草稿）", keywords: ["made90", "act06", "act12", "macro", "command", "功能键", "映射", "宏"]),
+        SettingsSearchEntry(id: "made90-ambient", pane: .hardware, title: "顶部 201 颗氛围灯控制（0xFF60）", subtitle: "接管顶部光学光幕并按 Agent 状态动态渲染", keywords: ["made90", "201", "led", "ambient", "0xff60", "light", "rgb", "氛围灯", "光幕", "灯光"]),
 
         // Automation
         SettingsSearchEntry(id: "refresh-interval", pane: .automation, title: "T3 轮询刷新间隔", subtitle: "选择 3s / 5s / 10s / 30s 后台同步节奏", keywords: ["poll", "refresh", "interval", "sync", "刷新", "轮询", "频率", "间隔"]),

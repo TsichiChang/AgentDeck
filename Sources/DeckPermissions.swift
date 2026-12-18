@@ -1,9 +1,9 @@
 import AppKit
-import ApplicationServices
+@preconcurrency import ApplicationServices
 import Foundation
 @preconcurrency import IOKit.hid
 import Security
-import UserNotifications
+@preconcurrency import UserNotifications
 
 enum DeckPermissionKind: String, CaseIterable, Identifiable, Sendable {
     case accessibility
