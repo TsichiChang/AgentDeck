@@ -97,7 +97,10 @@ import SwiftUI
             client: T3Client.discover(),
             persistence: .standard(),
             defaultProject: defaultProject,
-            desktop: MacT3DesktopController()
+            desktop: MacT3DesktopController(),
+            hostResolver: HostResolver.live(),
+            hostRouter: HostRouter(),
+            t3AvailabilityDetector: LocalT3AvailabilityDetector()
         )
         let hosting = NSHostingController(rootView: DeckView(
             store: store,

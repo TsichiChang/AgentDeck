@@ -501,7 +501,8 @@ final class MenuBarController: NSObject, DisplaySurface {
                         self.interaction.isPinned.toggle()
                         return nil
                     case "k":
-                        if let target = self.interaction.focusedSession() {
+                        if let target = self.interaction.focusedSession(in: self.store),
+                           self.store.canSendHostAction(to: target) {
                             self.interaction.toggleQuickCommands(for: target.id)
                             return nil
                         }
@@ -544,8 +545,9 @@ final class MenuBarController: NSObject, DisplaySurface {
                         self.interaction.filter = self.interaction.filter.next
                         self.interaction.quickCommandSessionID = nil
                         return nil
-                    case 49: // Space toggles quick commands on focused session
-                        if let target = self.interaction.focusedSession() {
+                    case 49: // Space toggles quick commands on focused T3 session
+                        if let target = self.interaction.focusedSession(in: self.store),
+                           self.store.canSendHostAction(to: target) {
                             self.interaction.toggleQuickCommands(for: target.id)
                             return nil
                         }

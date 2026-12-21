@@ -44,7 +44,9 @@ struct DashboardView: View {
                 VStack(alignment: .leading, spacing: 13) {
                     toolbarRow
                     superdockStage
-                    commandDeckSection
+                    if !newMode && store.canUseQuickCommandsOnSelection {
+                        commandDeckSection
+                    }
                     if surface.snapshot.sessions.isEmpty && !store.isRefreshing {
                         emptySessionsBanner
                     }
@@ -130,6 +132,59 @@ struct DashboardView: View {
             .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .fixedSize()
+
+            if store.activeHostKinds.count > 1 || store.hostFilter != nil {
+                Menu {
+                    Button {
+                        store.hostFilter = nil
+                    } label: {
+                        HStack {
+                            Text("全部宿主")
+                            if store.hostFilter == nil { Image(systemName: "checkmark") }
+                        }
+                    }
+                    Divider()
+                    ForEach(store.activeHostKinds) { hostKind in
+                        Button {
+                            store.hostFilter = hostKind
+                        } label: {
+                            HStack {
+                                Text(hostKind.displayName)
+                                if store.hostFilter == hostKind { Image(systemName: "checkmark") }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6.5) {
+                        Image(systemName: "macwindow")
+                            .font(.system(size: 11))
+                            .foregroundStyle(DeckPalette.textSecondary)
+                        Text(store.hostFilter?.displayName ?? "全部宿主")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(DeckPalette.textPrimary)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(DeckPalette.textTertiary)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6.5)
+                    .background(
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(DeckPalette.surfaceElevated)
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(DeckPalette.surfaceSheen(for: scheme, elevated: true))
+                        }
+                    )
+                    .overlay(SpecularRimBorder(cornerRadius: 9, lineWidth: 0.9, emphasis: 1.15))
+                    .shadow(color: DeckPalette.contactShadow(for: scheme).opacity(0.5), radius: 1, x: 0, y: 0.8)
+                }
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+                .menuIndicator(.hidden)
+                .fixedSize()
+            }
 
             if surface.activeHarnesses.count > 1 {
                 HStack(spacing: 3) {
@@ -340,10 +395,15 @@ struct DashboardView: View {
     // MARK: - Right Inspector & Prompt Composer
 
     private var inspectorPanel: some View {
-        VStack(alignment: .leading, spacing: 15) {
-            inspectorModeBar
+        let showComposer = (newMode && store.canCreateNewT3Session)
+            || (!newMode && store.canUseQuickCommandsOnSelection)
 
-            if newMode {
+        return VStack(alignment: .leading, spacing: 15) {
+            if store.canCreateNewT3Session {
+                inspectorModeBar
+            }
+
+            if newMode && store.canCreateNewT3Session {
                 newSessionCard
             } else if let session = store.selection {
                 selectedSessionCard(session)
@@ -351,9 +411,10 @@ struct DashboardView: View {
                 noSelectionCard
             }
 
-            StudioDivider()
-
-            composerCard
+            if showComposer {
+                StudioDivider()
+                composerCard
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -439,7 +500,7 @@ struct DashboardView: View {
         let signal = DeckSessionSignal(session: session)
 
         let metaItems: [String] = {
-            var parts = [session.harness.shortLabel, session.project.name]
+            var parts = [session.harness.shortLabel, session.host.displayName, session.project.name]
             if let model = session.model, !model.isEmpty {
                 parts.append(model)
             }
@@ -531,16 +592,25 @@ struct DashboardView: View {
                 )
             }
 
-            Button {
-                store.openSelection()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "arrow.up.right.square.fill")
-                        .font(.system(size: 12.5))
-                    Text("在会话宿主中打开")
+            if session.host.supportsJump {
+                Button {
+                    store.openSelection()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.up.right.square.fill")
+                            .font(.system(size: 12.5))
+                        Text("在 \(session.host.displayName) 中打开")
+                    }
                 }
+                .buttonStyle(DeckProminentButtonStyle(fullWidth: true, compact: true))
+            } else {
+                inspectorCallout(
+                    icon: "eye",
+                    iconColor: DeckPalette.textSecondary,
+                    title: "宿主：\(session.host.displayName)",
+                    detail: DeckHost.statusOnlyHint
+                )
             }
-            .buttonStyle(DeckProminentButtonStyle(fullWidth: true, compact: true))
         }
     }
 
@@ -628,7 +698,22 @@ struct DashboardView: View {
             .buttonStyle(.plain)
             .menuIndicator(.hidden)
 
-            Text("填写下方初始指令后点击创建，系统将先弹出目标确认对话框。")
+            if let selectedProject = store.allProjects.first(where: { $0.id == ui.newProject }) {
+                Button {
+                    Task {
+                        await store.openNewSessionInHost(workspacePath: selectedProject.path, preferredHost: .t3)
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.system(size: 11.5))
+                        Text("在 T3 Code 打开工程准备新会话")
+                    }
+                }
+                .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+            }
+
+            Text("填写下方初始指令后点击创建，系统将先弹出目标确认对话框并在启动后自动跳转。")
                 .font(.system(size: 11.5))
                 .foregroundStyle(DeckPalette.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -825,7 +910,7 @@ private struct SessionDeckCard: View {
                         .lineLimit(2)
                         .lineSpacing(1.5)
 
-                    Text(item.workspaceName)
+                    Text("\(session.host.shortLabel) · \(item.workspaceName)")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(DeckPalette.textSecondary)
                         .lineLimit(1)
@@ -858,7 +943,7 @@ private struct SessionDeckCard: View {
 
                     Spacer(minLength: 2)
 
-                    if isHovered || selected {
+                    if (isHovered || selected) && session.host.supportsJump {
                         Button(action: onOpenHost) {
                             Image(systemName: "arrow.up.right")
                                 .font(.system(size: 10, weight: .semibold))
@@ -875,7 +960,7 @@ private struct SessionDeckCard: View {
                         }
                         .buttonStyle(.plain)
                         .onHover { openHovered = $0 }
-                        .help("在会话宿主中打开（\(item.workspacePath)）")
+                        .help("在 \(session.host.displayName) 中打开（\(item.workspacePath)）")
                         .transition(.opacity)
                     } else {
                         Color.clear.frame(width: 22, height: 22)

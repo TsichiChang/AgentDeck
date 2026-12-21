@@ -12,11 +12,22 @@ public struct T3Failure: LocalizedError, Sendable {
     }
 }
 
+public struct T3ActionReceipt: Equatable, Sendable {
+    public var threadId: String?
+    public var delivery: String?
+
+    public init(threadId: String? = nil, delivery: String? = nil) {
+        self.threadId = threadId?.nonEmptyTrimmed
+        self.delivery = delivery?.nonEmptyTrimmed
+    }
+}
+
 /// Optional T3 Host Action & workspace discovery surface retained for Ticket #5.
 /// Never polls or derives canonical Session states (`agent-monitor` is the sole truth source).
 public protocol T3Serving: Sendable {
     func listProjects() async -> [DeckProject]
-    func perform(_ intent: ActionIntent) async throws
+    @discardableResult
+    func perform(_ intent: ActionIntent) async throws -> T3ActionReceipt
     func openProject(_ project: DeckProject) async throws
 }
 
@@ -26,7 +37,8 @@ public extension T3Serving {
 
 public struct NoopT3Client: T3Serving {
     public init() {}
-    public func perform(_ intent: ActionIntent) async throws {}
+    @discardableResult
+    public func perform(_ intent: ActionIntent) async throws -> T3ActionReceipt { T3ActionReceipt() }
     public func openProject(_ project: DeckProject) async throws {}
 }
 
@@ -118,13 +130,33 @@ public struct T3Client: T3Serving, Sendable {
         return projects
     }
 
-    public func perform(_ intent: ActionIntent) async throws {
+    private struct RawThreadCommandResponse: Decodable {
+        var threadId: String?
+        var delivery: String?
+    }
+
+    @discardableResult
+    public func perform(_ intent: ActionIntent) async throws -> T3ActionReceipt {
         let args: [String]
+        let fallbackThreadId: String?
         switch intent.target {
-        case .existing(let threadID, _, _): args = ["thread", "send", "--json", threadID, "-"]
-        case .new(let project): args = ["thread", "start", "--json", project.path, "-"]
+        case .existing(let threadID, _, _):
+            args = ["thread", "send", "--json", threadID, "-"]
+            fallbackThreadId = threadID
+        case .new(let project):
+            args = ["thread", "start", "--json", project.path, "-"]
+            fallbackThreadId = nil
         }
-        _ = try await invoke(args, input: intent.prompt, timeout: 20)
+        let data = try await invoke(args, input: intent.prompt, timeout: 20)
+        if let decoded = try? JSONDecoder().decode(RawThreadCommandResponse.self, from: data) {
+            return T3ActionReceipt(
+                threadId: decoded.threadId?.nonEmptyTrimmed ?? fallbackThreadId,
+                delivery: decoded.delivery
+            )
+        }
+        let plain = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        let singleToken = (!plain.isEmpty && !plain.contains("{") && !plain.contains(where: \.isWhitespace)) ? plain : nil
+        return T3ActionReceipt(threadId: singleToken ?? fallbackThreadId, delivery: nil)
     }
 
     public func openProject(_ project: DeckProject) async throws {

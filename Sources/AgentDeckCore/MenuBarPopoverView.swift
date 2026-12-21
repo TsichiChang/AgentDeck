@@ -31,14 +31,18 @@ public final class PopoverInteractionModel: ObservableObject, DisplaySurface {
     @Published public private(set) var snapshot: DeckSurfaceSnapshot = .empty
     @Published public var filter: PopoverFilter = .all
     @Published public var selectedProjectID: UUID? = nil
+    @Published public var selectedHostKind: DeckHostKind? = nil
     @Published public var focusedSessionID: String? = nil
     @Published public var quickCommandSessionID: String? = nil
     @Published public var quickPromptText: String = ""
     @Published public var isPinned: Bool = false
 
+    private var hasRenderedSnapshot = false
+
     public init() {}
 
     public func render(snapshot: DeckSurfaceSnapshot) {
+        hasRenderedSnapshot = true
         self.snapshot = snapshot
         if let focused = focusedSessionID,
            !snapshot.sessions.contains(where: { $0.id == focused }) {
@@ -80,37 +84,59 @@ public final class PopoverInteractionModel: ObservableObject, DisplaySurface {
             quickPromptText = ""
             return true
         }
-        if filter != .all || selectedProjectID != nil {
+        if filter != .all || selectedProjectID != nil || selectedHostKind != nil {
             filter = .all
             selectedProjectID = nil
+            selectedHostKind = nil
             return true
         }
         return false
     }
 
-    func effectiveProjectID(in store: DeckStore) -> UUID? {
+    public func effectiveProjectID(in store: DeckStore) -> UUID? {
         guard let selectedProjectID else { return nil }
         return store.allProjects.contains(where: { $0.id == selectedProjectID }) ? selectedProjectID : nil
     }
 
-    public func partitionItems() -> (attention: [DeckSurfaceSessionItem], secondary: [DeckSurfaceSessionItem]) {
+    public func effectiveHostKind(in store: DeckStore) -> DeckHostKind? {
+        selectedHostKind
+    }
+
+    public func partitionItems(in store: DeckStore? = nil) -> (attention: [DeckSurfaceSessionItem], secondary: [DeckSurfaceSessionItem]) {
+        let sourceSnapshot: DeckSurfaceSnapshot
+        if hasRenderedSnapshot {
+            sourceSnapshot = snapshot
+        } else if let store {
+            sourceSnapshot = store.surfaceSnapshot
+        } else {
+            sourceSnapshot = snapshot
+        }
+        let activeProjectID = store.map { effectiveProjectID(in: $0) } ?? selectedProjectID
+        let activeHost = selectedHostKind
         func matches(_ item: DeckSurfaceSessionItem) -> Bool {
-            selectedProjectID == nil || item.session.project.id == selectedProjectID
+            let projectOK = (activeProjectID == nil || item.session.project.id == activeProjectID)
+            let hostOK = (activeHost == nil || item.session.host.kind == activeHost)
+            return projectOK && hostOK
         }
         let attentionItems: [DeckSurfaceSessionItem] = filter == .running
             ? []
-            : snapshot.projectedAttentionItems.filter(matches)
+            : sourceSnapshot.projectedAttentionItems.filter(matches)
         let secondaryItems: [DeckSurfaceSessionItem]
         switch filter {
         case .attention:
             secondaryItems = []
         case .running:
-            secondaryItems = snapshot.projectedItems.filter { $0.state == .working && matches($0) }
+            secondaryItems = sourceSnapshot.projectedItems.filter { $0.state == .working && matches($0) }
         case .all:
             let attentionIDs = Set(attentionItems.map(\.id))
-            secondaryItems = snapshot.projectedItems.filter { !attentionIDs.contains($0.id) && matches($0) }
+            secondaryItems = sourceSnapshot.projectedItems.filter { !attentionIDs.contains($0.id) && matches($0) }
         }
         return (attentionItems, secondaryItems)
+    }
+
+    public func partitionSessions(in store: DeckStore) -> (attention: [DeckSession], secondary: [DeckSession]) {
+        let parts = partitionItems(in: store)
+        return (parts.attention.map(\.session), parts.secondary.map(\.session))
     }
 
     public var visibleItems: [DeckSurfaceSessionItem] {
@@ -118,8 +144,14 @@ public final class PopoverInteractionModel: ObservableObject, DisplaySurface {
         return parts.attention + parts.secondary
     }
 
-    public func moveFocus(by delta: Int) {
-        let list = visibleItems
+    public func visibleSessions(in store: DeckStore) -> [DeckSession] {
+        let parts = partitionSessions(in: store)
+        return parts.attention + parts.secondary
+    }
+
+    public func moveFocus(by delta: Int, store: DeckStore? = nil) {
+        let parts = partitionItems(in: store)
+        let list = parts.attention + parts.secondary
         guard !list.isEmpty else {
             focusedSessionID = nil
             return
@@ -133,8 +165,9 @@ public final class PopoverInteractionModel: ObservableObject, DisplaySurface {
         focusedSessionID = list[nextIndex].id
     }
 
-    public func focusedSession() -> DeckSession? {
-        let list = visibleItems
+    public func focusedSession(in store: DeckStore? = nil) -> DeckSession? {
+        let parts = partitionItems(in: store)
+        let list = parts.attention + parts.secondary
         if let id = focusedSessionID, let found = list.first(where: { $0.id == id }) {
             return found.session
         }
@@ -199,7 +232,10 @@ struct MenuBarPopoverView: View {
     }
 
     private var showToolbarRow: Bool {
-        showFilterSegments || store.allProjects.count > 1
+        showFilterSegments
+            || store.activeHostKinds.count > 1
+            || interaction.selectedHostKind != nil
+            || store.allProjects.count > 1
     }
 
     private var showAmbientStrip: Bool {
@@ -422,6 +458,50 @@ struct MenuBarPopoverView: View {
 
             Spacer(minLength: 4)
 
+            if store.activeHostKinds.count > 1 || interaction.selectedHostKind != nil {
+                Menu {
+                    Button {
+                        interaction.selectedHostKind = nil
+                    } label: {
+                        HStack {
+                            Text("全部宿主")
+                            if interaction.selectedHostKind == nil { Image(systemName: "checkmark") }
+                        }
+                    }
+                    Divider()
+                    ForEach(store.activeHostKinds) { hostKind in
+                        Button {
+                            interaction.selectedHostKind = hostKind
+                        } label: {
+                            HStack {
+                                Text(hostKind.displayName)
+                                if interaction.selectedHostKind == hostKind { Image(systemName: "checkmark") }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Text(interaction.selectedHostKind?.shortLabel ?? "全部宿主")
+                            .font(.system(size: 10.5, weight: interaction.selectedHostKind != nil ? .semibold : .medium))
+                            .foregroundStyle(interaction.selectedHostKind != nil ? DeckPalette.textPrimary : DeckPalette.textSecondary)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 7.5, weight: .semibold))
+                            .foregroundStyle(DeckPalette.textTertiary)
+                    }
+                    .padding(.horizontal, 7.5)
+                    .padding(.vertical, 4.5)
+                    .background(
+                        interaction.selectedHostKind != nil ? liftedThumbFill : neutralTrackFill,
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    )
+                }
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+                .menuIndicator(.hidden)
+                .fixedSize()
+            }
+
             if store.allProjects.count > 1 {
                 Menu {
                     Button {
@@ -560,13 +640,14 @@ struct MenuBarPopoverView: View {
 
     private var sessionListSection: some View {
         let activeProjectID = interaction.effectiveProjectID(in: store)
-        let partitioned = interaction.partitionItems()
+        let partitioned = interaction.partitionItems(in: store)
         let attention = partitioned.attention
         let secondary = partitioned.secondary
         let hasAnyVisible = !attention.isEmpty || !secondary.isEmpty
         let showContextualBar = interaction.focusedSessionID != nil
             || interaction.filter != .all
             || activeProjectID != nil
+            || interaction.selectedHostKind != nil
 
         return VStack(spacing: 0) {
             if interaction.snapshot.sessions.isEmpty {
@@ -618,17 +699,21 @@ struct MenuBarPopoverView: View {
                     popoverDivider
                         .opacity(0.6)
                     HStack(spacing: 10) {
-                        if interaction.focusedSessionID != nil {
-                            Text("↩ 打开会话 · ⌘K 指令 · Esc 返回")
+                        if let focused = interaction.focusedSession(in: store), interaction.focusedSessionID != nil {
+                            let hint = store.canSendHostAction(to: focused)
+                                ? "↩ 打开宿主 · ⌘K 指令 · Esc 返回"
+                                : "↩ 打开宿主 · Esc 返回"
+                            Text(hint)
                                 .font(.system(size: 10))
                                 .foregroundStyle(DeckPalette.textTertiary)
                         }
                         Spacer()
-                        if interaction.filter != .all || activeProjectID != nil {
+                        if interaction.filter != .all || activeProjectID != nil || interaction.selectedHostKind != nil {
                             Button("重置筛选") {
                                 withAnimation(.easeInOut(duration: 0.14)) {
                                     interaction.filter = .all
                                     interaction.selectedProjectID = nil
+                                    interaction.selectedHostKind = nil
                                 }
                             }
                             .font(.system(size: 10, weight: .semibold))
@@ -646,7 +731,8 @@ struct MenuBarPopoverView: View {
     private func sessionItemWithDrawer(item: DeckSurfaceSessionItem, emphasized: Bool) -> some View {
         let session = item.session
         let isFocused = interaction.focusedSessionID == session.id
-        let isExpanded = interaction.quickCommandSessionID == session.id
+        let canSend = store.canSendHostAction(to: session)
+        let isExpanded = canSend && interaction.quickCommandSessionID == session.id
         let isPinnedFav = store.preferences.favorites.contains(session.id)
 
         return VStack(spacing: 0) {
@@ -656,12 +742,16 @@ struct MenuBarPopoverView: View {
                 focused: isFocused,
                 drawerOpen: isExpanded,
                 isFavorite: isPinnedFav,
+                canSendCommand: canSend,
                 onOpenSession: {
                     interaction.focusedSessionID = session.id
                     store.openSession(session)
-                    onDismissIfUnpinned()
+                    if session.host.supportsJump {
+                        onDismissIfUnpinned()
+                    }
                 },
                 onToggleQuickCommands: {
+                    guard canSend else { return }
                     withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
                         interaction.toggleQuickCommands(for: session.id)
                     }
@@ -713,6 +803,7 @@ struct MenuBarPopoverView: View {
                 withAnimation(.easeInOut(duration: 0.14)) {
                     interaction.filter = .all
                     interaction.selectedProjectID = nil
+                    interaction.selectedHostKind = nil
                 }
             }
             .buttonStyle(DeckSecondaryButtonStyle(compact: true))
@@ -1041,6 +1132,7 @@ private struct PopoverSessionRow: View {
     let focused: Bool
     let drawerOpen: Bool
     let isFavorite: Bool
+    let canSendCommand: Bool
     let onOpenSession: () -> Void
     let onToggleQuickCommands: () -> Void
     let onInspect: () -> Void
@@ -1064,7 +1156,7 @@ private struct PopoverSessionRow: View {
     }
 
     private var showQuickCommandTrigger: Bool {
-        hovered || focused || drawerOpen
+        canSendCommand && (hovered || focused || drawerOpen)
     }
 
     private var signalDotColor: Color { signal.dotColor }
@@ -1073,7 +1165,7 @@ private struct PopoverSessionRow: View {
 
     private var subtitleLine: String {
         let rel = DeckTimeFormatter.shortRelative(session.updatedAt)
-        var parts: [String] = [item.harnessLabel, item.workspaceName]
+        var parts: [String] = [item.harnessLabel, session.host.shortLabel, item.workspaceName]
         if let rel {
             parts.append(rel)
         }
@@ -1157,7 +1249,11 @@ private struct PopoverSessionRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("\(session.title)（\(item.harnessLabel) · \(item.workspacePath)）")
+            .help(
+                session.host.supportsJump
+                    ? "\(session.title)（\(item.harnessLabel) · \(session.host.displayName) · \(item.workspacePath)）"
+                    : "\(session.title)（\(session.host.displayName)：\(DeckHost.statusOnlyHint)）"
+            )
 
             if showQuickCommandTrigger {
                 Button(action: onToggleQuickCommands) {
@@ -1208,8 +1304,14 @@ private struct PopoverSessionRow: View {
         )
         .onHover { hovered = $0 }
         .contextMenu {
-            Button("在会话宿主中打开", action: onOpenSession)
-            Button("发送快捷指令…", action: onToggleQuickCommands)
+            if session.host.supportsJump {
+                Button("在 \(session.host.displayName) 中打开", action: onOpenSession)
+            } else {
+                Button("仅状态展示（\(session.host.displayName)）", action: {}).disabled(true)
+            }
+            if canSendCommand {
+                Button("发送快捷指令…", action: onToggleQuickCommands)
+            }
             Button("在主控制台查看", action: onInspect)
             Divider()
             Button(isFavorite ? "取消固定收藏" : "固定到收藏", action: onToggleFavorite)

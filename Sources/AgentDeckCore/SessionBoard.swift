@@ -3,6 +3,7 @@ import Foundation
 public struct SessionBoard: Equatable, Sendable {
     public private(set) var sessions: [DeckSession] = []
     public private(set) var filter: UUID?
+    public private(set) var hostFilter: DeckHostKind?
     public private(set) var selectedID: String?
     private var favorites: Set<String> = []
 
@@ -18,6 +19,7 @@ public struct SessionBoard: Equatable, Sendable {
     public static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.sessions == rhs.sessions
             && lhs.filter == rhs.filter
+            && lhs.hostFilter == rhs.hostFilter
             && lhs.selectedID == rhs.selectedID
             && lhs.favorites == rhs.favorites
     }
@@ -58,6 +60,11 @@ public struct SessionBoard: Equatable, Sendable {
         rebuildVisibleAndSelection()
     }
 
+    public mutating func setHostFilter(_ host: DeckHostKind?) {
+        hostFilter = host
+        rebuildVisibleAndSelection()
+    }
+
     public mutating func selectVisible(at index: Int) {
         guard visible.indices.contains(index) else { return }
         let target = visible[index]
@@ -72,7 +79,12 @@ public struct SessionBoard: Equatable, Sendable {
             return
         }
         if let match = sessions.first(where: { $0.id == id }) {
-            filter = nil
+            if let filter, filter != match.project.id {
+                self.filter = nil
+            }
+            if let hostFilter, hostFilter != match.host.kind {
+                self.hostFilter = nil
+            }
             selectedID = match.id
             rebuildVisibleAndSelection()
         }
@@ -124,10 +136,14 @@ public struct SessionBoard: Equatable, Sendable {
     }
 
     private mutating func rebuildVisibleAndSelection() {
-        if let filter {
-            visible = sessions.filter { $0.project.id == filter }
-        } else {
+        if filter == nil && hostFilter == nil {
             visible = sessions
+        } else {
+            visible = sessions.filter { session in
+                let projectOK = (filter == nil || session.project.id == filter)
+                let hostOK = (hostFilter == nil || session.host.kind == hostFilter)
+                return projectOK && hostOK
+            }
         }
 
         if let selectedID, let existing = visible.first(where: { $0.id == selectedID }) {

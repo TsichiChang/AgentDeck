@@ -11,6 +11,7 @@ public final class DeckStore: ObservableObject {
     }
 
     @Published public private(set) var preferences: DeckPreferences
+    @Published public private(set) var t3Availability: T3AvailabilitySnapshot
     @Published public private(set) var discoveredProjects: [DeckProject] = []
     @Published private var board = SessionBoard()
     @Published public private(set) var surfaceSnapshot: DeckSurfaceSnapshot = .empty
@@ -24,6 +25,16 @@ public final class DeckStore: ObservableObject {
             board.setFilter(newValue)
             if dashboardSurface.selectedProjectID != newValue {
                 dashboardSurface.selectedProjectID = newValue
+            }
+            publishBoardUpdate()
+        }
+    }
+    public var hostFilter: DeckHostKind? {
+        get { board.hostFilter }
+        set {
+            board.setHostFilter(newValue)
+            if dashboardSurface.selectedHostKind != newValue {
+                dashboardSurface.selectedHostKind = newValue
             }
             publishBoardUpdate()
         }
@@ -45,13 +56,16 @@ public final class DeckStore: ObservableObject {
     private let monitor: any AgentMonitorStreaming
     private let client: any T3Serving
     private let desktop: any T3DesktopControlling
+    private let hostResolver: any SessionHostResolving
+    private let hostRouter: any HostRouting
+    private let t3AvailabilityDetector: any T3AvailabilityDetecting
     private let persistence: PreferenceStore
     private var monitorTask: Task<Void, Never>?
     private var ambientHardwareCancellable: AnyCancellable?
     private var latestSnapshot: MonitorSnapshot?
     private var acknowledgedWatermarks: [String: SessionStateWatermark] = [:]
-    private var persistentHostSessionIDs: Set<String> = []
-    private var externalLinksBySessionID: [String: String] = [:]
+    private var manualPersistentHostSessionIDs: Set<String> = []
+    private var manualExternalLinksBySessionID: [String: String] = [:]
     private var transitions = SessionTransitions()
     private var lastDesktopWarning: String?
     private var surfaces: [RegisteredDisplaySurface] = []
@@ -67,12 +81,19 @@ public final class DeckStore: ObservableObject {
         client: any T3Serving = NoopT3Client(),
         persistence: PreferenceStore,
         defaultProject: String?,
-        desktop: any T3DesktopControlling = NoopT3DesktopController()
+        desktop: any T3DesktopControlling = NoopT3DesktopController(),
+        hostResolver: any SessionHostResolving = PassthroughHostResolver(),
+        hostRouter: any HostRouting = NoopHostRouter(),
+        t3AvailabilityDetector: any T3AvailabilityDetecting = StaticT3AvailabilityDetector(.available())
     ) {
         self.monitor = monitor
         self.client = client
         self.persistence = persistence
         self.desktop = desktop
+        self.hostResolver = hostResolver
+        self.hostRouter = hostRouter
+        self.t3AvailabilityDetector = t3AvailabilityDetector
+        self.t3Availability = t3AvailabilityDetector.detect()
         let loaded = persistence.load(defaultProject: defaultProject)
         preferences = loaded.value
         message = loaded.warning
@@ -168,6 +189,38 @@ public final class DeckStore: ObservableObject {
         }
     }
 
+    public var isT3Enabled: Bool {
+        preferences.isT3Enabled(detectedAvailable: t3Availability.isAvailable)
+    }
+
+    public var availableTabs: [DeckTab] {
+        DeckTab.availableTabs(t3Enabled: isT3Enabled)
+    }
+
+    public var canCreateNewT3Session: Bool {
+        isT3Enabled
+    }
+
+    public func canSendHostAction(to session: DeckSession?) -> Bool {
+        guard isT3Enabled, let session, !session.isStale else { return false }
+        return session.host.canSendT3Prompt
+    }
+
+    public var canUseQuickCommandsOnSelection: Bool {
+        canSendHostAction(to: selection)
+    }
+
+    public func refreshT3Availability() {
+        let next = t3AvailabilityDetector.detect()
+        if t3Availability != next {
+            t3Availability = next
+            if let latestSnapshot {
+                ingestSnapshot(latestSnapshot)
+            }
+            publishBoardUpdate()
+        }
+    }
+
     private func publishBoardUpdate() {
         refreshSurfaceSnapshot(broadcast: true)
         didUpdate?()
@@ -176,7 +229,7 @@ public final class DeckStore: ObservableObject {
     public var allProjects: [DeckProject] {
         var result = preferences.projects
         var seen = Set(result.map(\.path))
-        if preferences.watchAllT3Projects {
+        if isT3Enabled && preferences.watchAllT3Projects {
             for project in discoveredProjects where seen.insert(project.path).inserted {
                 result.append(project)
             }
@@ -188,6 +241,10 @@ public final class DeckStore: ObservableObject {
     }
 
     public var visible: [DeckSession] { board.visible }
+    public var activeHostKinds: [DeckHostKind] {
+        let present = Set(sessions.map { $0.host.kind })
+        return DeckHostKind.allCases.filter { present.contains($0) }
+    }
     public var selection: DeckSession? { board.selection }
     public func previewAmbient(_ request: AmbientPreviewRequest) {
         ambientPreviewRequested?(request)
@@ -245,9 +302,9 @@ public final class DeckStore: ObservableObject {
         sessionIDs: Set<String>,
         externalLinks: [String: String] = [:]
     ) {
-        guard persistentHostSessionIDs != sessionIDs || externalLinksBySessionID != externalLinks else { return }
-        persistentHostSessionIDs = sessionIDs
-        externalLinksBySessionID = externalLinks
+        guard manualPersistentHostSessionIDs != sessionIDs || manualExternalLinksBySessionID != externalLinks else { return }
+        manualPersistentHostSessionIDs = sessionIDs
+        manualExternalLinksBySessionID = externalLinks
         if let latestSnapshot {
             ingestSnapshot(latestSnapshot)
         }
@@ -280,7 +337,7 @@ public final class DeckStore: ObservableObject {
     }
 
     public func refreshDiscoveredProjects() async {
-        if preferences.watchAllT3Projects {
+        if isT3Enabled && preferences.watchAllT3Projects {
             let found = await client.listProjects()
             guard !Task.isCancelled else { return }
             if discoveredProjects != found {
@@ -328,30 +385,38 @@ public final class DeckStore: ObservableObject {
         }
 
         var configuredProjects = preferences.projects
-        if preferences.watchAllT3Projects {
+        if isT3Enabled && preferences.watchAllT3Projects {
             var seenPaths = Set(configuredProjects.map(\.path))
             for project in discoveredProjects where seenPaths.insert(project.path).inserted {
                 configuredProjects.append(project)
             }
         }
 
+        let resolvedHosts = hostResolver.resolveHosts(for: snapshot, t3Enabled: isT3Enabled)
+        let effectivePersistentIDs = manualPersistentHostSessionIDs.union(resolvedHosts.persistentHostSessionIDs)
+
         let activeAggregates = MonitorSessionProjector.filterActiveAggregates(
             from: snapshot,
-            persistentHostSessionIDs: persistentHostSessionIDs
+            persistentHostSessionIDs: effectivePersistentIDs
         )
         let projected: [DeckSession] = activeAggregates.map { aggregate in
             let nativeID = MonitorSessionProjector.extractNativeSessionID(
                 from: aggregate.rootInstanceId ?? aggregate.sessionId,
                 harness: aggregate.harness
             )
-            let isPersistent = persistentHostSessionIDs.contains(aggregate.sessionId)
-                || persistentHostSessionIDs.contains(nativeID)
-            let link = externalLinksBySessionID[aggregate.sessionId]
-                ?? externalLinksBySessionID[nativeID]
+            let isPersistent = effectivePersistentIDs.contains(aggregate.sessionId)
+                || effectivePersistentIDs.contains(nativeID)
+            let resolvedHost = resolvedHosts.hostsBySessionID[aggregate.sessionId]
+                ?? .statusOnly(kind: .unknownTerminal)
+            let link = resolvedHosts.externalLinksBySessionID[aggregate.sessionId]
+                ?? manualExternalLinksBySessionID[aggregate.sessionId]
+                ?? manualExternalLinksBySessionID[nativeID]
+                ?? resolvedHost.deepLink
             return DeckSession(
                 aggregate: aggregate,
                 projects: configuredProjects,
                 acknowledged: acknowledgedWatermarks[aggregate.sessionId],
+                host: resolvedHost,
                 hasPersistentHostEntry: isPersistent,
                 externalLink: link
             )
@@ -411,6 +476,7 @@ public final class DeckStore: ObservableObject {
             }
             publishBoardUpdate()
         case .command(let index):
+            guard canUseQuickCommandsOnSelection else { return }
             if preferences.commands.indices.contains(index) {
                 prepareSend(preferences.commands[index].prompt)
             }
@@ -446,6 +512,10 @@ public final class DeckStore: ObservableObject {
         if let activeFilter = board.filter, activeFilter != next.project.id {
             board.setFilter(nil)
             dashboardSurface.selectedProjectID = nil
+        }
+        if let activeHostFilter = board.hostFilter, activeHostFilter != next.host.kind {
+            board.setHostFilter(nil)
+            dashboardSurface.selectedHostKind = nil
         }
         board.selectSession(next.id)
         publishBoardUpdate()
@@ -484,11 +554,24 @@ public final class DeckStore: ObservableObject {
         if previous.favorites != preferences.favorites {
             board.setFavorites(preferences.favorites, autoSort: preferences.liveSlotOrder)
         }
-        if previous.projects != preferences.projects || previous.liveSlotOrder != preferences.liveSlotOrder,
+        let previousT3Enabled = previous.isT3Enabled(detectedAvailable: t3Availability.isAvailable)
+        let currentT3Enabled = isT3Enabled
+        if !currentT3Enabled {
+            if board.hostFilter == .t3 {
+                board.setHostFilter(nil)
+                dashboardSurface.selectedHostKind = nil
+            }
+            commands.cancel()
+        }
+        if previous.projects != preferences.projects
+            || previous.liveSlotOrder != preferences.liveSlotOrder
+            || previousT3Enabled != currentT3Enabled,
            let latestSnapshot {
             ingestSnapshot(latestSnapshot)
         }
         if !removed.isEmpty
+            || previousT3Enabled != currentT3Enabled
+            || previous.t3IntegrationEnabled != preferences.t3IntegrationEnabled
             || previous.slotProjects != preferences.slotProjects
             || previous.favorites != preferences.favorites
             || previous.ambientEnabled != preferences.ambientEnabled
@@ -498,7 +581,7 @@ public final class DeckStore: ObservableObject {
             || previous.colors != preferences.colors {
             publishBoardUpdate()
         }
-        if previous.watchAllT3Projects != preferences.watchAllT3Projects {
+        if previous.watchAllT3Projects != preferences.watchAllT3Projects || previousT3Enabled != currentT3Enabled {
             Task { await refreshDiscoveredProjects() }
         }
         preferencesChanged?()
@@ -506,25 +589,79 @@ public final class DeckStore: ObservableObject {
     }
 
     public func prepareSend(_ prompt: String) {
-        do { try commands.prepareSend(selection: selection, prompt: prompt) }
-        catch { message = error.localizedDescription }
+        do {
+            try commands.prepareSend(
+                selection: selection,
+                prompt: prompt,
+                t3Enabled: isT3Enabled,
+                requireT3Host: true
+            )
+        } catch {
+            message = error.localizedDescription
+        }
     }
 
     public func prepareNew(project: DeckProject, prompt: String) {
-        do { try commands.prepareNew(project: project, prompt: prompt, projects: allProjects) }
-        catch { message = error.localizedDescription }
+        do {
+            try commands.prepareNew(
+                project: project,
+                prompt: prompt,
+                projects: allProjects,
+                t3Enabled: isT3Enabled
+            )
+        } catch {
+            message = error.localizedDescription
+        }
     }
 
     public func cancelIntent() { commands.cancel() }
 
+    private var activeT3EnvironmentId: String? {
+        if let env = t3Availability.environmentId {
+            return env
+        }
+        for session in sessions {
+            if case .t3(let identity) = session.host, let env = identity.environmentId {
+                return env
+            }
+        }
+        return nil
+    }
+
     public func confirm(_ pending: ActionIntent) {
+        guard isT3Enabled else {
+            commands.cancel()
+            message = "T3 集成未启用，已取消该操作。"
+            return
+        }
         do {
             guard let confirmed = try commands.confirm(pending.id, sessions: sessions, projects: allProjects) else { return }
+            let envId = activeT3EnvironmentId
             Task {
                 defer { commands.finish(confirmed.id) }
                 do {
-                    try await client.perform(confirmed)
+                    let receipt = try await client.perform(confirmed)
+                    let targetThreadId: String?
+                    let fallbackWorkspace: String
+                    switch confirmed.target {
+                    case .existing(let threadID, _, let project):
+                        targetThreadId = receipt.threadId ?? threadID
+                        fallbackWorkspace = project.path
+                    case .new(let project):
+                        targetThreadId = receipt.threadId
+                        fallbackWorkspace = project.path
+                    }
                     message = "操作已发送。"
+                    if let targetThreadId {
+                        _ = await hostRouter.jumpToT3Thread(
+                            threadId: targetThreadId,
+                            environmentId: envId,
+                            fallbackWorkspacePath: fallbackWorkspace,
+                            t3Enabled: isT3Enabled
+                        )
+                    } else {
+                        _ = await openNewSessionInHost(workspacePath: fallbackWorkspace, preferredHost: .t3)
+                    }
                 } catch {
                     message = "操作未确认成功：\(error.localizedDescription)"
                 }
@@ -538,9 +675,14 @@ public final class DeckStore: ObservableObject {
             board.selectVisible(at: index)
             if let selected = board.selection {
                 acknowledgeSession(selected.id)
+                if !isT3Enabled || selected.host.kind != .t3 {
+                    publishBoardUpdate()
+                    Task { await openInHost(session: selected) }
+                    return
+                }
             }
             publishBoardUpdate()
-            guard index < 6 else { return }
+            guard isT3Enabled, index < 6 else { return }
             Task {
                 if let warning = await desktop.activateAndSelectShortcut(index + 1) {
                     lastDesktopWarning = warning
@@ -557,25 +699,43 @@ public final class DeckStore: ObservableObject {
             Task { await openInHost(session: existing) }
             return
         }
+        guard isT3Enabled else {
+            message = "「\(project.name)」暂无活跃会话（T3 集成未启用）。"
+            return
+        }
         Task {
-            do {
-                try await client.openProject(project)
-                _ = await desktop.activateApp()
-                message = "「\(project.name)」暂无活跃会话，已打开该项目准备新建会话。"
-            } catch {
-                message = error.localizedDescription
+            let outcome = await openNewSessionInHost(workspacePath: project.path, preferredHost: .t3)
+            if outcome.didJump {
+                message = "「\(project.name)」暂无活跃会话，已在 T3 打开该项目准备新建会话。"
             }
         }
     }
 
-    private func openInHost(session: DeckSession) async {
-        if await desktop.openThread(session) { return }
-        do {
-            try await client.openProject(session.project)
-            _ = await desktop.activateApp()
-        } catch {
-            message = error.localizedDescription
+    /// Confirmation-free workspace opener for empty-workspace new-session launch (Ticket #5 & Ticket #6 Anchors).
+    @discardableResult
+    public func openNewSessionInHost(
+        workspacePath: String,
+        preferredHost: DeckHostKind? = nil
+    ) async -> HostJumpOutcome {
+        let targetHost = preferredHost ?? (isT3Enabled ? .t3 : .codexDesktop)
+        let outcome = await hostRouter.openNewSessionInHost(
+            workspacePath: workspacePath,
+            preferredHost: targetHost,
+            t3Enabled: isT3Enabled
+        )
+        if let msg = outcome.userMessage {
+            message = msg
         }
+        return outcome
+    }
+
+    @discardableResult
+    private func openInHost(session: DeckSession) async -> HostJumpOutcome {
+        let outcome = await hostRouter.jump(to: session, t3Enabled: isT3Enabled)
+        if let msg = outcome.userMessage {
+            message = msg
+        }
+        return outcome
     }
 
     public func openSession(_ session: DeckSession) {

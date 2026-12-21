@@ -317,6 +317,7 @@ public final class DashboardSurfaceModel: ObservableObject, DisplaySurface {
     @Published public private(set) var snapshot: DeckSurfaceSnapshot = .empty
     @Published public var selectedProjectID: UUID? = nil
     @Published public var selectedHarness: DeckHarness? = nil
+    @Published public var selectedHostKind: DeckHostKind? = nil
 
     public init() {}
 
@@ -327,6 +328,11 @@ public final class DashboardSurfaceModel: ObservableObject, DisplaySurface {
     public var activeHarnesses: [DeckHarness] {
         let present = Set(snapshot.sessions.map(\.harness))
         return DeckHarness.allCases.filter { present.contains($0) }
+    }
+
+    public var activeHostKinds: [DeckHostKind] {
+        let present = Set(snapshot.sessions.map { $0.host.kind })
+        return DeckHostKind.allCases.filter { present.contains($0) }
     }
 
     public var items: [DeckSurfaceSessionItem] {
@@ -342,6 +348,9 @@ public final class DashboardSurfaceModel: ObservableObject, DisplaySurface {
             return false
         }
         if let selectedHarness, item.harness != selectedHarness {
+            return false
+        }
+        if let selectedHostKind, item.session.host.kind != selectedHostKind {
             return false
         }
         return true

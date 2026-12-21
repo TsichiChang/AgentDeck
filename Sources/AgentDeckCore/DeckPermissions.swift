@@ -129,7 +129,8 @@ public struct DeckPermissionRequirement: Equatable, Sendable {
     }
 
     public static func evaluate(snapshot: DeckPermissionSnapshot, preferences: DeckPreferences) -> [DeckPermissionRequirement] {
-        let hasUnboundSlot = preferences.indexedSlotProjects.count < 6
+        let t3Active = preferences.t3IntegrationEnabled != false
+        let hasUnboundSlot = t3Active && preferences.indexedSlotProjects.count < 6
         return [
             DeckPermissionRequirement(
                 kind: .accessibility,
