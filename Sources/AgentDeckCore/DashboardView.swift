@@ -28,7 +28,9 @@ struct DashboardView: View {
                 VStack(alignment: .leading, spacing: 13) {
                     toolbarRow
                     superdockStage
-                    commandDeckSection
+                    if !newMode && store.canUseQuickCommandsOnSelection {
+                        commandDeckSection
+                    }
                     if store.sessions.isEmpty && !store.isRefreshing {
                         emptySessionsBanner
                     }
@@ -114,6 +116,59 @@ struct DashboardView: View {
             .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .fixedSize()
+
+            if store.activeHostKinds.count > 1 || store.hostFilter != nil {
+                Menu {
+                    Button {
+                        store.hostFilter = nil
+                    } label: {
+                        HStack {
+                            Text("全部宿主")
+                            if store.hostFilter == nil { Image(systemName: "checkmark") }
+                        }
+                    }
+                    Divider()
+                    ForEach(store.activeHostKinds) { hostKind in
+                        Button {
+                            store.hostFilter = hostKind
+                        } label: {
+                            HStack {
+                                Text(hostKind.displayName)
+                                if store.hostFilter == hostKind { Image(systemName: "checkmark") }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6.5) {
+                        Image(systemName: "macwindow")
+                            .font(.system(size: 11))
+                            .foregroundStyle(DeckPalette.textSecondary)
+                        Text(store.hostFilter?.displayName ?? "全部宿主")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(DeckPalette.textPrimary)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(DeckPalette.textTertiary)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6.5)
+                    .background(
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(DeckPalette.surfaceElevated)
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(DeckPalette.surfaceSheen(for: scheme, elevated: true))
+                        }
+                    )
+                    .overlay(SpecularRimBorder(cornerRadius: 9, lineWidth: 0.9, emphasis: 1.15))
+                    .shadow(color: DeckPalette.contactShadow(for: scheme).opacity(0.5), radius: 1, x: 0, y: 0.8)
+                }
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+                .menuIndicator(.hidden)
+                .fixedSize()
+            }
 
             Spacer()
 
@@ -211,6 +266,7 @@ struct DashboardView: View {
                         selected: selected,
                         boundProject: boundProject,
                         isFavorite: isFavorite,
+                        t3Enabled: store.isT3Enabled,
                         onSelect: {
                             newMode = false
                             if session != nil { store.input(.slot(index)) }
@@ -307,10 +363,10 @@ struct DashboardView: View {
             .frame(width: 36, height: 36)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("当前没有发现 T3 会话")
+                Text("当前没有活跃的 Agent 会话")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(DeckPalette.textPrimary)
-                Text("在「设置」中添加 T3 项目目录，或确认本机 T3 Code 正在运行后刷新。")
+                Text("启动已接入的 Claude Code、Codex、Antigravity 或 Pi 会话后将在此实时展示。")
                     .font(.system(size: 11.5))
                     .foregroundStyle(DeckPalette.textSecondary)
             }
@@ -328,10 +384,15 @@ struct DashboardView: View {
     // MARK: - Right Inspector & Prompt Composer
 
     private var inspectorPanel: some View {
-        VStack(alignment: .leading, spacing: 15) {
-            inspectorModeBar
+        let showComposer = (newMode && store.canCreateNewT3Session)
+            || (!newMode && store.canUseQuickCommandsOnSelection)
 
-            if newMode {
+        return VStack(alignment: .leading, spacing: 15) {
+            if store.canCreateNewT3Session {
+                inspectorModeBar
+            }
+
+            if newMode && store.canCreateNewT3Session {
                 newSessionCard
             } else if let session = store.selection {
                 selectedSessionCard(session)
@@ -339,9 +400,10 @@ struct DashboardView: View {
                 noSelectionCard
             }
 
-            StudioDivider()
-
-            composerCard
+            if showComposer {
+                StudioDivider()
+                composerCard
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -427,7 +489,7 @@ struct DashboardView: View {
         let signal = DeckSessionSignal(session: session)
 
         let metaItems: [String] = {
-            var parts = [session.harness.shortLabel, session.project.name]
+            var parts = [session.harness.shortLabel, session.host.displayName, session.project.name]
             if let model = session.model, !model.isEmpty {
                 parts.append(model)
             }
@@ -512,17 +574,26 @@ struct DashboardView: View {
                 )
             }
 
-            // Primary Open in T3 action
-            Button {
-                store.openSelection()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "arrow.up.right.square.fill")
-                        .font(.system(size: 12.5))
-                    Text("在 T3 Code 中打开")
+            // Primary Host-routed jump action (or status-only notice when terminal lacks public CLI)
+            if session.host.supportsJump {
+                Button {
+                    store.openSelection()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.up.right.square.fill")
+                            .font(.system(size: 12.5))
+                        Text("在 \(session.host.displayName) 中打开")
+                    }
                 }
+                .buttonStyle(DeckProminentButtonStyle(fullWidth: true, compact: true))
+            } else {
+                inspectorCallout(
+                    icon: "eye",
+                    iconColor: DeckPalette.textSecondary,
+                    title: "宿主：\(session.host.displayName)",
+                    detail: DeckHost.statusOnlyHint
+                )
             }
-            .buttonStyle(DeckProminentButtonStyle(fullWidth: true, compact: true))
         }
     }
 
@@ -610,7 +681,22 @@ struct DashboardView: View {
             .buttonStyle(.plain)
             .menuIndicator(.hidden)
 
-            Text("填写下方初始指令后点击创建，系统将先弹出目标确认对话框。")
+            if let selectedProject = store.allProjects.first(where: { $0.id == ui.newProject }) {
+                Button {
+                    Task {
+                        await store.openNewSessionInHost(workspacePath: selectedProject.path, preferredHost: .t3)
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.system(size: 11.5))
+                        Text("在 T3 Code 打开工程准备新会话")
+                    }
+                }
+                .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+            }
+
+            Text("填写下方初始指令后点击创建，系统将先弹出目标确认对话框并在启动后自动跳转。")
                 .font(.system(size: 11.5))
                 .foregroundStyle(DeckPalette.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -743,6 +829,7 @@ private struct SlotPadCard: View {
     let selected: Bool
     let boundProject: DeckProject?
     let isFavorite: Bool
+    let t3Enabled: Bool
     let onSelect: () -> Void
     let onOpenT3: () -> Void
 
@@ -832,19 +919,19 @@ private struct SlotPadCard: View {
                             .lineSpacing(1.5)
                             .frame(height: 34, alignment: .topLeading)
 
-                        Text("\(session.harness.shortLabel) · \(session.project.name)")
+                        Text("\(session.harness.shortLabel) · \(session.host.shortLabel) · \(session.project.name)")
                             .font(.system(size: 11))
                             .foregroundStyle(DeckPalette.textSecondary)
                             .lineLimit(1)
                     }
                 } else {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(boundProject?.name ?? (isHovered ? "点击切到 T3" : "空闲槽位"))
+                        Text(boundProject?.name ?? ((isHovered && t3Enabled) ? "点击切到 T3" : "空闲槽位"))
                             .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(boundProject != nil ? DeckPalette.textPrimary : DeckPalette.textTertiary)
                             .lineLimit(1)
                         if boundProject != nil {
-                            Text(isHovered ? "点击在 T3 新建会话" : "已绑定工程")
+                            Text((isHovered && t3Enabled) ? "点击在 T3 新建会话" : "已绑定工程")
                                 .font(.system(size: 11))
                                 .foregroundStyle(DeckPalette.textTertiary)
                                 .lineLimit(1)
@@ -870,7 +957,8 @@ private struct SlotPadCard: View {
 
                     Spacer(minLength: 2)
 
-                    if isHovered || selected {
+                    let canJumpFromCard = session?.host.supportsJump ?? t3Enabled
+                    if (isHovered || selected) && canJumpFromCard {
                         Button(action: onOpenT3) {
                             Image(systemName: "arrow.up.right")
                                 .font(.system(size: 10, weight: .semibold))
@@ -887,7 +975,7 @@ private struct SlotPadCard: View {
                         }
                         .buttonStyle(.plain)
                         .onHover { openHovered = $0 }
-                        .help(boundProject != nil ? "在 T3 打开该工程" : (page == 0 ? "切到 T3 并触发 ⌘\(index + 1)" : "在 T3 打开该会话"))
+                        .help(session.map { "在 \($0.host.displayName) 中打开" } ?? (boundProject != nil ? "在 T3 打开该工程" : "切到 T3 并触发 ⌘\(index + 1)"))
                         .transition(.opacity)
                     } else {
                         Color.clear.frame(width: 22, height: 22)

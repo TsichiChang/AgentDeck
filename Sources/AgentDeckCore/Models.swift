@@ -112,6 +112,7 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
     public var pendingBlockers: [MonitorPendingBlocker]
     public var process: MonitorProcessFingerprint?
     public var instances: [MonitorInstanceState]
+    public var host: DeckHost
     public var hasPersistentHostEntry: Bool
     public var hasUnseenError: Bool
     public var hasUnseenFinished: Bool
@@ -146,6 +147,7 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
         pendingBlockers: [MonitorPendingBlocker] = [],
         process: MonitorProcessFingerprint? = nil,
         instances: [MonitorInstanceState] = [],
+        host: DeckHost = .statusOnly(kind: .unknownTerminal),
         hasPersistentHostEntry: Bool = false,
         hasUnseenError: Bool? = nil,
         hasUnseenFinished: Bool? = nil,
@@ -180,16 +182,18 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
         self.pendingBlockers = pendingBlockers
         self.process = process
         self.instances = instances
+        self.host = host
         self.hasPersistentHostEntry = hasPersistentHostEntry
         self.hasUnseenError = hasUnseenError ?? (state == .error)
         self.hasUnseenFinished = hasUnseenFinished ?? (state == .finished && reason != "exited" && reason != "cancelled")
-        self.externalLink = externalLink
+        self.externalLink = externalLink ?? host.deepLink
     }
 
     public init(
         aggregate: MonitorSessionAggregate,
         projects: [DeckProject],
         acknowledged: SessionStateWatermark? = nil,
+        host: DeckHost = .statusOnly(kind: .unknownTerminal),
         hasPersistentHostEntry: Bool = false,
         externalLink: String? = nil
     ) {
@@ -291,10 +295,11 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
         self.pendingBlockers = aliveBlockers
         self.process = process
         self.instances = aggregate.instances
+        self.host = host
         self.hasPersistentHostEntry = hasPersistentHostEntry
         self.hasUnseenError = (state == .error) && !isAcknowledged
         self.hasUnseenFinished = (state == .finished && reason != "exited" && reason != "cancelled") && !isAcknowledged
-        self.externalLink = externalLink
+        self.externalLink = externalLink ?? host.deepLink
     }
 
     public static func resolveProject(workspacePath: String?, projects: [DeckProject]) -> DeckProject {

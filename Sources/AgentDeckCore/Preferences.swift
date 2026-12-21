@@ -67,6 +67,8 @@ public enum MenuBarDisplayStyle: String, Codable, CaseIterable, Identifiable, Se
 
 public struct DeckPreferences: Codable, Sendable {
     public var projects: [DeckProject]
+    /// `nil` = auto-detect local T3 installation; `true` / `false` = manual user override.
+    public var t3IntegrationEnabled: Bool? = nil
     public var watchAllT3Projects: Bool = true
     public var liveSlotOrder: Bool = true
     public var commands: [DeckCommand] = DeckCommand.defaults
@@ -89,6 +91,10 @@ public struct DeckPreferences: Codable, Sendable {
 
     public init(projects: [DeckProject]) {
         self.projects = projects
+    }
+
+    public func isT3Enabled(detectedAvailable: Bool) -> Bool {
+        t3IntegrationEnabled ?? detectedAvailable
     }
 
     public func slotProjectID(at index: Int) -> UUID? {
@@ -115,6 +121,7 @@ extension DeckPreferences {
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         projects = try values.decodeIfPresent([DeckProject].self, forKey: .projects) ?? []
+        t3IntegrationEnabled = try values.decodeIfPresent(Bool.self, forKey: .t3IntegrationEnabled)
         watchAllT3Projects = try values.decodeIfPresent(Bool.self, forKey: .watchAllT3Projects) ?? true
         liveSlotOrder = try values.decodeIfPresent(Bool.self, forKey: .liveSlotOrder) ?? true
         commands = try values.decodeIfPresent([DeckCommand].self, forKey: .commands) ?? DeckCommand.defaults
@@ -135,6 +142,7 @@ extension DeckPreferences {
 
 public enum PreferenceEdit {
     case addProject(String), removeProject(UUID), toggleFavorite(String)
+    case t3IntegrationEnabled(Bool?)
     case watchAllT3Projects(Bool), liveSlotOrder(Bool)
     case bindSlotProject(Int, UUID?), clearSlotBindings
     case commandTitle(UUID, String), commandPrompt(UUID, String), resetCommands
@@ -188,6 +196,8 @@ public struct PreferenceStore {
             next.slotProjects = next.slotProjects.filter { $0.value != id }
         case .toggleFavorite(let id):
             if next.favorites.contains(id) { next.favorites.remove(id) } else { next.favorites.insert(id) }
+        case .t3IntegrationEnabled(let value):
+            next.t3IntegrationEnabled = value
         case .watchAllT3Projects(let value):
             next.watchAllT3Projects = value
         case .liveSlotOrder(let value):
