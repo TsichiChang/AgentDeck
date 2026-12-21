@@ -414,21 +414,21 @@ final class Ticket6SeamsTests: XCTestCase {
         let f19 = try XCTUnwrap(HotkeyShortcut.functionKey(19))
         let f20 = try XCTUnwrap(HotkeyShortcut.functionKey(20))
         let firstCommand = try XCTUnwrap(store.preferences.commands.first)
-        XCTAssertEqual(hotkeyCenter.bind(f19, to: .t3Sidebar(8)), .bound(f19))
+        XCTAssertEqual(hotkeyCenter.bind(f19, to: .t3Sidebar(digit: 8)), .bound(f19))
         XCTAssertEqual(hotkeyCenter.bind(f20, to: .t3HostCommand(firstCommand.id)), .bound(f20))
 
         // Accessibility permission is NOW needed because T3 is enabled AND T3 ⌘8 is bound!
-        let reqWithT3Slot = DeckPermissionRequirement.evaluate(
+        let reqWithT3Sidebar = DeckPermissionRequirement.evaluate(
             snapshot: deniedSnap,
             preferences: store.preferences,
             t3DetectedAvailable: store.t3Availability.isAvailable
         )
-        XCTAssertEqual(reqWithT3Slot.first { $0.kind == .accessibility }?.neededByCurrentConfig, true)
+        XCTAssertEqual(reqWithT3Sidebar.first { $0.kind == .accessibility }?.neededByCurrentConfig, true)
 
         // Pressing F19 silently activates T3 and forwards ⌘8
         XCTAssertTrue(registrar.simulatePress(f19))
-        await Self.waitUntil { desktop.forwardedSlots == [8] }
-        XCTAssertEqual(desktop.forwardedSlots, [8])
+        await Self.waitUntil { desktop.forwardedDigits == [8] }
+        XCTAssertEqual(desktop.forwardedDigits, [8])
 
         // Ingest a T3-hosted session and press F20 -> drafts CommandGate intent & invokes confirmation presenter
         store.ingestSnapshot(MonitorSnapshot(
@@ -861,14 +861,13 @@ final class RecordingSilentHostRouter: HostRouting {
 
 @MainActor
 final class RecordingT3DesktopController: T3DesktopControlling {
-    private(set) var forwardedSlots: [Int] = []
+    private(set) var forwardedDigits: [Int] = []
 
-    func activateAndSelectShortcut(_ slotNumber: Int) async -> String? {
-        forwardedSlots.append(slotNumber)
+    func activateAndSelectShortcut(_ digit: Int) async -> String? {
+        forwardedDigits.append(digit)
         return nil
     }
 
-    func openThread(_ session: DeckSession) async -> Bool { true }
     func activateApp() async -> Bool { true }
 }
 

@@ -1,4 +1,7 @@
-# T3 / Claude Code / Pi 控制端可行性验证
+# T3 / Claude Code / Pi 控制端可行性验证（历史存档）
+
+> [!IMPORTANT]
+> **历史研究存档（已被 ADR 取代）**：本文档记录 2026-12-09 早期的运行时可行性摸底（当时曾设想以 T3 CLI 轮询和固定 6 槽模型为主路径）。当前生产架构已确立内置 [`Vendor/agent-monitor`](../Vendor/agent-monitor) 为四端 **Harness**（Claude Code、Codex、Antigravity (AGY)、Pi）规范六态的唯一观测真相源，通过公开 CLI / URL Scheme 路由各会话 **Host**，并将 T3 Code 收敛为可选 **Host** 与 **Host Action** 提供方。现行架构决策请以 [`adr/0001-drop-codex-hid-for-raw-lighting-and-global-hotkeys.md`](adr/0001-drop-codex-hid-for-raw-lighting-and-global-hotkeys.md)、[`adr/0002-delegate-observation-to-agent-monitor-and-route-by-host.md`](adr/0002-delegate-observation-to-agent-monitor-and-route-by-host.md)、[`adr/0003-extract-made90-raw-lighting-as-standalone-package.md`](adr/0003-extract-made90-raw-lighting-as-standalone-package.md) 和 [`adr/0004-replace-six-slot-paging-with-attention-queue-anchors-and-layered-surfaces.md`](adr/0004-replace-six-slot-paging-with-attention-queue-anchors-and-layered-surfaces.md) 为准。
 
 日期：2026-12-09。此报告仅验证软件运行时控制面，不宣称 MADE90 原生 HID 已验证。设备接口调查见 [MADE90 HIVE 实现](made90-hive-implementation-research.md)。
 

@@ -27,6 +27,29 @@ export function fingerprint(pid, shared = false) {
   if (time != null) return { pid, started_at: new Date(time).toISOString(), shared }
 }
 
+const TRANSIENT_HOOK_SHELL_RE = /^(?:\/(?:usr\/)?bin\/)?(?:sh|zsh|bash|dash)\s+-c\b/
+
+export function callerFingerprint(ppid = process.ppid, shared = false) {
+  if (!Number.isSafeInteger(ppid) || ppid <= 1 || ppid > 0x7fffffff) return undefined
+  let targetPid = ppid
+  try {
+    const info = execFileSync('ps', ['-p', String(ppid), '-o', 'ppid=,args='], {
+      env: { PATH: '/bin:/usr/bin', LC_ALL: 'C' },
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 400,
+    }).trim()
+    const match = /^(\d+)\s+([\s\S]+)$/.exec(info)
+    if (match) {
+      const grandParent = Number.parseInt(match[1], 10)
+      if (grandParent > 1 && TRANSIENT_HOOK_SHELL_RE.test(match[2])) {
+        targetPid = grandParent
+      }
+    }
+  } catch {
+    // Fall back to direct ppid if command args inspection is unavailable.
+  }
+  return fingerprint(targetPid, shared)
+}
+
 export function probeProcess({ pid, started_at }) {
   const time = startTime(pid)
   if (time === undefined) return undefined

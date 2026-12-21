@@ -28,7 +28,7 @@ public struct SessionTransitions: Sendable {
                 changes.append(session)
             case .error where session.hasUnseenError:
                 changes.append(session)
-            case .finished where session.isAlive && session.reason != "exited" && session.reason != "cancelled":
+            case .finished where session.isAlive && !session.isTerminalExitReason:
                 changes.append(session)
             default:
                 break

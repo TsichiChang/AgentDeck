@@ -415,7 +415,7 @@ public struct Made90AmbientEngine: Sendable {
         return .frame(state: state, style: rule.style, rgb: targetRGB)
     }
 
-    /// Direct stateless rule renderer (also used by UI preview strip and unit tests).
+    /// Direct stateless rule evaluator (also used by UI preview strip and unit tests).
     public func renderRule(_ rule: AmbientStateRule, now: Double, burstElapsed: Double = 0, masterBrightness: Double = 1.0) -> [UInt8] {
         let base = Self.rgbBytes(rule.color)
         let gain = min(1.0, max(0.0, masterBrightness))

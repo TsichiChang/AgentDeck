@@ -226,18 +226,11 @@ public struct NoopCodexOriginatorReader: CodexOriginatorReading {
 /// Strictly read-only (`SQLITE_OPEN_READONLY`) reader for `~/.codex/state_5.sqlite` `threads.originator`
 /// to disambiguate Codex Desktop (`Codex Desktop` / `codex_work_desktop`), T3 Code (`T3 Code`), and terminal `codex-tui`.
 public final class CodexSQLiteOriginatorReader: CodexOriginatorReading, @unchecked Sendable {
-    private struct CacheStamp: Equatable {
-        var db: T3SQLiteIdentityReader.FileStamp
-        var wal: T3SQLiteIdentityReader.FileStamp
-    }
-
     public let databasePath: String
-    private let lock = NSLock()
-    private var lastStamp: CacheStamp?
-    private var cachedOriginators: [String: String] = [:]
+    private let cache = ReadOnlySQLiteSnapshotCache<[String: String]>(initialValue: [:])
 
     public init(databasePath: String) {
-        self.databasePath = T3Client.normalizePath(databasePath)
+        self.databasePath = T3Paths.normalizePath(databasePath)
     }
 
     public static func standard(
@@ -251,53 +244,354 @@ public final class CodexSQLiteOriginatorReader: CodexOriginatorReading, @uncheck
 
     public func originator(forNativeSessionId nativeId: String) -> String? {
         guard let key = nativeId.nonEmptyTrimmed else { return nil }
-        let stamp = CacheStamp(
-            db: .inspect(databasePath),
-            wal: .inspect(databasePath + "-wal")
-        )
-        let table: [String: String] = lock.withLock {
-            if lastStamp == stamp {
-                return cachedOriginators
-            }
-            let loaded = Self.readOriginators(databasePath: databasePath)
-            lastStamp = stamp
-            cachedOriginators = loaded
-            return loaded
+        let dbPath = databasePath
+        let table = cache.value(watchedPaths: [dbPath, dbPath + "-wal"]) {
+            Self.readOriginators(databasePath: dbPath)
         }
         return table[key]
     }
 
     private static func readOriginators(databasePath: String) -> [String: String] {
-        guard FileManager.default.isReadableFile(atPath: databasePath) else { return [:] }
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(databasePath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK,
-              let db else {
-            if let db { sqlite3_close(db) }
-            return [:]
-        }
-        defer { sqlite3_close(db) }
-        sqlite3_busy_timeout(db, 150)
+        ReadOnlySQLiteSnapshotCache<[String: String]>.withReadOnlyDatabase(
+            at: databasePath,
+            busyTimeoutMs: 150
+        ) { db in
+            let sql = "SELECT id, originator FROM threads WHERE id IS NOT NULL AND originator IS NOT NULL;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+                return [:]
+            }
+            defer { sqlite3_finalize(stmt) }
 
-        let sql = "SELECT id, originator FROM threads WHERE id IS NOT NULL AND originator IS NOT NULL;"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-            return [:]
-        }
-        defer { sqlite3_finalize(stmt) }
+            var map: [String: String] = [:]
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let idPtr = sqlite3_column_text(stmt, 0),
+                      let origPtr = sqlite3_column_text(stmt, 1) else {
+                    continue
+                }
+                let id = String(cString: idPtr)
+                let originator = String(cString: origPtr)
+                if !id.isEmpty, !originator.isEmpty {
+                    map[id] = originator
+                }
+            }
+            return map
+        } ?? [:]
+    }
+}
 
-        var map: [String: String] = [:]
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            guard let idPtr = sqlite3_column_text(stmt, 0),
-                  let origPtr = sqlite3_column_text(stmt, 1) else {
+/// Injectable workspace/environment Host fallback consulted when a session carries `process == nil`
+/// (such as cold-scanned non-T3 `agy` sessions).
+public protocol WorkspaceHostProbing: Sendable {
+    func resolveHost(forWorkspacePath workspacePath: String) -> DeckHost?
+}
+
+public struct NoopWorkspaceHostProbe: WorkspaceHostProbing {
+    public init() {}
+    public func resolveHost(forWorkspacePath workspacePath: String) -> DeckHost? { nil }
+}
+
+/// Live Darwin workspace-to-Host fallback combining zero-TCC `proc_pidinfo(PROC_PIDVNODEPATHINFO)` cwd/process
+/// ancestry matching with bounded public CLI multiplexer queries (`tmux`, `wezterm`, `kitten`) and running IDEs.
+public final class SystemWorkspaceHostProbe: WorkspaceHostProbing, @unchecked Sendable {
+    public struct WorkspaceHostCandidate: Equatable, Sendable {
+        public let workspacePath: String
+        public let host: DeckHost
+
+        public init(workspacePath: String, host: DeckHost) {
+            self.workspacePath = T3Paths.normalizePath(workspacePath)
+            self.host = host
+        }
+    }
+
+    private let processInspector: any ProcessInspecting
+    private let listProcessCWDs: @Sendable () -> [(pid: Int, cwd: String)]
+    private let listMultiplexerEntries: @Sendable () -> [WorkspaceHostCandidate]
+    private let runningEditorBundles: @Sendable () -> [String]
+    private let cacheTTL: Duration
+    private let nowProvider: @Sendable () -> ContinuousClock.Instant
+
+    private let lock = NSLock()
+    private var lastCapturedAt: ContinuousClock.Instant?
+    private var cachedCandidates: [WorkspaceHostCandidate] = []
+    private var cachedEditors: [String] = []
+
+    public init(
+        processInspector: any ProcessInspecting = SysctlProcessInspector(),
+        cacheTTL: Duration = .seconds(2),
+        nowProvider: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
+        listProcessCWDs: (@Sendable () -> [(pid: Int, cwd: String)])? = nil,
+        listMultiplexerEntries: (@Sendable () -> [WorkspaceHostCandidate])? = nil,
+        runningEditorBundles: (@Sendable () -> [String])? = nil
+    ) {
+        self.processInspector = processInspector
+        self.cacheTTL = cacheTTL
+        self.nowProvider = nowProvider
+        self.listProcessCWDs = listProcessCWDs ?? Self.discoverDarwinProcessCWDs
+        self.listMultiplexerEntries = listMultiplexerEntries ?? { Self.discoverMultiplexerPanes(processInspector: processInspector) }
+        self.runningEditorBundles = runningEditorBundles ?? Self.discoverRunningEditorBundles
+    }
+
+    public func resolveHost(forWorkspacePath workspacePath: String) -> DeckHost? {
+        let target = T3Paths.normalizePath(workspacePath)
+        guard !target.isEmpty, target != "/" else { return nil }
+
+        let (candidates, editors) = snapshotInventory()
+
+        var bestHost: DeckHost?
+        var bestScore = Int.min
+
+        for entry in candidates where !entry.workspacePath.isEmpty && entry.workspacePath != "/" {
+            guard let pathScore = Self.pathMatchScore(target: target, candidate: entry.workspacePath) else {
                 continue
             }
-            let id = String(cString: idPtr)
-            let originator = String(cString: origPtr)
-            if !id.isEmpty, !originator.isEmpty {
-                map[id] = originator
+            let totalScore = pathScore + Self.hostSpecificityBonus(entry.host)
+            if totalScore > bestScore {
+                bestScore = totalScore
+                bestHost = entry.host
             }
         }
-        return map
+
+        if let bestHost {
+            return bestHost
+        }
+
+        // Unambiguous single running editor fallback (Cursor > VS Code > Zed) when no terminal/multiplexer owns the path
+        if editors.count == 1, let soleEditor = editors.first {
+            switch soleEditor {
+            case "com.todesktop.230313mzl4w4u92":
+                return .cursor(workspacePath: target)
+            case "com.microsoft.VSCode":
+                return .vscode(workspacePath: target)
+            case "dev.zed.Zed":
+                return .zed(workspacePath: target)
+            default:
+                break
+            }
+        }
+
+        return nil
+    }
+
+    private func snapshotInventory() -> ([WorkspaceHostCandidate], [String]) {
+        let now = nowProvider()
+        if let cached = lock.withLock({ () -> ([WorkspaceHostCandidate], [String])? in
+            if let last = lastCapturedAt, last.duration(to: now) < cacheTTL {
+                return (cachedCandidates, cachedEditors)
+            }
+            return nil
+        }) {
+            return cached
+        }
+
+        var collected: [WorkspaceHostCandidate] = []
+        let selfPID = Int(ProcessInfo.processInfo.processIdentifier)
+
+        for (pid, cwd) in listProcessCWDs() where pid != selfPID && pid > 1 {
+            let normalizedCWD = T3Paths.normalizePath(cwd)
+            guard !normalizedCWD.isEmpty, normalizedCWD != "/" else { continue }
+            let host = HostResolver.classifyProcessPIDForWorkspace(
+                pid: pid,
+                workspacePath: normalizedCWD,
+                processInspector: processInspector
+            )
+            if host.supportsJump && host.kind != .t3 && host.kind != .codexDesktop {
+                collected.append(WorkspaceHostCandidate(workspacePath: normalizedCWD, host: host))
+            }
+        }
+
+        collected.append(contentsOf: listMultiplexerEntries())
+        let editors = runningEditorBundles()
+
+        lock.withLock {
+            lastCapturedAt = now
+            cachedCandidates = collected
+            cachedEditors = editors
+        }
+        return (collected, editors)
+    }
+
+    private static func pathMatchScore(target: String, candidate: String) -> Int? {
+        if candidate == target {
+            return 10_000 + candidate.count
+        }
+        // Candidate process/pane is inside a subdirectory of target workspace
+        if candidate.hasPrefix(target + "/") {
+            return 7_000 + target.count
+        }
+        // Target session cwd is inside a subdirectory of candidate pane/IDE workspace root
+        if target.hasPrefix(candidate + "/") {
+            return 5_000 + candidate.count
+        }
+        return nil
+    }
+
+    private static func hostSpecificityBonus(_ host: DeckHost) -> Int {
+        switch host {
+        case .tmux: 50
+        case .cmux: 48
+        case .wezterm: 45
+        case .kitty: 45
+        case .cursor: 35
+        case .vscode: 30
+        case .zed: 30
+        default: 0
+        }
+    }
+
+    private static func discoverDarwinProcessCWDs() -> [(pid: Int, cwd: String)] {
+        let estimatedCount = max(256, Int(proc_listallpids(nil, 0)) + 64)
+        var pids = [pid_t](repeating: 0, count: estimatedCount)
+        let byteSize = Int32(pids.count * MemoryLayout<pid_t>.stride)
+        let actualCount = pids.withUnsafeMutableBufferPointer { ptr -> Int in
+            guard let base = ptr.baseAddress else { return 0 }
+            let ret = proc_listallpids(base, byteSize)
+            return ret > 0 ? min(Int(ret), ptr.count) : 0
+        }
+        guard actualCount > 0 else { return [] }
+
+        let expectedVnodeSize = Int32(MemoryLayout<proc_vnodepathinfo>.stride)
+        var results: [(pid: Int, cwd: String)] = []
+        results.reserveCapacity(64)
+
+        for i in 0..<actualCount {
+            let pid = pids[i]
+            guard pid > 1 else { continue }
+            var vnode = proc_vnodepathinfo()
+            let got = proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &vnode, expectedVnodeSize)
+            guard got == expectedVnodeSize else { continue }
+            let path = withUnsafePointer(to: &vnode.pvi_cdir.vip_path) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) {
+                    String(cString: $0)
+                }
+            }
+            if !path.isEmpty && path != "/" {
+                results.append((Int(pid), path))
+            }
+        }
+        return results
+    }
+
+    private static func discoverMultiplexerPanes(processInspector: any ProcessInspecting) -> [WorkspaceHostCandidate] {
+        var entries: [WorkspaceHostCandidate] = []
+        let fm = FileManager.default
+        let searchDirs = SubprocessRunner.defaultSearchDirectories()
+
+        func findCLI(_ name: String, extras: [String] = []) -> String? {
+            for candidate in extras where fm.isExecutableFile(atPath: candidate) {
+                return candidate
+            }
+            for dir in searchDirs {
+                let full = URL(fileURLWithPath: dir).appendingPathComponent(name).path
+                if fm.isExecutableFile(atPath: full) {
+                    return full
+                }
+            }
+            return nil
+        }
+
+        // 1. tmux panes (`tmux list-panes -a -F "#{pane_id}\t#{pane_current_path}\t#{pane_pid}"`)
+        if let tmuxBin = findCLI("tmux") {
+            if let out = try? SubprocessRunner.runSync(
+                executable: tmuxBin,
+                arguments: ["list-panes", "-a", "-F", "#{pane_id}\t#{pane_current_path}\t#{pane_pid}"],
+                timeout: 0.8
+            ), !out.timedOut, out.exitCode == 0 {
+                for line in out.stdoutString.split(whereSeparator: \.isNewline) {
+                    let cols = line.split(separator: "\t", omittingEmptySubsequences: false)
+                    guard cols.count >= 2,
+                          let paneId = String(cols[0]).nonEmptyTrimmed,
+                          let panePath = String(cols[1]).nonEmptyTrimmed else {
+                        continue
+                    }
+                    var outerBundle: String?
+                    if cols.count >= 3, let panePID = Int(cols[2].trimmingCharacters(in: .whitespaces)) {
+                        outerBundle = HostResolver.findOuterTerminalBundle(startingAtPID: panePID, processInspector: processInspector)
+                    }
+                    entries.append(
+                        WorkspaceHostCandidate(
+                            workspacePath: panePath,
+                            host: .tmux(paneId: paneId, socketPath: nil, outerAppBundleId: outerBundle)
+                        )
+                    )
+                }
+            }
+        }
+
+        // 2. WezTerm panes (`wezterm cli list --format json`)
+        if let wezBin = findCLI("wezterm", extras: ["/Applications/WezTerm.app/Contents/MacOS/wezterm"]),
+           NSWorkspace.shared.runningApplications.contains(where: { $0.bundleIdentifier == "com.github.wez.wezterm" }) {
+            if let out = try? SubprocessRunner.runSync(
+                executable: wezBin,
+                arguments: ["cli", "list", "--format", "json"],
+                timeout: 0.8
+            ), !out.timedOut, out.exitCode == 0,
+               let arr = (try? JSONSerialization.jsonObject(with: out.stdout)) as? [[String: Any]] {
+                for item in arr {
+                    let paneIdStr: String? = {
+                        if let n = item["pane_id"] as? Int { return String(n) }
+                        if let s = item["pane_id"] as? String { return s.nonEmptyTrimmed }
+                        return nil
+                    }()
+                    guard let paneId = paneIdStr,
+                          let rawCwd = (item["cwd"] as? String)?.nonEmptyTrimmed else {
+                        continue
+                    }
+                    let cleanPath = URL(string: rawCwd)?.path ?? rawCwd
+                    entries.append(
+                        WorkspaceHostCandidate(
+                            workspacePath: cleanPath,
+                            host: .wezterm(paneId: paneId, unixSocket: nil)
+                        )
+                    )
+                }
+            }
+        }
+
+        // 3. kitty windows (`kitten @ ls`)
+        if let kittenBin = findCLI("kitten", extras: ["/Applications/kitty.app/Contents/MacOS/kitten"]),
+           NSWorkspace.shared.runningApplications.contains(where: { $0.bundleIdentifier == "net.kovidgoyal.kitty" }) {
+            if let out = try? SubprocessRunner.runSync(
+                executable: kittenBin,
+                arguments: ["@", "ls"],
+                timeout: 0.8
+            ), !out.timedOut, out.exitCode == 0,
+               let osWindows = (try? JSONSerialization.jsonObject(with: out.stdout)) as? [[String: Any]] {
+                for osWin in osWindows {
+                    for tab in (osWin["tabs"] as? [[String: Any]]) ?? [] {
+                        for win in (tab["windows"] as? [[String: Any]]) ?? [] {
+                            let winId: String? = {
+                                if let n = win["id"] as? Int { return String(n) }
+                                if let s = win["id"] as? String { return s.nonEmptyTrimmed }
+                                return nil
+                            }()
+                            if let winId, let cwd = (win["cwd"] as? String)?.nonEmptyTrimmed {
+                                entries.append(
+                                    WorkspaceHostCandidate(
+                                        workspacePath: cwd,
+                                        host: .kitty(windowId: winId, listenOn: nil)
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return entries
+    }
+
+    private static func discoverRunningEditorBundles() -> [String] {
+        let supported = [
+            "com.todesktop.230313mzl4w4u92",
+            "com.microsoft.VSCode",
+            "dev.zed.Zed"
+        ]
+        let runningIDs = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+        return supported.filter { bundle in
+            runningIDs.contains { $0 == bundle || $0.hasPrefix(bundle + ".") }
+        }
     }
 }
 
@@ -307,7 +601,7 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
         let startedAt: String
     }
 
-    private struct ResolvedProcessChain {
+    struct ResolvedProcessChain {
         var routingEnv: [String: String]
         var ancestorBundleIDs: [String]
         var ancestorAppNames: [String]
@@ -334,27 +628,32 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
     private let t3Reader: any T3IdentityReading
     private let codexOriginatorReader: any CodexOriginatorReading
     private let processInspector: any ProcessInspecting
+    private let workspaceHostProbe: any WorkspaceHostProbing
     private let lock = NSLock()
     private var processCache: [ProcessCacheKey: ResolvedProcessChain] = [:]
 
     public init(
         t3Reader: any T3IdentityReading = NoopT3IdentityReader(),
         codexOriginatorReader: any CodexOriginatorReading = NoopCodexOriginatorReader(),
-        processInspector: any ProcessInspecting = NoopProcessInspector()
+        processInspector: any ProcessInspecting = NoopProcessInspector(),
+        workspaceHostProbe: any WorkspaceHostProbing = NoopWorkspaceHostProbe()
     ) {
         self.t3Reader = t3Reader
         self.codexOriginatorReader = codexOriginatorReader
         self.processInspector = processInspector
+        self.workspaceHostProbe = workspaceHostProbe
     }
 
     public static func live(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
     ) -> Self {
-        Self(
+        let inspector = SysctlProcessInspector()
+        return Self(
             t3Reader: T3SQLiteIdentityReader.standard(environment: environment, homeDirectory: homeDirectory),
             codexOriginatorReader: CodexSQLiteOriginatorReader.standard(environment: environment, homeDirectory: homeDirectory),
-            processInspector: SysctlProcessInspector()
+            processInspector: inspector,
+            workspaceHostProbe: SystemWorkspaceHostProbe(processInspector: inspector)
         )
     }
 
@@ -372,22 +671,22 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
                     from: aggregate.rootInstanceId ?? aggregate.sessionId,
                     harness: aggregate.harness
                 )
-            let workspacePath = Self.extractWorkspacePath(from: aggregate)
+            let workspacePath = aggregate.preferredWorkspacePath
 
-            // 1. Primary T3 read-only SQLite join (never reads T3 status to override canonical 6 states!)
-            if t3Enabled, let match = t3Catalog.match(harness: aggregate.harness, nativeSessionIDs: candidateNativeIDs) {
+            // 1. Primary T3 read-only SQLite join (ONLY active non-archived, non-deleted T3 threads claim the session!)
+            let t3Match = t3Enabled ? t3Catalog.match(harness: aggregate.harness, nativeSessionIDs: candidateNativeIDs) : nil
+            if let match = t3Match, match.isActive {
                 let host = DeckHost.t3(match.identity)
                 hostsBySessionID[aggregate.sessionId] = host
-                if match.isActive {
-                    persistentIDs.insert(aggregate.sessionId)
-                    if let link = match.identity.deepLink {
-                        externalLinks[aggregate.sessionId] = link
-                    }
+                persistentIDs.insert(aggregate.sessionId)
+                if let link = match.identity.deepLink {
+                    externalLinks[aggregate.sessionId] = link
                 }
                 continue
             }
+            let hasInactiveT3Match = (t3Match != nil && t3Match?.isActive == false)
 
-            let processFingerprint = Self.extractProcessFingerprint(from: aggregate)
+            let processFingerprint = aggregate.activeProcessFingerprint
             let chain: ResolvedProcessChain? = processFingerprint.map { fp in
                 let key = ProcessCacheKey(pid: fp.pid, startedAt: fp.startedAt)
                 activeCacheKeys.insert(key)
@@ -399,15 +698,33 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
                 ? candidateNativeIDs.lazy.compactMap { reader.originator(forNativeSessionId: $0) }.first
                 : nil
 
-            let resolvedHost = Self.classifyHost(
+            var resolvedHost = Self.classifyHost(
                 harness: aggregate.harness,
                 primaryNativeID: primaryNativeID,
                 workspacePath: workspacePath,
                 chain: chain,
                 codexOriginator: codexOriginator,
+                hasInactiveT3Match: hasInactiveT3Match,
                 t3Enabled: t3Enabled,
                 t3EnvironmentId: t3Catalog.environmentId
             )
+
+            // Fallback workspace/environment probe when `process == nil` (e.g. cold-scanned non-T3 `agy` sessions)
+            if processFingerprint == nil,
+               !resolvedHost.supportsJump,
+               resolvedHost.kind == .unknownTerminal,
+               let workspacePath,
+               let fallbackHost = workspaceHostProbe.resolveHost(forWorkspacePath: workspacePath) {
+                if case .t3 = fallbackHost, !t3Enabled {
+                    resolvedHost = .statusOnly(
+                        kind: .unknownTerminal,
+                        terminalName: "T3 Code（未启用集成）",
+                        bundleId: T3Paths.bundleIdentifier
+                    )
+                } else {
+                    resolvedHost = fallbackHost
+                }
+            }
 
             hostsBySessionID[aggregate.sessionId] = resolvedHost
             if let link = resolvedHost.deepLink {
@@ -424,25 +741,60 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
         )
     }
 
+    static func classifyProcessPIDForWorkspace(
+        pid: Int,
+        workspacePath: String,
+        processInspector: any ProcessInspecting
+    ) -> DeckHost {
+        let chain = walkProcessChain(startingAtPID: pid, processInspector: processInspector)
+        return classifyHost(
+            harness: .agy,
+            primaryNativeID: "",
+            workspacePath: workspacePath,
+            chain: chain,
+            codexOriginator: nil,
+            hasInactiveT3Match: false,
+            t3Enabled: true,
+            t3EnvironmentId: nil
+        )
+    }
+
+    static func findOuterTerminalBundle(
+        startingAtPID pid: Int,
+        processInspector: any ProcessInspecting
+    ) -> String? {
+        let chain = walkProcessChain(startingAtPID: pid, processInspector: processInspector)
+        return chain.ancestorBundleIDs.first { knownOuterTerminalBundles.contains($0) }
+    }
+
     private func resolveProcessChain(for key: ProcessCacheKey) -> ResolvedProcessChain {
         if let cached = lock.withLock({ processCache[key] }) {
             return cached
         }
+        let resolved = Self.walkProcessChain(startingAtPID: key.pid, processInspector: processInspector)
+        lock.withLock {
+            processCache[key] = resolved
+        }
+        return resolved
+    }
 
+    private static func walkProcessChain(
+        startingAtPID startPID: Int,
+        processInspector: any ProcessInspecting
+    ) -> ResolvedProcessChain {
         var mergedEnv: [String: String] = [:]
         var bundles: [String] = []
         var seenBundles = Set<String>()
         var appNames: [String] = []
         var seenNames = Set<String>()
         var visitedPIDs = Set<Int>()
-        var currentPID = key.pid
+        var currentPID = startPID
         var depth = 0
 
-        while currentPID > 1 && depth < Self.maxAncestryDepth && visitedPIDs.insert(currentPID).inserted {
+        while currentPID > 1 && depth < maxAncestryDepth && visitedPIDs.insert(currentPID).inserted {
             guard let snap = processInspector.inspectProcess(pid: currentPID) else {
                 break
             }
-            // Child routing env takes precedence; fill missing keys from parent shell/terminal.
             for (k, v) in snap.routingEnv where mergedEnv[k] == nil {
                 mergedEnv[k] = v
             }
@@ -459,15 +811,11 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
             depth += 1
         }
 
-        let resolved = ResolvedProcessChain(
+        return ResolvedProcessChain(
             routingEnv: mergedEnv,
             ancestorBundleIDs: bundles,
             ancestorAppNames: appNames
         )
-        lock.withLock {
-            processCache[key] = resolved
-        }
-        return resolved
     }
 
     private func pruneCacheIfNeeded(keeping activeKeys: Set<ProcessCacheKey>) {
@@ -483,11 +831,13 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
         workspacePath: String?,
         chain: ResolvedProcessChain?,
         codexOriginator: String?,
+        hasInactiveT3Match: Bool,
         t3Enabled: Bool,
         t3EnvironmentId: String?
     ) -> DeckHost {
         let env = chain?.routingEnv ?? [:]
         let bundles = chain?.ancestorBundleIDs ?? []
+        let appNames = chain?.ancestorAppNames ?? []
         let cfBundleEnv = env["__CFBundleIdentifier"]?.nonEmptyTrimmed
 
         func hasAncestorBundle(_ exactOrPrefix: String, prefixMatch: Bool = false) -> Bool {
@@ -499,8 +849,13 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
             return bundles.contains(exactOrPrefix)
         }
 
-        // 2. T3 Code via process ancestry or Codex `originator == "T3 Code"`
-        if hasAncestorBundle("com.t3tools.t3code") || codexOriginator == "T3 Code" {
+        let hasLiveT3ProcessAncestry = T3Paths.matchesT3BundleIdentifier(cfBundleEnv)
+            || bundles.contains(where: { T3Paths.matchesT3BundleIdentifier($0) })
+            || appNames.contains(where: { T3Paths.matchesT3AppName($0) })
+        let hasCodexT3Originator = (codexOriginator == "T3 Code" && !hasInactiveT3Match && chain == nil)
+
+        // 2. T3 Code via live process ancestry (`com.t3tools.t3code*` / `T3 Code*.app`) or active Codex `originator == "T3 Code"`
+        if hasLiveT3ProcessAncestry || hasCodexT3Originator {
             if t3Enabled {
                 return .t3(
                     T3ThreadIdentity(
@@ -513,7 +868,7 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
             return .statusOnly(
                 kind: .unknownTerminal,
                 terminalName: "T3 Code（未启用集成）",
-                bundleId: "com.t3tools.t3code"
+                bundleId: T3Paths.bundleIdentifier
             )
         }
 
@@ -615,31 +970,5 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
             appendCandidate(inst.sessionId)
         }
         return ids
-    }
-
-    private static func extractWorkspacePath(from aggregate: MonitorSessionAggregate) -> String? {
-        let rootInstance = aggregate.rootInstanceId.flatMap { rootID in
-            aggregate.instances.first { $0.instanceId == rootID }
-        } ?? aggregate.instances.first
-
-        let raw = rootInstance?.metadata.workspaceRoot?.nonEmptyTrimmed
-            ?? aggregate.instances.lazy.compactMap { $0.metadata.workspaceRoot?.nonEmptyTrimmed }.first
-            ?? rootInstance?.metadata.cwd?.nonEmptyTrimmed
-            ?? aggregate.instances.lazy.compactMap { $0.metadata.cwd?.nonEmptyTrimmed }.first
-        return raw.map(T3Client.normalizePath)
-    }
-
-    private static func extractProcessFingerprint(from aggregate: MonitorSessionAggregate) -> MonitorProcessFingerprint? {
-        let rootInstance = aggregate.rootInstanceId.flatMap { rootID in
-            aggregate.instances.first { $0.instanceId == rootID }
-        } ?? aggregate.instances.first
-
-        if let rootProc = rootInstance?.process, rootInstance?.lifecycle == .alive {
-            return rootProc
-        }
-        if let aliveProc = aggregate.instances.lazy.filter({ $0.lifecycle == .alive }).compactMap(\.process).first {
-            return aliveProc
-        }
-        return rootInstance?.process
     }
 }

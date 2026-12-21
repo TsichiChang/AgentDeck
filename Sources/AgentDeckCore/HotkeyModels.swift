@@ -110,10 +110,13 @@ public struct HotkeyShortcut: Codable, Equatable, Hashable, Sendable {
         HotkeyKeyCombo(keyCode: keyCode, carbonModifiers: modifiers.carbonModifiers)
     }
 
-    /// Physical `Made90Key` inferred directly when `keyCode` corresponds to an un-remapped switch on MADE90's 97-key layout.
-    /// Returns `nil` for `F13–F24` (which require an explicit `made90IndicatorKey` when mapped via MelGeek HIVE).
+    /// Physical `Made90Key` inferred directly when `modifiers.isEmpty` (bare single-key bindings) and `keyCode`
+    /// corresponds to an un-remapped switch on MADE90's 97-key layout.
+    /// Returns `nil` for modifier combinations (preventing base typing keys from lighting involuntarily) and for `F13–F24`
+    /// (which use an explicit `Made90KeyIndicatorMode.explicit(...)` when mapped via MelGeek HIVE).
     public var inferredMade90Key: Made90Key? {
-        Made90Key.defaultPhysicalKey(forMacVirtualKeyCode: keyCode)
+        guard modifiers.isEmpty else { return nil }
+        return Made90Key.defaultPhysicalKey(forMacVirtualKeyCode: keyCode)
     }
 
     public var displayString: String {
@@ -244,7 +247,11 @@ public struct HotkeyShortcut: Codable, Equatable, Hashable, Sendable {
             }
         }
         guard keyCode <= maxSupportedCarbonKeyCode else {
-            return .rejected("当前键码（0x\(String(keyCode, radix: 16, uppercase: true))）不受 macOS 全局热键支持；建议在 HIVE 普通模式改键为 F13–F20 单键。")
+            let hex = String(keyCode, radix: 16, uppercase: true)
+            if let fn = specialFunctionNumber, (21...24).contains(fn) {
+                return .rejected("检测到 F\(fn)（键码 0x\(hex)）：macOS 原生免权限全局热键（Carbon <= 0x7E）仅原生支持 F13–F20 单键；请在 HIVE 普通模式改用 F13–F20，或将 F\(fn) 映射至 <= 0x7E 的有效虚拟键码。")
+            }
+            return .rejected("当前键码（0x\(hex)）不受 macOS 原生免权限全局热键（Carbon <= 0x7E）支持；建议在 HIVE 普通模式改键为 F13–F20 单键。")
         }
 
         let resolvedFn = specialFunctionNumber ?? functionNumber(forKeyCode: keyCode)
@@ -356,6 +363,32 @@ public struct HotkeyShortcut: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+/// Explicit 3-way MADE90 97-key indicator assignment for an Attention Queue trigger or Spatial Anchor:
+/// - `.automatic`: infer physical key ONLY for bare single-key shortcuts (`modifiers.isEmpty`); modifier combos stay dark
+/// - `.disabled`: explicit `"不点亮按键"` opt-out (keeps the switch on quiet background even for bare single-key bindings)
+/// - `.explicit(Made90Key)`: light the chosen physical switch (e.g. when MelGeek HIVE remaps a physical key to `F13–F20`)
+public enum Made90KeyIndicatorMode: Equatable, Hashable, Sendable {
+    case automatic
+    case disabled
+    case explicit(Made90Key)
+
+    public var explicitKey: Made90Key? {
+        if case .explicit(let key) = self { return key }
+        return nil
+    }
+
+    public func resolve(for shortcut: HotkeyShortcut?) -> Made90Key? {
+        switch self {
+        case .disabled:
+            return nil
+        case .explicit(let key):
+            return key
+        case .automatic:
+            return shortcut?.inferredMade90Key
+        }
+    }
+}
+
 /// Constant, non-drifting spatial Anchor pointing to a workspace directory or a pinned Session (`0…N` configurable).
 public struct DeckAnchor: Codable, Identifiable, Equatable, Hashable, Sendable {
     public enum Target: Codable, Equatable, Hashable, Sendable {
@@ -377,7 +410,7 @@ public struct DeckAnchor: Codable, Identifiable, Equatable, Hashable, Sendable {
             case "workspace":
                 let path = try container.decode(String.self, forKey: .path)
                 let host = try container.decodeIfPresent(DeckHostKind.self, forKey: .preferredHost) ?? .t3
-                self = .workspace(path: T3Client.normalizePath(path), preferredHost: host)
+                self = .workspace(path: T3Paths.normalizePath(path), preferredHost: host)
             case "session":
                 let sid = try container.decode(String.self, forKey: .sessionId)
                 let hint = try container.decodeIfPresent(String.self, forKey: .titleHint)
@@ -396,7 +429,7 @@ public struct DeckAnchor: Codable, Identifiable, Equatable, Hashable, Sendable {
             switch self {
             case .workspace(let path, let preferredHost):
                 try container.encode("workspace", forKey: .kind)
-                try container.encode(T3Client.normalizePath(path), forKey: .path)
+                try container.encode(T3Paths.normalizePath(path), forKey: .path)
                 try container.encode(preferredHost, forKey: .preferredHost)
             case .session(let sessionId, let titleHint):
                 try container.encode("session", forKey: .kind)
@@ -406,18 +439,39 @@ public struct DeckAnchor: Codable, Identifiable, Equatable, Hashable, Sendable {
         }
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case label
+        case target
+        case shortcut
+        case made90IndicatorKey
+        case made90IndicatorMode
+    }
+
     public var id: UUID
     public var label: String
     public var target: Target
     public var shortcut: HotkeyShortcut?
-    public var made90IndicatorKey: Made90Key?
+    public var indicatorKeyMode: Made90KeyIndicatorMode
+
+    public var made90IndicatorKey: Made90Key? {
+        get { indicatorKeyMode.explicitKey }
+        set {
+            if let newValue {
+                indicatorKeyMode = .explicit(newValue)
+            } else if case .explicit = indicatorKeyMode {
+                indicatorKeyMode = .automatic
+            }
+        }
+    }
 
     public init(
         id: UUID = UUID(),
         label: String,
         target: Target,
         shortcut: HotkeyShortcut? = nil,
-        made90IndicatorKey: Made90Key? = nil
+        made90IndicatorKey: Made90Key? = nil,
+        indicatorKeyMode: Made90KeyIndicatorMode? = nil
     ) {
         self.id = id
         let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -434,11 +488,59 @@ public struct DeckAnchor: Codable, Identifiable, Equatable, Hashable, Sendable {
         }
         self.target = target
         self.shortcut = shortcut
-        self.made90IndicatorKey = made90IndicatorKey
+        if let indicatorKeyMode {
+            self.indicatorKeyMode = indicatorKeyMode
+        } else if let made90IndicatorKey {
+            self.indicatorKeyMode = .explicit(made90IndicatorKey)
+        } else {
+            self.indicatorKeyMode = .automatic
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedID = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        let decodedLabel = try container.decodeIfPresent(String.self, forKey: .label) ?? ""
+        let decodedTarget = try container.decode(Target.self, forKey: .target)
+        let decodedShortcut = try container.decodeIfPresent(HotkeyShortcut.self, forKey: .shortcut)
+        let rawMode = try container.decodeIfPresent(String.self, forKey: .made90IndicatorMode)
+        let explicitKey = try container.decodeIfPresent(Made90Key.self, forKey: .made90IndicatorKey)
+        let mode: Made90KeyIndicatorMode
+        if rawMode == "disabled" {
+            mode = .disabled
+        } else if let explicitKey {
+            mode = .explicit(explicitKey)
+        } else {
+            mode = .automatic
+        }
+        self.init(
+            id: decodedID,
+            label: decodedLabel,
+            target: decodedTarget,
+            shortcut: decodedShortcut,
+            indicatorKeyMode: mode
+        )
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(label, forKey: .label)
+        try container.encode(target, forKey: .target)
+        try container.encodeIfPresent(shortcut, forKey: .shortcut)
+        switch indicatorKeyMode {
+        case .automatic:
+            break
+        case .disabled:
+            try container.encode("disabled", forKey: .made90IndicatorMode)
+        case .explicit(let key):
+            try container.encode("explicit", forKey: .made90IndicatorMode)
+            try container.encode(key, forKey: .made90IndicatorKey)
+        }
     }
 
     public var resolvedMade90Key: Made90Key? {
-        made90IndicatorKey ?? shortcut?.inferredMade90Key
+        indicatorKeyMode.resolve(for: shortcut)
     }
 
     public var targetSummary: String {
@@ -456,15 +558,15 @@ public struct DeckAnchor: Codable, Identifiable, Equatable, Hashable, Sendable {
     public func matches(_ session: DeckSession) -> Bool {
         switch target {
         case .workspace(let anchorPath, _):
-            let normalizedAnchor = T3Client.normalizePath(anchorPath)
+            let normalizedAnchor = T3Paths.normalizePath(anchorPath)
             guard !normalizedAnchor.isEmpty else { return false }
             var candidates: [String] = []
-            if let ws = session.workspaceRoot { candidates.append(T3Client.normalizePath(ws)) }
-            if let cwd = session.cwd { candidates.append(T3Client.normalizePath(cwd)) }
-            candidates.append(T3Client.normalizePath(session.project.path))
+            if let ws = session.workspaceRoot { candidates.append(T3Paths.normalizePath(ws)) }
+            if let cwd = session.cwd { candidates.append(T3Paths.normalizePath(cwd)) }
+            candidates.append(T3Paths.normalizePath(session.project.path))
             if case .t3(let identity) = session.host {
-                if let root = identity.workspaceRoot { candidates.append(T3Client.normalizePath(root)) }
-                if let wt = identity.worktreePath { candidates.append(T3Client.normalizePath(wt)) }
+                if let root = identity.workspaceRoot { candidates.append(T3Paths.normalizePath(root)) }
+                if let wt = identity.worktreePath { candidates.append(T3Paths.normalizePath(wt)) }
             }
             return candidates.contains { candidate in
                 candidate == normalizedAnchor
@@ -476,14 +578,13 @@ public struct DeckAnchor: Codable, Identifiable, Equatable, Hashable, Sendable {
     }
 }
 
-/// Identifies any bindable global hotkey slot in AgentDeck.
+/// Identifies any bindable global hotkey target in AgentDeck.
 public enum DeckHotkeyTarget: Hashable, Sendable, Identifiable {
     case attentionQueue
     case quickSwitcher
     case toggleDashboard
-    case refreshWorkspaces
     case anchor(UUID)
-    case t3Sidebar(Int)
+    case t3Sidebar(digit: Int)
     case t3HostCommand(UUID)
 
     public var id: String {
@@ -491,9 +592,8 @@ public enum DeckHotkeyTarget: Hashable, Sendable, Identifiable {
         case .attentionQueue: "attention-queue"
         case .quickSwitcher: "quick-switcher"
         case .toggleDashboard: "toggle-dashboard"
-        case .refreshWorkspaces: "refresh-workspaces"
         case .anchor(let id): "anchor:\(id.uuidString)"
-        case .t3Sidebar(let slot): "t3-sidebar:\(slot)"
+        case .t3Sidebar(digit: let digit): "t3-sidebar:\(digit)"
         case .t3HostCommand(let id): "t3-command:\(id.uuidString)"
         }
     }
@@ -502,7 +602,7 @@ public enum DeckHotkeyTarget: Hashable, Sendable, Identifiable {
         switch self {
         case .t3Sidebar, .t3HostCommand:
             true
-        case .attentionQueue, .quickSwitcher, .toggleDashboard, .refreshWorkspaces, .anchor:
+        case .attentionQueue, .quickSwitcher, .toggleDashboard, .anchor:
             false
         }
     }
@@ -512,19 +612,29 @@ public enum DeckHotkeyTarget: Hashable, Sendable, Identifiable {
 /// Ships with ZERO pre-occupied fixed shortcuts by default.
 public struct DeckHotkeyBindings: Codable, Equatable, Sendable {
     public var attentionQueue: HotkeyShortcut?
-    public var attentionQueueIndicatorKey: Made90Key?
+    public var attentionQueueIndicatorMode: Made90KeyIndicatorMode
     public var quickSwitcher: HotkeyShortcut?
     public var toggleDashboard: HotkeyShortcut?
-    public var refreshWorkspaces: HotkeyShortcut?
     public var t3Sidebar: [Int: HotkeyShortcut]
     public var t3Commands: [UUID: HotkeyShortcut]
+
+    public var attentionQueueIndicatorKey: Made90Key? {
+        get { attentionQueueIndicatorMode.explicitKey }
+        set {
+            if let newValue {
+                attentionQueueIndicatorMode = .explicit(newValue)
+            } else if case .explicit = attentionQueueIndicatorMode {
+                attentionQueueIndicatorMode = .automatic
+            }
+        }
+    }
 
     private enum CodingKeys: String, CodingKey {
         case attentionQueue
         case attentionQueueIndicatorKey
+        case attentionQueueIndicatorMode
         case quickSwitcher
         case toggleDashboard
-        case refreshWorkspaces
         case t3Sidebar
         case t3Commands
     }
@@ -532,17 +642,22 @@ public struct DeckHotkeyBindings: Codable, Equatable, Sendable {
     public init(
         attentionQueue: HotkeyShortcut? = nil,
         attentionQueueIndicatorKey: Made90Key? = nil,
+        attentionQueueIndicatorMode: Made90KeyIndicatorMode? = nil,
         quickSwitcher: HotkeyShortcut? = nil,
         toggleDashboard: HotkeyShortcut? = nil,
-        refreshWorkspaces: HotkeyShortcut? = nil,
         t3Sidebar: [Int: HotkeyShortcut] = [:],
         t3Commands: [UUID: HotkeyShortcut] = [:]
     ) {
         self.attentionQueue = attentionQueue
-        self.attentionQueueIndicatorKey = attentionQueueIndicatorKey
+        if let attentionQueueIndicatorMode {
+            self.attentionQueueIndicatorMode = attentionQueueIndicatorMode
+        } else if let attentionQueueIndicatorKey {
+            self.attentionQueueIndicatorMode = .explicit(attentionQueueIndicatorKey)
+        } else {
+            self.attentionQueueIndicatorMode = .automatic
+        }
         self.quickSwitcher = quickSwitcher
         self.toggleDashboard = toggleDashboard
-        self.refreshWorkspaces = refreshWorkspaces
         self.t3Sidebar = t3Sidebar.filter { (1...9).contains($0.key) }
         self.t3Commands = t3Commands
     }
@@ -550,16 +665,23 @@ public struct DeckHotkeyBindings: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         attentionQueue = try container.decodeIfPresent(HotkeyShortcut.self, forKey: .attentionQueue)
-        attentionQueueIndicatorKey = try container.decodeIfPresent(Made90Key.self, forKey: .attentionQueueIndicatorKey)
+        let rawMode = try container.decodeIfPresent(String.self, forKey: .attentionQueueIndicatorMode)
+        let explicitKey = try container.decodeIfPresent(Made90Key.self, forKey: .attentionQueueIndicatorKey)
+        if rawMode == "disabled" {
+            attentionQueueIndicatorMode = .disabled
+        } else if let explicitKey {
+            attentionQueueIndicatorMode = .explicit(explicitKey)
+        } else {
+            attentionQueueIndicatorMode = .automatic
+        }
         quickSwitcher = try container.decodeIfPresent(HotkeyShortcut.self, forKey: .quickSwitcher)
         toggleDashboard = try container.decodeIfPresent(HotkeyShortcut.self, forKey: .toggleDashboard)
-        refreshWorkspaces = try container.decodeIfPresent(HotkeyShortcut.self, forKey: .refreshWorkspaces)
 
         let rawSidebar = try container.decodeIfPresent([String: HotkeyShortcut].self, forKey: .t3Sidebar) ?? [:]
         var parsedSidebar: [Int: HotkeyShortcut] = [:]
-        for (rawSlot, shortcut) in rawSidebar {
-            if let slot = Int(rawSlot), (1...9).contains(slot) {
-                parsedSidebar[slot] = shortcut
+        for (rawDigit, shortcut) in rawSidebar {
+            if let digit = Int(rawDigit), (1...9).contains(digit) {
+                parsedSidebar[digit] = shortcut
             }
         }
         t3Sidebar = parsedSidebar
@@ -577,14 +699,21 @@ public struct DeckHotkeyBindings: Codable, Equatable, Sendable {
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encodeIfPresent(attentionQueue, forKey: .attentionQueue)
-        try container.encodeIfPresent(attentionQueueIndicatorKey, forKey: .attentionQueueIndicatorKey)
+        switch attentionQueueIndicatorMode {
+        case .automatic:
+            break
+        case .disabled:
+            try container.encode("disabled", forKey: .attentionQueueIndicatorMode)
+        case .explicit(let key):
+            try container.encode("explicit", forKey: .attentionQueueIndicatorMode)
+            try container.encode(key, forKey: .attentionQueueIndicatorKey)
+        }
         try container.encodeIfPresent(quickSwitcher, forKey: .quickSwitcher)
         try container.encodeIfPresent(toggleDashboard, forKey: .toggleDashboard)
-        try container.encodeIfPresent(refreshWorkspaces, forKey: .refreshWorkspaces)
 
         var encodedSidebar: [String: HotkeyShortcut] = [:]
-        for (slot, shortcut) in t3Sidebar where (1...9).contains(slot) {
-            encodedSidebar[String(slot)] = shortcut
+        for (digit, shortcut) in t3Sidebar where (1...9).contains(digit) {
+            encodedSidebar[String(digit)] = shortcut
         }
         try container.encode(encodedSidebar, forKey: .t3Sidebar)
 
@@ -599,7 +728,6 @@ public struct DeckHotkeyBindings: Codable, Equatable, Sendable {
         attentionQueue == nil
             && quickSwitcher == nil
             && toggleDashboard == nil
-            && refreshWorkspaces == nil
             && t3Sidebar.isEmpty
             && t3Commands.isEmpty
     }
@@ -609,6 +737,6 @@ public struct DeckHotkeyBindings: Codable, Equatable, Sendable {
     }
 
     public var resolvedAttentionIndicatorKey: Made90Key? {
-        attentionQueueIndicatorKey ?? attentionQueue?.inferredMade90Key
+        attentionQueueIndicatorMode.resolve(for: attentionQueue)
     }
 }

@@ -231,16 +231,16 @@ public struct DeckSurfaceSnapshot: Equatable, Sendable {
         var hasUnseenFinished = false
 
         for session in sessions where !session.isStale {
-            switch session.state {
-            case .error where session.hasUnseenError:
+            switch session.effectiveAttentionState {
+            case .error:
                 hasUnseenError = true
             case .waitingInput:
                 hasWaitingInput = true
             case .working:
                 hasWorking = true
-            case .finished where session.hasUnseenFinished:
+            case .finished:
                 hasUnseenFinished = true
-            default:
+            case .idle, .stale:
                 break
             }
         }

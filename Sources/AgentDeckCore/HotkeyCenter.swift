@@ -206,12 +206,14 @@ public enum HotkeyBindOutcome: Equatable, Sendable {
     case rejected(HotkeyConflictKind)
 }
 
-/// Manages 3-layer global hotkey validation, Carbon registration lifecycle, and silent action dispatch.
+/// Manages 3-layer global hotkey validation, Carbon registration lifecycle, recorder suspension, and silent action dispatch.
 @MainActor
 public final class HotkeyCenter: ObservableObject {
     @Published public private(set) var issuesByTarget: [DeckHotkeyTarget: HotkeyConflictKind] = [:]
     @Published public private(set) var activeTargetsByToken: [HotkeyRegistrationToken: DeckHotkeyTarget] = [:]
     @Published public private(set) var lastFeedback: String?
+    @Published public private(set) var isRecordingSuspended: Bool = false
+    @Published public private(set) var activeRecordingTarget: DeckHotkeyTarget? = nil
 
     public let store: DeckStore
     private let registrar: any CarbonHotkeyRegistering
@@ -258,6 +260,47 @@ public final class HotkeyCenter: ObservableObject {
         }
     }
 
+    /// Temporarily unregisters active Carbon `EventHotKeyRef`s during interactive key recording so pressing an
+    /// already-bound shortcut reaches the recorder's local event monitor (for Layer-1 conflict feedback) instead
+    /// of firing the active hotkey action, restoring registrations when recording finishes or cancels.
+    public func setRecordingSuspended(_ suspended: Bool) {
+        guard isRecordingSuspended != suspended else { return }
+        isRecordingSuspended = suspended
+        if suspended {
+            unregisterAll()
+        } else {
+            activeRecordingTarget = nil
+            let existingIssues = issuesByTarget
+            sync()
+            if !existingIssues.isEmpty {
+                var merged = issuesByTarget
+                for (target, issue) in existingIssues where merged[target] == nil {
+                    merged[target] = issue
+                }
+                issuesByTarget = merged
+            }
+        }
+    }
+
+    /// Coordinates a single active `ShortcutRecorderButton` across Settings while suspending Carbon hotkeys.
+    public func beginRecording(for target: DeckHotkeyTarget) {
+        activeRecordingTarget = target
+        if !isRecordingSuspended {
+            setRecordingSuspended(true)
+        }
+    }
+
+    /// Ends recording for `target` (or unconditionally if `target == nil`) and restores active Carbon hotkeys.
+    public func endRecording(for target: DeckHotkeyTarget? = nil) {
+        if let target, let active = activeRecordingTarget, active != target {
+            return
+        }
+        activeRecordingTarget = nil
+        if isRecordingSuspended {
+            setRecordingSuspended(false)
+        }
+    }
+
     public func title(for target: DeckHotkeyTarget) -> String {
         switch target {
         case .attentionQueue:
@@ -266,59 +309,23 @@ public final class HotkeyCenter: ObservableObject {
             return "速切浮窗（Quick Switcher）"
         case .toggleDashboard:
             return "主控制台"
-        case .refreshWorkspaces:
-            return "刷新工作区目录"
         case .anchor(let id):
             let label = store.preferences.anchors.first(where: { $0.id == id })?.label ?? "空间锚点"
             return "Anchor · \(label)"
-        case .t3Sidebar(let slot):
-            return "T3 侧边栏 ⌘\(slot)"
+        case .t3Sidebar(digit: let digit):
+            return "T3 侧边栏 ⌘\(digit)"
         case .t3HostCommand(let id):
-            let cmdTitle = store.preferences.commands.first(where: { $0.id == id })?.title ?? "T3 预设指令"
-            return "T3 指令 · \(cmdTitle)"
+            let cmdTitle = store.preferences.commands.first(where: { $0.id == id })?.title ?? "T3 预设动作"
+            return "T3 预设动作 · \(cmdTitle)"
         }
     }
 
     public func currentShortcut(for target: DeckHotkeyTarget) -> HotkeyShortcut? {
-        let bindings = store.preferences.hotkeyBindings
-        switch target {
-        case .attentionQueue: return bindings.attentionQueue
-        case .quickSwitcher: return bindings.quickSwitcher
-        case .toggleDashboard: return bindings.toggleDashboard
-        case .refreshWorkspaces: return bindings.refreshWorkspaces
-        case .anchor(let id): return store.preferences.anchors.first(where: { $0.id == id })?.shortcut
-        case .t3Sidebar(let slot): return bindings.t3Sidebar[slot]
-        case .t3HostCommand(let id): return bindings.t3Commands[id]
-        }
+        store.preferences.shortcut(for: target)
     }
 
     public func allConfiguredBindings(includingDisabledT3: Bool = true) -> [(DeckHotkeyTarget, HotkeyShortcut)] {
-        let prefs = store.preferences
-        let bindings = prefs.hotkeyBindings
-        var list: [(DeckHotkeyTarget, HotkeyShortcut)] = []
-        if let s = bindings.attentionQueue { list.append((.attentionQueue, s)) }
-        if let s = bindings.quickSwitcher { list.append((.quickSwitcher, s)) }
-        if let s = bindings.toggleDashboard { list.append((.toggleDashboard, s)) }
-        if let s = bindings.refreshWorkspaces { list.append((.refreshWorkspaces, s)) }
-        for anchor in prefs.anchors {
-            if let s = anchor.shortcut {
-                list.append((.anchor(anchor.id), s))
-            }
-        }
-        if includingDisabledT3 || store.isT3Enabled {
-            for slot in 1...9 {
-                if let s = bindings.t3Sidebar[slot] {
-                    list.append((.t3Sidebar(slot), s))
-                }
-            }
-            let validCommandIDs = Set(prefs.commands.map(\.id))
-            for cmd in prefs.commands where validCommandIDs.contains(cmd.id) {
-                if let s = bindings.t3Commands[cmd.id] {
-                    list.append((.t3HostCommand(cmd.id), s))
-                }
-            }
-        }
-        return list
+        store.preferences.configuredShortcuts(includeT3: includingDisabledT3 || store.isT3Enabled)
     }
 
     /// Runs Layer 1 (in-app collision + standard app menu equivalents) and Layer 2 (`CopySymbolicHotKeys` + WindowServer) checks.
@@ -403,14 +410,7 @@ public final class HotkeyCenter: ObservableObject {
     }
 
     private func applyShortcutInPreferences(_ shortcut: HotkeyShortcut?, for target: DeckHotkeyTarget) {
-        switch target {
-        case .attentionQueue, .quickSwitcher, .toggleDashboard, .refreshWorkspaces, .t3Sidebar, .t3HostCommand:
-            _ = store.edit(.setHotkey(target, shortcut))
-        case .anchor(let id):
-            guard var anchor = store.preferences.anchors.first(where: { $0.id == id }) else { return }
-            anchor.shortcut = shortcut
-            _ = store.edit(.upsertAnchor(anchor))
-        }
+        _ = store.edit(.setHotkey(target, shortcut))
     }
 
     /// Synchronizes desired active shortcuts against the Carbon registrar, unregistering removed/disabled keys
@@ -419,6 +419,13 @@ public final class HotkeyCenter: ObservableObject {
         preservingIssueFor preservedTarget: DeckHotkeyTarget? = nil,
         issue preservedIssue: HotkeyConflictKind? = nil
     ) {
+        guard !isRecordingSuspended else {
+            unregisterAll()
+            if let preservedTarget, let preservedIssue {
+                issuesByTarget[preservedTarget] = preservedIssue
+            }
+            return
+        }
         guard store.preferences.globalHotkeys else {
             unregisterAll()
             var preserved: [DeckHotkeyTarget: HotkeyConflictKind] = [:]
@@ -530,12 +537,10 @@ public final class HotkeyCenter: ObservableObject {
             onSummonQuickSwitcher?()
         case .toggleDashboard:
             onToggleDashboard?()
-        case .refreshWorkspaces:
-            store.input(.refresh)
         case .anchor(let id):
             store.triggerAnchor(id: id)
-        case .t3Sidebar(let slot):
-            store.triggerT3SidebarShortcut(slot)
+        case .t3Sidebar(digit: let digit):
+            store.triggerT3SidebarShortcut(digit)
         case .t3HostCommand(let commandID):
             if store.triggerT3HostCommandShortcut(id: commandID),
                let intent = store.intent {

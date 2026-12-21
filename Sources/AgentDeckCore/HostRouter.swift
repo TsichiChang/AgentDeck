@@ -303,19 +303,14 @@ public struct HostRouter: HostRouting, Sendable {
         }
         if let deepLink = identity.deepLink,
            let url = URL(string: deepLink),
-           await backend.openURL(url, applicationBundleIdentifier: "com.t3tools.t3code") {
+           await backend.openURL(url, applicationBundleIdentifier: T3Paths.bundleIdentifier) {
             return .jumped(host: .t3, detail: deepLink)
-        }
-        if let webLink = identity.webFallbackLink,
-           let webURL = URL(string: webLink),
-           await backend.openURL(webURL, applicationBundleIdentifier: "com.t3tools.t3code") {
-            return .jumped(host: .t3, detail: webLink)
         }
         if let workspace = identity.preferredWorkspacePath ?? fallbackWorkspace?.nonEmptyTrimmed {
             return await openNewSessionInHost(workspacePath: workspace, preferredHost: .t3, t3Enabled: true)
         }
-        if await backend.activateApplication(bundleIdentifier: "com.t3tools.t3code") {
-            return .jumped(host: .t3, detail: "activate com.t3tools.t3code")
+        if await backend.activateApplication(bundleIdentifier: T3Paths.bundleIdentifier) {
+            return .jumped(host: .t3, detail: "activate \(T3Paths.bundleIdentifier)")
         }
         return .failed(host: .t3, message: "未能打开 T3 Code，请确认应用正在运行。")
     }
@@ -589,15 +584,7 @@ public struct HostRouter: HostRouting, Sendable {
     // MARK: - CLI Discovery Candidates
 
     private static func t3Candidates() -> [String] {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let envCLI = ProcessInfo.processInfo.environment["AGENTDECK_T3"]?.nonEmptyTrimmed
-        return [
-            envCLI,
-            "\(home)/.local/bin/t3",
-            "\(home)/.t3/bin/t3",
-            "/opt/homebrew/bin/t3",
-            "/usr/local/bin/t3"
-        ].compactMap { $0 }
+        T3Paths.cliCandidates()
     }
 
     private static func codexCandidates() -> [String] {
@@ -673,19 +660,7 @@ public struct MacHostExecutionBackend: HostExecutionBackend {
                 return expanded
             }
         }
-        let home = fm.homeDirectoryForCurrentUser.path
-        let envPath = ProcessInfo.processInfo.environment["PATH"] ?? ""
-        let searchDirs = ([
-            "\(home)/.local/bin",
-            "\(home)/.t3/bin",
-            "\(home)/.cursor/bin",
-            "/opt/homebrew/bin",
-            "/usr/local/bin",
-            "/usr/bin",
-            "/bin"
-        ] + envPath.split(separator: ":").map(String.init))
-
-        for dir in searchDirs where !dir.isEmpty {
+        for dir in SubprocessRunner.defaultSearchDirectories(prependDefaults: true) {
             let candidate = URL(fileURLWithPath: (dir as NSString).expandingTildeInPath)
                 .appendingPathComponent(name).path
             if fm.isExecutableFile(atPath: candidate) {
@@ -701,27 +676,35 @@ public struct MacHostExecutionBackend: HostExecutionBackend {
         environmentOverrides: [String: String],
         timeout: TimeInterval
     ) async throws -> HostCommandResult {
-        try await Task.detached(priority: .userInitiated) {
-            try Self.runProcess(
-                executable: executable,
-                arguments: arguments,
-                environmentOverrides: environmentOverrides,
-                timeout: timeout
-            )
-        }.value
+        let output = try await SubprocessRunner.runAsync(
+            executable: executable,
+            arguments: arguments,
+            environmentOverrides: environmentOverrides,
+            timeout: timeout
+        )
+        if output.timedOut {
+            return HostCommandResult(exitCode: -1, stdout: "", stderr: "CLI 调用超时（\(Int(timeout))s）")
+        }
+        return HostCommandResult(
+            exitCode: output.exitCode,
+            stdout: output.stdoutString,
+            stderr: output.stderrString
+        )
     }
 
     @MainActor
     public func openURL(_ url: URL, applicationBundleIdentifier: String?) async -> Bool {
-        if let bundleId = applicationBundleIdentifier?.nonEmptyTrimmed,
-           let appURL = Self.resolveAppURL(bundleIdentifier: bundleId) {
+        if let bundleId = applicationBundleIdentifier?.nonEmptyTrimmed {
+            guard let appURL = Self.resolveAppURL(bundleIdentifier: bundleId) else {
+                return false
+            }
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
             do {
                 _ = try await NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: config)
                 return true
             } catch {
-                // Fall back to default URL scheme open if custom scheme is registered globally.
+                return false
             }
         }
         return NSWorkspace.shared.open(url)
@@ -729,7 +712,7 @@ public struct MacHostExecutionBackend: HostExecutionBackend {
 
     @MainActor
     public func activateApplication(bundleIdentifier: String) async -> Bool {
-        if let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).first {
+        if let running = Self.findRunningApp(bundleIdentifier: bundleIdentifier) {
             running.unhide()
             if let appURL = running.bundleURL {
                 let config = NSWorkspace.OpenConfiguration()
@@ -740,7 +723,7 @@ public struct MacHostExecutionBackend: HostExecutionBackend {
             }
             return running.activate()
         }
-        if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier) {
+        if let appURL = Self.resolveAppURL(bundleIdentifier: bundleIdentifier) {
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
             return (try? await NSWorkspace.shared.openApplication(at: appURL, configuration: config)) != nil
@@ -773,74 +756,30 @@ public struct MacHostExecutionBackend: HostExecutionBackend {
     }
 
     @MainActor
+    private static func findRunningApp(bundleIdentifier: String) -> NSRunningApplication? {
+        if let exact = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).first {
+            return exact
+        }
+        if T3Paths.matchesT3BundleIdentifier(bundleIdentifier) {
+            return NSWorkspace.shared.runningApplications.first {
+                T3Paths.matchesT3BundleIdentifier($0.bundleIdentifier)
+                    || T3Paths.matchesT3AppName($0.localizedName)
+            }
+        }
+        return NSWorkspace.shared.runningApplications.first {
+            ($0.bundleIdentifier ?? "").hasPrefix(bundleIdentifier + ".")
+        }
+    }
+
+    @MainActor
     private static func resolveAppURL(bundleIdentifier: String) -> URL? {
-        if let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).first,
+        if let running = findRunningApp(bundleIdentifier: bundleIdentifier),
            let url = running.bundleURL {
             return url
         }
+        if T3Paths.matchesT3BundleIdentifier(bundleIdentifier) {
+            return T3Paths.resolveAppBundleURL()
+        }
         return NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier)
-    }
-
-    private static func runProcess(
-        executable: String,
-        arguments: [String],
-        environmentOverrides: [String: String],
-        timeout: TimeInterval
-    ) throws -> HostCommandResult {
-        let fm = FileManager.default
-        let tempDir = fm.temporaryDirectory.appendingPathComponent("agentdeck-host-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: tempDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        defer { try? fm.removeItem(at: tempDir) }
-
-        let stdoutURL = tempDir.appendingPathComponent("stdout")
-        let stderrURL = tempDir.appendingPathComponent("stderr")
-        try Data().write(to: stdoutURL)
-        try Data().write(to: stderrURL)
-        let outHandle = try FileHandle(forWritingTo: stdoutURL)
-        let errHandle = try FileHandle(forWritingTo: stderrURL)
-        defer {
-            try? outHandle.close()
-            try? errHandle.close()
-        }
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-
-        var env = ProcessInfo.processInfo.environment
-        let home = fm.homeDirectoryForCurrentUser.path
-        let defaultPATH = "\(home)/.local/bin:\(home)/.t3/bin:\(home)/.cursor/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-        if let existing = env["PATH"], !existing.isEmpty {
-            env["PATH"] = "\(defaultPATH):\(existing)"
-        } else {
-            env["PATH"] = defaultPATH
-        }
-        for (k, v) in environmentOverrides {
-            env[k] = v
-        }
-        process.environment = env
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = outHandle
-        process.standardError = errHandle
-
-        let exited = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in exited.signal() }
-        try process.run()
-
-        if exited.wait(timeout: .now() + timeout) == .timedOut {
-            process.terminate()
-            if exited.wait(timeout: .now() + 0.2) == .timedOut, process.isRunning {
-                let pid = process.processIdentifier
-                if pid > 0 {
-                    _ = Darwin.kill(pid, SIGKILL)
-                    _ = exited.wait(timeout: .now() + 0.15)
-                }
-            }
-            return HostCommandResult(exitCode: -1, stdout: "", stderr: "CLI 调用超时（\(Int(timeout))s）")
-        }
-
-        let stdout = String(decoding: (try? Data(contentsOf: stdoutURL)) ?? Data(), as: UTF8.self)
-        let stderr = String(decoding: (try? Data(contentsOf: stderrURL)) ?? Data(), as: UTF8.self)
-        return HostCommandResult(exitCode: process.terminationStatus, stdout: stdout, stderr: stderr)
     }
 }

@@ -98,10 +98,6 @@ public final class PopoverInteractionModel: ObservableObject, DisplaySurface {
         return store.allProjects.contains(where: { $0.id == selectedProjectID }) ? selectedProjectID : nil
     }
 
-    public func effectiveHostKind(in store: DeckStore) -> DeckHostKind? {
-        selectedHostKind
-    }
-
     public func partitionItems(in store: DeckStore? = nil) -> (attention: [DeckSurfaceSessionItem], secondary: [DeckSurfaceSessionItem]) {
         let sourceSnapshot: DeckSurfaceSnapshot
         if hasRenderedSnapshot {
@@ -249,9 +245,6 @@ struct MenuBarPopoverView: View {
 
     /// Contextual headline answering "what needs attention right now?" instead of static sync noise.
     private var headerStatusSummary: (text: String, color: Color) {
-        if store.isRefreshing {
-            return ("正在同步…", DeckPalette.textSecondary)
-        }
         if interaction.snapshot.hasMonitorError {
             return ("观测流异常", DeckPalette.signalAmber)
         }
@@ -275,7 +268,7 @@ struct MenuBarPopoverView: View {
         if let last = store.lastRefresh {
             return "立即刷新（⌘R）· 上次同步 \(last.formatted(date: .omitted, time: .shortened))"
         }
-        return "立即刷新 T3 会话（⌘R）"
+        return "立即刷新观测与工作区状态（⌘R）"
     }
 
     var body: some View {
@@ -386,12 +379,10 @@ struct MenuBarPopoverView: View {
 
                 popoverIconButton(
                     icon: "arrow.clockwise",
-                    spinning: store.isRefreshing && visibility.isVisible,
                     help: refreshTooltip
                 ) {
                     store.input(.refresh)
                 }
-                .disabled(store.isRefreshing)
             }
         }
         .padding(.horizontal, 14)

@@ -161,7 +161,7 @@ final class BaselineTests: XCTestCase {
         let reloadedUX = prefsStore.load(defaultProject: nil).value
         try check(reloadedUX.menuBarStyle == .statusDot && reloadedUX.openWindowOnLaunch == false && reloadedUX.profiles[0].ambientEnabled == true, "Menu bar style, launch behavior, and in-place profile updates persist cleanly")
         prefs = try prefsStore.apply(.ambientEnabled(false), to: prefs)
-        for invalid: PreferenceEdit in [.refreshInterval(0), .color(.working, "bad"), .saveProfile("  ")] {
+        for invalid: PreferenceEdit in [.color(.working, "bad"), .saveProfile("  ")] {
             do {
                 _ = try prefsStore.apply(invalid, to: prefs)
                 throw Failure(description: "Invalid setting accepted")
@@ -185,7 +185,7 @@ final class BaselineTests: XCTestCase {
         let legacy = PreferenceStore(url: dir.appendingPathComponent("legacy.json"))
         try Data("{\"followSlot\":99,\"refreshSeconds\":0,\"commands\":[],\"colors\":{\"running\":\"#abcDEF\",\"error\":\"bad\"}}".utf8).write(to: legacy.url)
         let migrated = legacy.load(defaultProject: nil)
-        try check(migrated.warning == nil && migrated.value.commands.count == 7 && migrated.value.ambientEnabled == true && migrated.value.refreshSeconds == 5 && migrated.value.colors == ["working": "ABCDEF"] && migrated.value.menuBarStyle == .smartCount && migrated.value.openWindowOnLaunch == true, "Legacy settings migrate running color key to working and normalize missing/invalid values")
+        try check(migrated.warning == nil && migrated.value.commands.count == 7 && migrated.value.ambientEnabled == true && migrated.value.colors == ["working": "ABCDEF"] && migrated.value.menuBarStyle == .smartCount && migrated.value.openWindowOnLaunch == true, "Legacy settings migrate running color key to working and normalize missing/invalid values")
 
         var gate = CommandGate()
         let row = makeSession("gate", state: .working, project: project)
@@ -231,7 +231,7 @@ final class BaselineTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeCLI.path)
         let adapter = T3Client(executable: fakeCLI.path)
         let command = "hello ; $(not a shell expression)"
-        try await adapter.perform(ActionIntent(target: .existing(threadID: "thread-id", title: "Test", project: project), prompt: command))
+        try await adapter.perform(ActionIntent(target: .existing(sessionID: "thread-id", title: "Test", project: project), prompt: command))
         try await adapter.perform(ActionIntent(target: .new(project: DeckProject(path: "/tmp/project with spaces")), prompt: command))
         try check(true, "Real CLI adapter preserves exact argv and literal stdin for send/start")
 

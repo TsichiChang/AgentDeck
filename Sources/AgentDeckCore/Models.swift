@@ -92,6 +92,7 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
     public var lifecycle: MonitorLifecycle
     public var isAlive: Bool { lifecycle == .alive }
     public var isStale: Bool { state == .stale }
+    public var isTerminalExitReason: Bool { reason == "exited" || reason == "cancelled" }
     public var reason: String
     public var title: String
     public var summary: String?
@@ -120,6 +121,51 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
 
     public var watermark: SessionStateWatermark {
         SessionStateWatermark(state: state, stateSince: stateSince, turnGeneration: turnGeneration)
+    }
+
+    /// Canonical attention-aware state accounting for acknowledgement watermarks (`hasUnseenError` / `hasUnseenFinished`).
+    public var effectiveAttentionState: DeckState {
+        if isStale { return .stale }
+        switch state {
+        case .waitingInput:
+            return .waitingInput
+        case .error:
+            return hasUnseenError ? .error : .idle
+        case .finished:
+            return hasUnseenFinished ? .finished : .idle
+        case .working:
+            return .working
+        case .idle:
+            return .idle
+        case .stale:
+            return .stale
+        }
+    }
+
+    /// Returns `true` when this Session belongs in the `Attention Queue` (`waiting_input`, unseen `error`, or unseen `finished`).
+    public var requiresAttention: Bool {
+        guard !isStale else { return false }
+        switch effectiveAttentionState {
+        case .waitingInput, .error, .finished:
+            return true
+        case .working, .idle, .stale:
+            return false
+        }
+    }
+
+    /// Compares two RFC 3339 / ISO-8601 timestamps newest-first using parsed `Date` instants so mixed timezone offsets sort chronologically.
+    public static func compareTimestampsDescending(_ lhsRaw: String, _ rhsRaw: String) -> ComparisonResult {
+        if lhsRaw == rhsRaw { return .orderedSame }
+        if let lhsDate = parseISO8601(lhsRaw), let rhsDate = parseISO8601(rhsRaw) {
+            if lhsDate > rhsDate { return .orderedAscending }
+            if lhsDate < rhsDate { return .orderedDescending }
+            return .orderedSame
+        }
+        return lhsRaw > rhsRaw ? .orderedAscending : .orderedDescending
+    }
+
+    public static func compareUpdatedAtDescending(_ lhs: DeckSession, _ rhs: DeckSession) -> ComparisonResult {
+        compareTimestampsDescending(lhs.updatedAt, rhs.updatedAt)
     }
 
     public init(
@@ -184,8 +230,9 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
         self.instances = instances
         self.host = host
         self.hasPersistentHostEntry = hasPersistentHostEntry
+        let terminalExit = (reason == "exited" || reason == "cancelled")
         self.hasUnseenError = hasUnseenError ?? (state == .error)
-        self.hasUnseenFinished = hasUnseenFinished ?? (state == .finished && reason != "exited" && reason != "cancelled")
+        self.hasUnseenFinished = hasUnseenFinished ?? (state == .finished && !terminalExit)
         self.externalLink = externalLink ?? host.deepLink
     }
 
@@ -197,9 +244,7 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
         hasPersistentHostEntry: Bool = false,
         externalLink: String? = nil
     ) {
-        let rootInstance = aggregate.rootInstanceId.flatMap { rootID in
-            aggregate.instances.first { $0.instanceId == rootID }
-        } ?? aggregate.instances.first
+        let rootInstance = aggregate.rootInstance
 
         let state = aggregate.aggregatedState
         let matchingStateInstances = aggregate.instances.filter { $0.primaryState == state }
@@ -233,9 +278,7 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
         let harnessVersion = rootInstance?.metadata.harnessVersion?.nonEmptyTrimmed
             ?? aggregate.instances.lazy.compactMap { $0.metadata.harnessVersion?.nonEmptyTrimmed }.first
 
-        let aliveBlockers = aggregate.instances
-            .filter { $0.lifecycle == .alive }
-            .flatMap(\.pendingBlockers)
+        let aliveBlockers = aggregate.aliveBlockers
 
         let summary: String? = {
             switch state {
@@ -258,8 +301,7 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
         let turnGeneration = rootInstance?.turnGeneration
             ?? matchingStateInstances.map(\.turnGeneration).max()
             ?? 0
-        let process = rootInstance?.process
-            ?? aggregate.instances.lazy.filter { $0.lifecycle == .alive }.compactMap(\.process).first
+        let process = aggregate.activeProcessFingerprint
 
         let watermark = SessionStateWatermark(
             state: state,
@@ -297,8 +339,9 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
         self.instances = aggregate.instances
         self.host = host
         self.hasPersistentHostEntry = hasPersistentHostEntry
+        let terminalExit = (reason == "exited" || reason == "cancelled")
         self.hasUnseenError = (state == .error) && !isAcknowledged
-        self.hasUnseenFinished = (state == .finished && reason != "exited" && reason != "cancelled") && !isAcknowledged
+        self.hasUnseenFinished = (state == .finished && !terminalExit) && !isAcknowledged
         self.externalLink = externalLink ?? host.deepLink
     }
 
@@ -465,7 +508,7 @@ public enum DeckInput: Equatable, Sendable {
 
 public struct ActionIntent: Identifiable, Sendable {
     public enum Target: Sendable {
-        case existing(threadID: String, title: String, project: DeckProject)
+        case existing(sessionID: String, title: String, project: DeckProject)
         case new(project: DeckProject)
     }
     public let id = UUID()

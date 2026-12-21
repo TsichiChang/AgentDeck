@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { constants, existsSync } from 'node:fs'
-import { open } from 'node:fs/promises'
-import { join } from 'node:path'
+import { open, readdir, readFile, realpath, stat } from 'node:fs/promises'
+import { basename, dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { fingerprint } from '../../process.js'
 import { openReadOnlyDatabase } from '../database.js'
@@ -9,50 +9,126 @@ import { profileDirectory } from '../profile.js'
 import { instance, internal, threadDetails, timestamp, turnState } from './common.js'
 
 const runCommand = promisify(execFile)
+const DARWIN_LSOF_CANDIDATES = ['/usr/sbin/lsof', '/usr/bin/lsof', 'lsof']
 
-// Use Python's fcntl binding to inspect all writers with read-only kernel queries.
-// On Darwin F_GETLK also reports flock(2) conflicts, with pid -1. Linux separates the two.
-const LOCK_PROBE_SCRIPT = `
-import fcntl, json, os, struct, sys
-owners = {}
-if sys.platform == 'linux':
-  with open('/proc/locks') as locks:
-    for line in locks:
-      parts = line.split()
-      if parts[1] == 'FLOCK' and parts[3] == 'WRITE':
-        major, minor, ino = parts[5].split(':')
-        owners[(os.makedev(int(major, 16), int(minor, 16)), int(ino))] = int(parts[4])
-elif sys.platform != 'darwin':
-  raise OSError('Unsupported Codex lock probe')
+function parseLsofWriters(stdout, realLocksDir, validLockFiles) {
+  const active = new Map()
+  let currentPid = 0
+  let currentAccess = ''
+  let currentLock = ''
 
-active = []
-for file in os.scandir(sys.argv[1]):
-  if not file.name.endswith('.lock') or file.name.startswith('.') or not file.is_file(follow_symlinks=False):
-    continue
-  if sys.platform == 'linux':
-    stat = file.stat()
-    pid = owners.get((stat.st_dev, stat.st_ino))
-    if pid is None:
-      continue
-  else:
-    with open(file, 'rb') as f:
-      lock = struct.pack('qqihh', 0, 0, 0, fcntl.F_RDLCK, 0)
-      _, _, pid, kind, _ = struct.unpack('qqihh', fcntl.fcntl(f, fcntl.F_GETLK, lock))
-      if kind != fcntl.F_WRLCK:
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    if (!rawLine) continue
+    const tag = rawLine[0]
+    const value = rawLine.slice(1)
+    switch (tag) {
+      case 'p':
+        currentPid = Number.parseInt(value, 10)
+        currentAccess = ''
+        currentLock = ''
+        break
+      case 'f':
+        currentAccess = ''
+        currentLock = ''
+        break
+      case 'a':
+        currentAccess = value
+        break
+      case 'l':
+        currentLock = value
+        break
+      case 'n': {
+        if (!Number.isSafeInteger(currentPid) || currentPid < 1) break
+        const isWriter = currentAccess === 'w' || currentAccess === 'u' || /^[WwXx]$/.test(currentLock)
+        if (!isWriter) break
+        if (dirname(value) !== realLocksDir) break
+        const name = basename(value)
+        if (!validLockFiles.has(name)) break
+        const threadId = name.slice(0, -5)
+        if (!active.has(threadId)) active.set(threadId, currentPid)
+        break
+      }
+    }
+  }
+  return active
+}
+
+async function listDarwinWritersWithLsof(realLocksDir, validLockFiles) {
+  let lastError
+  for (const lsofBin of DARWIN_LSOF_CANDIDATES) {
+    if (lsofBin.startsWith('/') && !existsSync(lsofBin)) continue
+    try {
+      const { stdout } = await runCommand(
+        lsofBin,
+        ['-w', '-F', 'pafnl', '+d', realLocksDir],
+        {
+          env: { PATH: '/usr/sbin:/usr/bin:/bin', LC_ALL: 'C' },
+          timeout: 5000,
+          maxBuffer: 8 * 1024 * 1024,
+        },
+      )
+      return parseLsofWriters(stdout, realLocksDir, validLockFiles)
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        lastError = error
         continue
-  active.append([file.name[:-5], pid])
-print(json.dumps(active))
-`
+      }
+      // Darwin `lsof` exits with status 1 when unowned processes or closed files exist while still emitting matches on stdout.
+      if (error?.code === 1 && !error.killed && typeof error.stdout === 'string') {
+        return parseLsofWriters(error.stdout, realLocksDir, validLockFiles)
+      }
+      throw error
+    }
+  }
+  throw lastError ?? new Error('Codex scan requires /usr/sbin/lsof on Darwin')
+}
+
+async function listLinuxWritersFromProcLocks(realLocksDir, validLockFiles) {
+  const rawLocks = await readFile('/proc/locks', 'utf8')
+  const owners = new Map()
+  for (const line of rawLocks.split(/\r?\n/)) {
+    if (!line) continue
+    const parts = line.trim().split(/\s+/)
+    if (parts[1] !== 'FLOCK' || parts[3] !== 'WRITE' || !parts[4] || !parts[5]) continue
+    const [majorHex, minorHex, inoDec] = parts[5].split(':')
+    const major = Number.parseInt(majorHex, 16)
+    const minor = Number.parseInt(minorHex, 16)
+    const ino = Number.parseInt(inoDec, 10)
+    const pid = Number.parseInt(parts[4], 10)
+    if (!Number.isFinite(major) || !Number.isFinite(minor) || !Number.isFinite(ino) || !(pid > 0)) continue
+    const dev = ((major & 0xfff) << 8) | (minor & 0xff) | ((minor & ~0xff) << 12) | ((major & ~0xfff) << 32)
+    owners.set(`${dev}:${ino}`, pid)
+  }
+
+  const active = new Map()
+  for (const name of validLockFiles) {
+    const info = await stat(join(realLocksDir, name))
+    const pid = owners.get(`${info.dev}:${info.ino}`)
+    if (pid !== undefined) active.set(name.slice(0, -5), pid)
+  }
+  return active
+}
 
 async function listActiveWriters(home) {
   const locksDir = join(home, 'thread-writer-locks')
   try {
-    const { stdout } = await runCommand('python3', ['-I', '-S', '-c', LOCK_PROBE_SCRIPT, locksDir], {
-      timeout: 5000,
-    })
-    return new Map(JSON.parse(stdout))
-  } catch (error) {
-    if (error.code === 'ENOENT') throw new Error('Codex scan requires python3 on PATH')
+    const realLocksDir = await realpath(locksDir)
+    const entries = await readdir(realLocksDir, { withFileTypes: true })
+    const validLockFiles = new Set()
+    for (const entry of entries) {
+      if (entry.isFile() && !entry.name.startsWith('.') && entry.name.endsWith('.lock')) {
+        validLockFiles.add(entry.name)
+      }
+    }
+    if (validLockFiles.size === 0) return new Map()
+    if (process.platform === 'darwin') {
+      return await listDarwinWritersWithLsof(realLocksDir, validLockFiles)
+    }
+    if (process.platform === 'linux') {
+      return await listLinuxWritersFromProcLocks(realLocksDir, validLockFiles)
+    }
+    throw new Error(`Unsupported Codex lock probe platform: ${process.platform}`)
+  } catch {
     throw new Error(`Cannot read Codex writer locks in ${locksDir}`)
   }
 }

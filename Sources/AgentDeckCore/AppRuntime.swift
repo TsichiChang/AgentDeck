@@ -341,7 +341,7 @@ public enum AgentDeckRuntime {
 
         case .made90Doctor:
             do {
-                FileHandle.standardOutput.write(try AgentDeckDiagnostics.made90DoctorJSON())
+                FileHandle.standardOutput.write(try Made90HIDDiagnostics.diagnoseJSON())
                 print()
             } catch {
                 print("MADE90 diagnostic failed: \(error.localizedDescription)")
@@ -350,17 +350,12 @@ public enum AgentDeckRuntime {
 
         case .listHID:
             do {
-                FileHandle.standardOutput.write(try AgentDeckDiagnostics.listHIDJSON())
+                FileHandle.standardOutput.write(try Made90HIDDiagnostics.listInterfacesJSON())
                 print()
             } catch {
                 print("HID inventory failed: \(error.localizedDescription)")
                 exit(1)
             }
-
-        case .probe(let path):
-            let normalized = T3Client.normalizePath(path)
-            print("AgentDeck workspace probe: \(normalized)")
-            exit(0)
 
         case .invalidUsage(let usage):
             print(usage)

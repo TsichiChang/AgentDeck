@@ -118,11 +118,6 @@ public struct T3ThreadIdentity: Codable, Equatable, Hashable, Sendable {
         return "t3code://threads/\(env)/\(tid)"
     }
 
-    public var webFallbackLink: String? {
-        guard let env = environmentId, let tid = threadId else { return nil }
-        return "https://app.t3.codes/threads/\(env)/\(tid)"
-    }
-
     public var preferredWorkspacePath: String? {
         worktreePath ?? workspaceRoot
     }

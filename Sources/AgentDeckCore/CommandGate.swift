@@ -27,11 +27,11 @@ struct CommandGate: Sendable {
             guard let t3ThreadID = session.host.t3ThreadId else {
                 throw Rejection(message: "当前会话宿主（\(session.host.displayName)）不支持外部指令投递。")
             }
-            try prepare(target: .existing(threadID: t3ThreadID, title: session.title, project: session.project), prompt: prompt)
+            try prepare(target: .existing(sessionID: t3ThreadID, title: session.title, project: session.project), prompt: prompt)
             return
         }
         let targetID = session.host.t3ThreadId ?? session.nativeSessionId
-        try prepare(target: .existing(threadID: targetID, title: session.title, project: session.project), prompt: prompt)
+        try prepare(target: .existing(sessionID: targetID, title: session.title, project: session.project), prompt: prompt)
     }
     mutating func prepareNew(
         project: DeckProject,
@@ -55,9 +55,9 @@ struct CommandGate: Sendable {
     mutating func confirm(_ id: UUID, sessions: [DeckSession], projects: [DeckProject]) throws -> ActionIntent? {
         guard case let .awaiting(intent) = phase, intent.id == id else { return nil }
         switch intent.target {
-        case let .existing(threadID, _, project):
+        case let .existing(sessionID, _, project):
             guard sessions.contains(where: {
-                ($0.host.t3ThreadId == threadID || $0.nativeSessionId == threadID || $0.id == threadID)
+                ($0.host.t3ThreadId == sessionID || $0.nativeSessionId == sessionID || $0.id == sessionID)
                     && $0.project.id == project.id
                     && !$0.isStale
             }) else {

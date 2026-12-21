@@ -2,7 +2,7 @@ import CoreGraphics
 import Made90Lighting
 import SwiftUI
 
-/// Local software renderer that mirrors `Made90AmbientEngine` for smooth, real-time
+/// Local software preview model that mirrors `Made90AmbientEngine` for smooth, real-time
 /// 201-LED previews even when no physical MADE90 keyboard is connected.
 @MainActor
 final class LocalAmbientPreviewModel: ObservableObject {
@@ -499,94 +499,24 @@ struct LightingView: View {
 
     // MARK: - Optional MADE90 97-Key Matrix Status Light Mode
 
-    private static let keyMatrixBackgroundPresets: [(title: String, hex: String)] = [
-        ("纯黑静默", "000000"),
-        ("微光石板", "0E1117"),
-        ("深海暗蓝", "0B1320"),
-        ("暖炭暗底", "171412")
-    ]
-
     private var keyMatrixSection: some View {
-        let boundCount = store.surfaceSnapshot.keyColors.count
-        let bgHex = lighting.keyMatrixBackgroundColor
-        return StudioSectionCard(
-            "MADE90 97 键矩阵状态灯（可选）",
-            subtitle: "默认关闭以保留键盘原厂按键背光；开启后按实时状态色点亮已绑定的功能指示键，其余按键铺设静默底色，关闭或退出时自动恢复原厂灯效。",
-            icon: "keyboard.fill",
-            trailing: {
-                QuietStatusLabel(
-                    title: lighting.keyMatrixEnabled ? "已开启 · \(boundCount) 键绑定" : "默认关闭（原厂背光）",
-                    dotColor: lighting.keyMatrixEnabled ? DeckPalette.signalGreen : DeckPalette.textTertiary.opacity(0.45),
-                    textColor: DeckPalette.textSecondary
-                )
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(DeckPalette.surfaceRecessed, in: Capsule())
-                .overlay(Capsule().strokeBorder(DeckPalette.border, lineWidth: 0.75))
+        Made90KeyMatrixSectionCard(
+            isEnabled: Binding(
+                get: { lighting.keyMatrixEnabled },
+                set: { value in mutateLighting { $0.keyMatrixEnabled = value } }
+            ),
+            backgroundColorHex: lighting.keyMatrixBackgroundColor,
+            boundKeyCount: store.surfaceSnapshot.keyColors.count,
+            onSelectPresetHex: { hex in
+                mutateLighting { $0.keyMatrixBackgroundColor = hex }
+            },
+            onPickCustomHex: { hex in
+                stageLighting { $0.keyMatrixBackgroundColor = hex }
             }
-        ) {
-            VStack(alignment: .leading, spacing: 12) {
-                StudioToggleRow(
-                    title: "启用 MADE90 97 键矩阵状态灯模式（0xFF60 全帧）",
-                    subtitle: "需要有线 USB 或 2.4G 无线接收器连接；仅点亮已绑定的指示键，未绑定按键填充下方静默底色。",
-                    isOn: Binding(
-                        get: { lighting.keyMatrixEnabled },
-                        set: { value in mutateLighting { $0.keyMatrixEnabled = value } }
-                    )
-                )
-
-                StudioDivider()
-
-                HStack(spacing: 10) {
-                    Text("未绑定按键静默底色")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(DeckPalette.textSecondary)
-
-                    ForEach(Self.keyMatrixBackgroundPresets, id: \.hex) { preset in
-                        let active = bgHex.caseInsensitiveCompare(preset.hex) == .orderedSame
-                        Button {
-                            mutateLighting { $0.keyMatrixBackgroundColor = preset.hex }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Circle()
-                                    .fill(Color(deckHex: preset.hex))
-                                    .frame(width: 8, height: 8)
-                                    .overlay(Circle().strokeBorder(DeckPalette.borderStrong, lineWidth: 0.75))
-                                Text(preset.title)
-                                    .font(.system(size: 11, weight: active ? .semibold : .medium))
-                                    .foregroundStyle(active ? DeckPalette.textPrimary : DeckPalette.textSecondary)
-                            }
-                            .padding(.horizontal, 8.5)
-                            .padding(.vertical, 5)
-                            .background(
-                                active ? DeckPalette.surfaceElevated : DeckPalette.surfaceRecessed.opacity(0.65),
-                                in: RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                                    .strokeBorder(active ? DeckPalette.accent : DeckPalette.border, lineWidth: active ? 1.2 : 0.75)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    Spacer()
-
-                    ColorPicker("", selection: Binding(
-                        get: { Color(deckHex: bgHex) },
-                        set: { value in stageLighting { $0.keyMatrixBackgroundColor = value.deckHex } }
-                    ), supportsOpacity: false)
-                    .labelsHidden()
-
-                    Text("#\(bgHex)")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(DeckPalette.textSecondary)
-                }
-            }
-        }
+        )
     }
 
-    // MARK: - Slot State Colors
+    // MARK: - Session & Indicator State Colors
 
     private var keypadColorsSection: some View {
         let effective = lighting.effectiveKeyColors(overrides: store.preferences.colors)
@@ -748,6 +678,97 @@ struct LightingView: View {
         // Mirror to physical MADE90 hardware when enabled
         if store.preferences.nativeAmbient {
             store.previewAmbient(request)
+        }
+    }
+}
+
+/// Shared MADE90 97-key matrix status light card used by both `LightingView` and `SettingsWindowView`.
+struct Made90KeyMatrixSectionCard: View {
+    static let backgroundPresets: [(title: String, hex: String)] = [
+        ("纯黑静默", "000000"),
+        ("微光石板", "0E1117"),
+        ("深海暗蓝", "0B1320"),
+        ("暖炭暗底", "171412")
+    ]
+
+    @Binding var isEnabled: Bool
+    let backgroundColorHex: String
+    let boundKeyCount: Int
+    let onSelectPresetHex: (String) -> Void
+    let onPickCustomHex: (String) -> Void
+
+    var body: some View {
+        StudioSectionCard(
+            "MADE90 97 键矩阵状态灯（可选）",
+            subtitle: "默认关闭以保留键盘原厂按键背光；开启后按实时状态色点亮已绑定的功能指示键，其余按键铺设静默底色，关闭或退出时自动恢复原厂灯效。",
+            icon: "keyboard.fill",
+            trailing: {
+                QuietStatusLabel(
+                    title: isEnabled ? "已开启 · \(boundKeyCount) 键绑定" : "默认关闭（原厂背光）",
+                    dotColor: isEnabled ? DeckPalette.signalGreen : DeckPalette.textTertiary.opacity(0.45),
+                    textColor: DeckPalette.textSecondary
+                )
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(DeckPalette.surfaceRecessed, in: Capsule())
+                .overlay(Capsule().strokeBorder(DeckPalette.border, lineWidth: 0.75))
+            }
+        ) {
+            VStack(alignment: .leading, spacing: 12) {
+                StudioToggleRow(
+                    title: "启用 MADE90 97 键矩阵状态灯模式（0xFF60 全帧）",
+                    subtitle: "需要有线 USB 或 2.4G 无线接收器连接；仅点亮已绑定的指示键，未绑定按键填充下方静默底色。",
+                    isOn: $isEnabled
+                )
+
+                StudioDivider()
+
+                HStack(spacing: 10) {
+                    Text("未绑定按键静默底色")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(DeckPalette.textSecondary)
+
+                    ForEach(Self.backgroundPresets, id: \.hex) { preset in
+                        let active = backgroundColorHex.caseInsensitiveCompare(preset.hex) == .orderedSame
+                        Button {
+                            onSelectPresetHex(preset.hex)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(Color(deckHex: preset.hex))
+                                    .frame(width: 8, height: 8)
+                                    .overlay(Circle().strokeBorder(DeckPalette.borderStrong, lineWidth: 0.75))
+                                Text(preset.title)
+                                    .font(.system(size: 11, weight: active ? .semibold : .medium))
+                                    .foregroundStyle(active ? DeckPalette.textPrimary : DeckPalette.textSecondary)
+                            }
+                            .padding(.horizontal, 8.5)
+                            .padding(.vertical, 5)
+                            .background(
+                                active ? DeckPalette.surfaceElevated : DeckPalette.surfaceRecessed.opacity(0.65),
+                                in: RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                    .strokeBorder(active ? DeckPalette.accent : DeckPalette.border, lineWidth: active ? 1.2 : 0.75)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Spacer()
+
+                    ColorPicker("", selection: Binding(
+                        get: { Color(deckHex: backgroundColorHex) },
+                        set: { value in onPickCustomHex(value.deckHex) }
+                    ), supportsOpacity: false)
+                    .labelsHidden()
+
+                    Text("#\(backgroundColorHex)")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(DeckPalette.textSecondary)
+                }
+            }
         }
     }
 }

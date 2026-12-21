@@ -43,9 +43,22 @@ async function readInput(timeoutMs) {
   }
 }
 
+const PROCESS_CAPABLE_TYPES = new Set([
+  'state.snapshot',
+  'instance.started',
+  'instance.ended',
+  'turn.started',
+  'turn.activity',
+  'turn.ended',
+  'turn.interrupted',
+  'hitl.requested',
+  'idle.entered',
+  'error.occurred',
+])
+
 async function forward() {
   // Allow for process startup and exit outside Node's performance clock.
-  const budget = (harness === 'agy' || mode === '--sync' ? 50 : 200) - 16
+  const budget = (harness === 'agy' || mode === '--sync' ? 120 : 220) - 16
   try {
     const input = await readInput(Math.min(50, Math.floor(budget / 3)))
     if (!input) return
@@ -57,17 +70,29 @@ async function forward() {
     }
     const messages = isStatusLine ? adapter.statusLine(input) : adapter.hook(input)
     if (!messages.length) return
+    const { callerFingerprint } = await import('../src/process.js')
+    const callerProcess = !isStatusLine && process.ppid > 1
+      ? callerFingerprint(process.ppid, harness === 'agy')
+      : undefined
     // Async hooks can finish loading out of order. Anchor them at process start.
     const startedAt = new Date(performance.timeOrigin).toISOString()
-    for (const message of messages) message.occurred_at ??= startedAt
+    for (const message of messages) {
+      message.occurred_at ??= startedAt
+      if (callerProcess && message.payload && PROCESS_CAPABLE_TYPES.has(message.type) && !message.payload.process) {
+        message.payload.process = callerProcess
+        if (Array.isArray(message.payload.blind_spots)) {
+          message.payload.blind_spots = message.payload.blind_spots.filter(spot => spot !== 'process_liveness')
+        }
+      }
+    }
     const { sendOnce } = await import('../src/transport.js')
     const source = {
       harness,
       adapter_id: `${harness}-${command}`,
       source_kind: isStatusLine ? 'poller' : 'hook',
     }
-    const timeoutMs = Math.ceil(budget - performance.now())
-    if (timeoutMs > 0) await sendOnce(source, messages, { timeoutMs })
+    const timeoutMs = Math.max(25, Math.ceil(budget - performance.now()))
+    await sendOnce(source, messages, { timeoutMs })
   } catch {
     // Hook failures must stay invisible to the harness.
   }

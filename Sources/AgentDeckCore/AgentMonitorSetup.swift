@@ -232,6 +232,8 @@ public struct AgentMonitorSetupService: AgentMonitorSetupServing, Sendable {
     ) throws -> Response {
         let synced = try cfg.runtimeSync.syncIfNeeded()
         let resolvedNode = cfg.nodeOverride ?? NodeRuntimeResolver.resolve(
+            runtimeDirectory: synced.runtimeDirectory,
+            bundledRuntimeDirectory: cfg.runtimeSync.sourceDirectory,
             homeDir: cfg.homeDir,
             probeLoginShellPath: cfg.probeLoginShellPath
         )
@@ -262,59 +264,32 @@ public struct AgentMonitorSetupService: AgentMonitorSetupServing, Sendable {
         }
         args.append(contentsOf: [hostScript, "setup-rpc"])
 
-        let fm = FileManager.default
-        let tempDir = fm.temporaryDirectory.appendingPathComponent("agentdeck-setup-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        defer { try? fm.removeItem(at: tempDir) }
-
-        let stdinURL = tempDir.appendingPathComponent("stdin.json")
-        let stdoutURL = tempDir.appendingPathComponent("stdout.json")
-        let stderrURL = tempDir.appendingPathComponent("stderr.txt")
-        try requestData.write(to: stdinURL)
-        try Data().write(to: stdoutURL)
-        try Data().write(to: stderrURL)
-
-        let inHandle = try FileHandle(forReadingFrom: stdinURL)
-        let outHandle = try FileHandle(forWritingTo: stdoutURL)
-        let errHandle = try FileHandle(forWritingTo: stderrURL)
-        defer {
-            try? inHandle.close()
-            try? outHandle.close()
-            try? errHandle.close()
-        }
-
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: node.executablePath)
-        proc.arguments = args
-        proc.currentDirectoryURL = synced.runtimeDirectory
-        var env = cfg.isolateEnvironment ? [String: String]() : ProcessInfo.processInfo.environment
-        env["HOME"] = cfg.homeDir
-        env["PATH"] = effectivePath
-        env["NO_COLOR"] = "1"
-        proc.environment = env
-        proc.standardInput = inHandle
-        proc.standardOutput = outHandle
-        proc.standardError = errHandle
-
-        let done = DispatchSemaphore(value: 0)
-        proc.terminationHandler = { _ in done.signal() }
-        try proc.run()
-        if done.wait(timeout: .now() + 10.0) == .timedOut {
-            proc.terminate()
-            let pid = proc.processIdentifier
-            if pid > 0 { _ = Darwin.kill(pid, SIGKILL) }
+        let baseEnv: [String: String]? = cfg.isolateEnvironment ? nil : ProcessInfo.processInfo.environment
+        let envOverrides: [String: String] = [
+            "HOME": cfg.homeDir,
+            "PATH": effectivePath,
+            "NO_COLOR": "1"
+        ]
+        let output = try SubprocessRunner.runSync(
+            executable: node.executablePath,
+            arguments: args,
+            stdinData: requestData,
+            currentDirectoryURL: synced.runtimeDirectory,
+            baseEnvironment: baseEnv,
+            environmentOverrides: envOverrides,
+            homeDirectory: cfg.homeDir,
+            timeout: 10.0
+        )
+        if output.timedOut {
             throw AgentMonitorRuntimeError(message: "Harness 配置操作超时。")
         }
-
-        let outData = try Data(contentsOf: stdoutURL)
-        if proc.terminationStatus != 0 {
-            let errText = String(decoding: (try? Data(contentsOf: stderrURL)) ?? Data(), as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+        if output.exitCode != 0 {
+            let errText = output.stderrString.trimmingCharacters(in: .whitespacesAndNewlines)
             throw AgentMonitorRuntimeError(
-                message: errText.isEmpty ? "Harness 配置操作失败（退出码 \(proc.terminationStatus)）。" : errText
+                message: errText.isEmpty ? "Harness 配置操作失败（退出码 \(output.exitCode)）。" : errText
             )
         }
-        return try JSONDecoder().decode(Response.self, from: outData)
+        return try JSONDecoder().decode(Response.self, from: output.stdout)
     }
 }
 
