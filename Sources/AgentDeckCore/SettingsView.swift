@@ -91,7 +91,6 @@ struct CommandsView: View {
             VStack(alignment: .leading, spacing: 8) {
                 guideBullet(icon: "hand.tap", text: "控制台底部宏键区与菜单栏指令抽屉")
                 guideBullet(icon: "command", text: "全局快捷键 ⌃⌥⌘ + Q–U 随时呼出草稿")
-                guideBullet(icon: "keyboard", text: "MADE90 实体功能键 ACT06–ACT12 映射")
                 guideBullet(icon: "checkmark.shield", text: "所有方式均只准备草稿，需确认后发送")
             }
 
@@ -291,7 +290,6 @@ struct SettingsWindowView: View {
     @State private var troubleshootingExpandedOverride: Bool? = nil
 
     let openLighting: () -> Void
-    let openSimulator: () -> Void
 
     private var appearance: DeckAppearance {
         DeckAppearance(rawValue: appearanceRaw) ?? .system
@@ -378,7 +376,7 @@ struct SettingsWindowView: View {
                 permissions.resetStaleTCCEntries()
             }
         } message: {
-            Text("将通过系统 tccutil 重置 AgentDeck 的辅助功能与输入监控记录，随后需重新勾选授权一次。")
+            Text("将通过系统 tccutil 重置 AgentDeck 的辅助功能授权记录，随后需重新勾选授权一次。")
         }
     }
 
@@ -602,11 +600,11 @@ struct SettingsWindowView: View {
                     .foregroundStyle(DeckPalette.textTertiary)
             }
         case .hardware:
-            if store.isHardwareConnected || store.isAmbientHardwareActive {
+            if store.isAmbientHardwareActive {
                 Circle()
                     .fill(DeckPalette.signalGreen)
                     .frame(width: 5.5, height: 5.5)
-            } else if store.preferences.nativeKeyboard || store.preferences.nativeAmbient {
+            } else if store.preferences.nativeAmbient {
                 Circle()
                     .fill(DeckPalette.signalAmber)
                     .frame(width: 5.5, height: 5.5)
@@ -796,20 +794,12 @@ struct SettingsWindowView: View {
                 .overlay(Capsule().strokeBorder(DeckPalette.border, lineWidth: 0.75))
 
         case .hardware:
-            HStack(spacing: 6) {
-                hardwareBadge(
-                    store.isHardwareConnected ? "键盘已连接" : (store.preferences.nativeKeyboard ? "键盘未连接" : "键盘未启用"),
-                    enabled: store.preferences.nativeKeyboard,
-                    active: store.isHardwareConnected,
-                    help: "MADE90 Codex 键盘接口（0xFF00）"
-                )
-                hardwareBadge(
-                    store.isAmbientHardwareActive ? "光幕已接管" : (store.preferences.nativeAmbient ? "光幕待连接" : "光幕未启用"),
-                    enabled: store.preferences.nativeAmbient,
-                    active: store.isAmbientHardwareActive,
-                    help: "MADE90 顶部 201 颗氛围光幕（0xFF60）"
-                )
-            }
+            hardwareBadge(
+                store.isAmbientHardwareActive ? "光幕已接管" : (store.preferences.nativeAmbient ? "光幕待连接" : "光幕未启用"),
+                enabled: store.preferences.nativeAmbient,
+                active: store.isAmbientHardwareActive,
+                help: "MADE90 顶部 201 颗氛围光幕（0xFF60）"
+            )
 
         case .permissions:
             HStack(spacing: 8) {
@@ -1432,62 +1422,8 @@ struct SettingsWindowView: View {
     private var hardwarePane: some View {
         VStack(alignment: .leading, spacing: 14) {
             StudioSectionCard(
-                "MADE90 键盘",
-                subtitle: "USB 直连 A1–A6 按键与六键状态灯。",
-                icon: "keyboard.fill"
-            ) {
-                VStack(alignment: .leading, spacing: 11) {
-                    StudioToggleRow(
-                        title: "启用原生键盘接入",
-                        subtitle: store.hardwareMessage,
-                        isOn: Binding(
-                            get: { store.preferences.nativeKeyboard },
-                            set: { value in store.edit(.nativeKeyboard(value)) }
-                        )
-                    )
-
-                    if store.preferences.nativeKeyboard && !permissions.snapshot.inputMonitoring.isGranted {
-                        HStack(spacing: 8) {
-                            Image(systemName: "keyboard.badge.eye")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(DeckPalette.signalAmber)
-                            Text("需要「输入监控」权限，授权后重启生效。")
-                                .font(.system(size: 11))
-                                .foregroundStyle(DeckPalette.textSecondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                            Spacer(minLength: 4)
-                            Button("前往授权") {
-                                navigation.navigate(to: .permissions, highlight: "perm-input")
-                            }
-                            .buttonStyle(DeckSecondaryButtonStyle(compact: true))
-                        }
-                        .padding(10)
-                        .background(DeckPalette.surfaceRecessed, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.75))
-                    }
-
-                    if store.preferences.nativeKeyboard {
-                        StudioDivider()
-
-                        StudioToggleRow(
-                            title: "功能键映射至命令 C1–C7",
-                            subtitle: "ACT06–ACT12 触发确认草稿，不静默发送",
-                            isOn: Binding(
-                                get: { store.preferences.nativeCommands },
-                                set: { value in store.edit(.nativeCommands(value)) }
-                            )
-                        )
-                    }
-                }
-            }
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(highlightGlow(["made90-hid", "made90-commands"]), lineWidth: 2)
-            )
-
-            StudioSectionCard(
                 "顶部 201 颗氛围光幕",
-                subtitle: "关闭或退出时自动交还原厂灯效。",
+                subtitle: "通过 MelGeek Raw HID（0xFF60）独立驱动顶部光幕；关闭或退出时自动交还原厂灯效。",
                 icon: "sparkles"
             ) {
                 VStack(alignment: .leading, spacing: 11) {
@@ -1515,12 +1451,10 @@ struct SettingsWindowView: View {
                     StudioDivider()
 
                     HStack(spacing: 8) {
-                        Text("灯效配色、优先级与离线调试")
+                        Text("灯效配色、优先级与实时预览")
                             .font(.system(size: 11.5))
                             .foregroundStyle(DeckPalette.textSecondary)
                         Spacer(minLength: 6)
-                        Button("模拟器") { openSimulator() }
-                            .buttonStyle(DeckSecondaryButtonStyle(compact: true))
                         Button {
                             openLighting()
                         } label: {
@@ -1836,7 +1770,7 @@ struct SettingsWindowView: View {
             }
             return false
         }
-        let highlightRelaunch = sortedRequirements.contains { $0.kind == .inputMonitoring && $0.needsAttention }
+        let highlightRelaunch = false
 
         return VStack(alignment: .leading, spacing: 14) {
             StudioSectionCard(
@@ -1873,7 +1807,7 @@ struct SettingsWindowView: View {
             }
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(highlightGlow(["perm-accessibility", "perm-input", "perm-notifications"]), lineWidth: 2)
+                    .strokeBorder(highlightGlow(["perm-accessibility", "perm-notifications"]), lineWidth: 2)
             )
 
             // Smart Progressive Troubleshooting Card: auto-expands when issues exist, collapses cleanly when healthy

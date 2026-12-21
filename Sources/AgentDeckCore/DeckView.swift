@@ -9,32 +9,28 @@ final class DeckViewState: ObservableObject {
     @Published var newProject: UUID?
     @Published var projectPath = ""
     @Published var profileName = ""
-    @Published var simulator = Made90Simulator()
 }
 
-private enum DeckTab: Int, CaseIterable, Identifiable {
+public enum DeckTab: Int, CaseIterable, Identifiable, Sendable {
     case dashboard = 0
     case commands = 1
     case lighting = 2
-    case simulator = 3
 
-    var id: Int { rawValue }
+    public var id: Int { rawValue }
 
-    var title: String {
+    public var title: String {
         switch self {
         case .dashboard: "控制台"
         case .commands: "命令"
         case .lighting: "灯光"
-        case .simulator: "模拟器"
         }
     }
 
-    var icon: String {
+    public var icon: String {
         switch self {
         case .dashboard: "square.grid.2x2.fill"
         case .commands: "command"
         case .lighting: "sparkles"
-        case .simulator: "keyboard"
         }
     }
 }
@@ -117,7 +113,6 @@ struct DeckView: View {
         .frame(minWidth: 900, minHeight: 640)
         .environment(\.deckWindowVisible, visibility.isVisible)
         .preferredColorScheme(appearance.colorScheme)
-        .onChange(of: store.frame) { _, frame in ui.simulator.receive(frame: frame) }
         .sheet(item: Binding(get: { store.intent }, set: { if $0 == nil { store.cancelIntent() } })) { intent in
             ConfirmationSheet(intent: intent, onCancel: { store.cancelIntent() }, onConfirm: { store.confirm(intent) })
                 .preferredColorScheme(appearance.colorScheme)
@@ -140,8 +135,6 @@ struct DeckView: View {
             CommandsView(store: store)
         case .lighting:
             LightingView(store: store)
-        case .simulator:
-            Made90SimulatorView(store: store, device: $ui.simulator)
         }
     }
 
@@ -506,17 +499,6 @@ struct DeckView: View {
                 if missingPermissionCount > 0 {
                     statusBadge("待授权 \(missingPermissionCount)", dotColor: DeckPalette.signalAmber, prominent: true, help: "点击打开权限与安全设置") {
                         onOpenSettings(.permissions)
-                    }
-                }
-                if store.preferences.nativeKeyboard {
-                    let ready = store.isHardwareConnected
-                    statusBadge(
-                        ready ? "MADE90" : "MADE90 未连接",
-                        dotColor: ready ? DeckPalette.signalGreen : DeckPalette.signalAmber,
-                        prominent: !ready,
-                        help: store.hardwareMessage
-                    ) {
-                        onOpenSettings(.hardware)
                     }
                 }
                 if store.preferences.nativeAmbient {

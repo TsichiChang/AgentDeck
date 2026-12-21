@@ -1,0 +1,15 @@
+{
+  "originHash" : "cae64989c15c33ea4793099d7734f103d3ff336ba30b648719501791dda7be9e",
+  "pins" : [
+    {
+      "identity" : "made90lighting",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/TsichiChang/Made90Lighting.git",
+      "state" : {
+        "revision" : "fdbfe23bbf9ea083ac9296c419510f3f85aec72c",
+        "version" : "0.1.0"
+      }
+    }
+  ],
+  "version" : 3
+}

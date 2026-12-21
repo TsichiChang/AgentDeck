@@ -1,79 +1,70 @@
 import AppKit
 @preconcurrency import ApplicationServices
 import Foundation
-@preconcurrency import IOKit.hid
 import Security
 @preconcurrency import UserNotifications
 
-enum DeckPermissionKind: String, CaseIterable, Identifiable, Sendable {
+public enum DeckPermissionKind: String, CaseIterable, Identifiable, Sendable {
     case accessibility
-    case inputMonitoring
     case notifications
 
-    var id: String { rawValue }
+    public var id: String { rawValue }
 
-    var title: String {
+    public var title: String {
         switch self {
         case .accessibility: "辅助功能"
-        case .inputMonitoring: "输入监控"
         case .notifications: "系统通知"
         }
     }
 
-    var icon: String {
+    public var icon: String {
         switch self {
         case .accessibility: "accessibility"
-        case .inputMonitoring: "keyboard.badge.eye"
         case .notifications: "bell.badge.fill"
         }
     }
 
-    var scopeSummary: String {
+    public var scopeSummary: String {
         switch self {
         case .accessibility:
             "未绑定槽位自动切到 T3 并触发 ⌘1–6 快捷键。"
-        case .inputMonitoring:
-            "读取 MADE90 专有接口并同步六键状态灯，不监听普通打字。"
         case .notifications:
             "任务完成、等待审批或失败时推送隐私安全通知横幅。"
         }
     }
 
-    var systemSettingsURL: URL? {
+    public var systemSettingsURL: URL? {
         let raw: String
         switch self {
         case .accessibility:
             raw = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-        case .inputMonitoring:
-            raw = "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
         case .notifications:
             raw = "x-apple.systempreferences:com.apple.preference.notifications"
         }
         return URL(string: raw)
     }
 
-    var settingsPathHint: String {
+    public var settingsPathHint: String {
         switch self {
         case .accessibility: "系统设置 → 隐私与安全性 → 辅助功能"
-        case .inputMonitoring: "系统设置 → 隐私与安全性 → 输入监控"
         case .notifications: "系统设置 → 通知 → AgentDeck"
         }
     }
 
-    var requiresRestartAfterGrant: Bool {
-        self == .inputMonitoring
+    public var requiresRestartAfterGrant: Bool {
+        false
     }
 }
 
-enum DeckPermissionStatus: Equatable, Sendable {
+public enum DeckPermissionStatus: Equatable, Sendable {
     case granted
     case notDetermined
     case denied
     case unavailable
 
-    var isGranted: Bool { self == .granted }
+    public var isGranted: Bool { self == .granted }
 
-    var badgeTitle: String {
+    public var badgeTitle: String {
         switch self {
         case .granted: "已授权"
         case .notDetermined: "未授权"
@@ -82,7 +73,7 @@ enum DeckPermissionStatus: Equatable, Sendable {
         }
     }
 
-    var statusHex: String {
+    public var statusHex: String {
         switch self {
         case .granted: "22C55E"
         case .notDetermined, .denied: "F59E0B"
@@ -91,49 +82,53 @@ enum DeckPermissionStatus: Equatable, Sendable {
     }
 }
 
-struct DeckPermissionSnapshot: Equatable, Sendable {
-    var accessibility: DeckPermissionStatus = .notDetermined
-    var inputMonitoring: DeckPermissionStatus = .notDetermined
-    var notifications: DeckPermissionStatus = .notDetermined
+public struct DeckPermissionSnapshot: Equatable, Sendable {
+    public var accessibility: DeckPermissionStatus = .notDetermined
+    public var notifications: DeckPermissionStatus = .notDetermined
 
-    func status(for kind: DeckPermissionKind) -> DeckPermissionStatus {
+    public init(
+        accessibility: DeckPermissionStatus = .notDetermined,
+        notifications: DeckPermissionStatus = .notDetermined
+    ) {
+        self.accessibility = accessibility
+        self.notifications = notifications
+    }
+
+    public func status(for kind: DeckPermissionKind) -> DeckPermissionStatus {
         switch kind {
         case .accessibility: accessibility
-        case .inputMonitoring: inputMonitoring
         case .notifications: notifications
         }
     }
 
-    var grantedCount: Int {
+    public var grantedCount: Int {
         DeckPermissionKind.allCases.filter { status(for: $0).isGranted }.count
     }
 
-    var totalCount: Int { DeckPermissionKind.allCases.count }
+    public var totalCount: Int { DeckPermissionKind.allCases.count }
 }
 
-struct DeckPermissionRequirement: Equatable, Sendable {
-    let kind: DeckPermissionKind
-    let status: DeckPermissionStatus
-    let neededByCurrentConfig: Bool
-    let reasonBadge: String
+public struct DeckPermissionRequirement: Equatable, Sendable {
+    public let kind: DeckPermissionKind
+    public let status: DeckPermissionStatus
+    public let neededByCurrentConfig: Bool
+    public let reasonBadge: String
 
-    var needsAttention: Bool {
+    public var needsAttention: Bool {
         neededByCurrentConfig && !status.isGranted
     }
 
-    var primaryActionTitle: String {
+    public var primaryActionTitle: String {
         if status.isGranted { return "打开设置" }
         switch kind {
         case .accessibility:
             return "立即授权"
-        case .inputMonitoring:
-            return status == .notDetermined ? "请求并前往设置" : "打开系统设置"
         case .notifications:
             return status == .notDetermined ? "请求通知授权" : "打开系统设置"
         }
     }
 
-    static func evaluate(snapshot: DeckPermissionSnapshot, preferences: DeckPreferences) -> [DeckPermissionRequirement] {
+    public static func evaluate(snapshot: DeckPermissionSnapshot, preferences: DeckPreferences) -> [DeckPermissionRequirement] {
         let hasUnboundSlot = preferences.indexedSlotProjects.count < SessionBoard.size
         return [
             DeckPermissionRequirement(
@@ -141,12 +136,6 @@ struct DeckPermissionRequirement: Equatable, Sendable {
                 status: snapshot.accessibility,
                 neededByCurrentConfig: hasUnboundSlot,
                 reasonBadge: hasUnboundSlot ? "未绑定槽位需要" : "可选"
-            ),
-            DeckPermissionRequirement(
-                kind: .inputMonitoring,
-                status: snapshot.inputMonitoring,
-                neededByCurrentConfig: preferences.nativeKeyboard,
-                reasonBadge: preferences.nativeKeyboard ? "实体键盘已开启" : "未启用"
             ),
             DeckPermissionRequirement(
                 kind: .notifications,
@@ -208,16 +197,9 @@ enum DeckSigningStatus: Equatable, Sendable {
 
     func refresh() {
         let accessibilityGranted = AXIsProcessTrusted()
-        let hidAccess = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent)
-        let inputStatus: DeckPermissionStatus = switch hidAccess {
-        case kIOHIDAccessTypeGranted: .granted
-        case kIOHIDAccessTypeDenied: .denied
-        default: .notDetermined
-        }
 
         var updated = snapshot
         updated.accessibility = accessibilityGranted ? .granted : .denied
-        updated.inputMonitoring = inputStatus
         if Bundle.main.bundleIdentifier == nil {
             updated.notifications = .unavailable
             applySnapshot(updated)
@@ -254,16 +236,6 @@ enum DeckSigningStatus: Equatable, Sendable {
                 statusNote = "已在「辅助功能」注册 AgentDeck；勾选后切回应用将自动生效，无需重启。"
             } else {
                 openSystemSettings(for: .accessibility)
-            }
-            refresh()
-
-        case .inputMonitoring:
-            if !snapshot.inputMonitoring.isGranted {
-                _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
-                openSystemSettings(for: .inputMonitoring)
-                statusNote = "请在「输入监控」勾选 AgentDeck；授权变更后点击下方「重启应用」立即生效。"
-            } else {
-                openSystemSettings(for: .inputMonitoring)
             }
             refresh()
 
@@ -329,7 +301,7 @@ enum DeckSigningStatus: Equatable, Sendable {
         guard let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty else { return }
         Task.detached(priority: .userInitiated) {
             var failures: [String] = []
-            for service in ["Accessibility", "ListenEvent"] {
+            for service in ["Accessibility"] {
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
                 proc.arguments = ["reset", service, bundleID]
@@ -349,7 +321,7 @@ enum DeckSigningStatus: Equatable, Sendable {
                 guard let self else { return }
                 self.refresh()
                 if failedServices.isEmpty {
-                    self.statusNote = "已清除旧版本残留的「辅助功能 / 输入监控」授权缓存。请重新点击上方「立即授权 / 请求并前往设置」勾选一次，之后输入监控点击「重启应用」即可生效。"
+                    self.statusNote = "已清除旧版本残留的「辅助功能」授权缓存。请重新点击上方「立即授权」勾选一次即可生效。"
                 } else {
                     self.statusNote = "部分旧授权未能自动清理（\(failedServices.joined(separator: ", "))），请在系统设置中选中旧的 AgentDeck 点「-」删除后再重新添加。"
                 }

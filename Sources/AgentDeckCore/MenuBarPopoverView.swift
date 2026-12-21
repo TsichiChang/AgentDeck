@@ -310,7 +310,7 @@ struct MenuBarPopoverView: View {
                     Text("AgentDeck")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(DeckPalette.textPrimary)
-                    if store.isHardwareConnected {
+                    if store.isAmbientHardwareActive {
                         Text("MADE90")
                             .font(.system(size: 9, weight: .medium, design: .monospaced))
                             .foregroundStyle(DeckPalette.textTertiary)

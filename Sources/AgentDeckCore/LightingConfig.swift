@@ -1,15 +1,15 @@
 import Combine
 import Foundation
 
-enum AmbientStateKey: String, Codable, CaseIterable, Identifiable, Sendable {
+public enum AmbientStateKey: String, Codable, CaseIterable, Identifiable, Sendable {
     case error
     case waiting
     case running
     case idle
 
-    var id: String { rawValue }
+    public var id: String { rawValue }
 
-    var title: String {
+    public var title: String {
         switch self {
         case .error: "失败"
         case .waiting: "等待审批 / 回答"
@@ -18,7 +18,7 @@ enum AmbientStateKey: String, Codable, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    var shortTitle: String {
+    public var shortTitle: String {
         switch self {
         case .error: "失败"
         case .waiting: "等待审批"
@@ -27,7 +27,7 @@ enum AmbientStateKey: String, Codable, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    var deckState: DeckState {
+    public var deckState: DeckState {
         switch self {
         case .error: .error
         case .waiting: .waiting
@@ -37,7 +37,7 @@ enum AmbientStateKey: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
-enum AmbientMotionStyle: String, Codable, CaseIterable, Identifiable, Sendable {
+public enum AmbientMotionStyle: String, Codable, CaseIterable, Identifiable, Sendable {
     case breath
     case pingPong
     case flowRight
@@ -45,9 +45,9 @@ enum AmbientMotionStyle: String, Codable, CaseIterable, Identifiable, Sendable {
     case flash
     case releaseNative
 
-    var id: String { rawValue }
+    public var id: String { rawValue }
 
-    var title: String {
+    public var title: String {
         switch self {
         case .breath: "全条呼吸"
         case .pingPong: "左右往返呼吸"
@@ -58,11 +58,11 @@ enum AmbientMotionStyle: String, Codable, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    var usesPeriod: Bool {
+    public var usesPeriod: Bool {
         self == .breath || self == .pingPong || self == .flowRight
     }
 
-    static func options(for state: AmbientStateKey) -> [AmbientMotionStyle] {
+    public static func options(for state: AmbientStateKey) -> [AmbientMotionStyle] {
         switch state {
         case .idle:
             return [.breath, .steady, .pingPong, .flowRight, .releaseNative]
@@ -74,15 +74,15 @@ enum AmbientMotionStyle: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
-enum TransitionCurve: String, Codable, CaseIterable, Identifiable, Sendable {
+public enum TransitionCurve: String, Codable, CaseIterable, Identifiable, Sendable {
     case none
     case linear
     case smoothstep
     case smootherstep
 
-    var id: String { rawValue }
+    public var id: String { rawValue }
 
-    var title: String {
+    public var title: String {
         switch self {
         case .none: "无过渡（立即切）"
         case .linear: "线性渐变"
@@ -91,7 +91,7 @@ enum TransitionCurve: String, Codable, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    func evaluate(_ raw: Double) -> Double {
+    public func evaluate(_ raw: Double) -> Double {
         let t = min(1.0, max(0.0, raw))
         switch self {
         case .none: return 1.0
@@ -102,22 +102,44 @@ enum TransitionCurve: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
-struct AmbientStateRule: Codable, Equatable, Sendable {
-    var enabled: Bool
-    var color: String
-    var style: AmbientMotionStyle
-    var periodSeconds: Double
-    var minBrightness: Double
-    var maxBrightness: Double
-    var flashCount: Int
-    var flashOnSeconds: Double
-    var flashGapSeconds: Double
+public struct AmbientStateRule: Codable, Equatable, Sendable {
+    public var enabled: Bool
+    public var color: String
+    public var style: AmbientMotionStyle
+    public var periodSeconds: Double
+    public var minBrightness: Double
+    public var maxBrightness: Double
+    public var flashCount: Int
+    public var flashOnSeconds: Double
+    public var flashGapSeconds: Double
 
-    var flashCycleSeconds: Double { flashOnSeconds + flashGapSeconds }
-    var flashBurstDuration: Double { Double(flashCount) * flashCycleSeconds }
-    var flashEdgeSeconds: Double { min(0.06, flashOnSeconds * 0.2) }
+    public init(
+        enabled: Bool,
+        color: String,
+        style: AmbientMotionStyle,
+        periodSeconds: Double,
+        minBrightness: Double,
+        maxBrightness: Double,
+        flashCount: Int,
+        flashOnSeconds: Double,
+        flashGapSeconds: Double
+    ) {
+        self.enabled = enabled
+        self.color = color
+        self.style = style
+        self.periodSeconds = periodSeconds
+        self.minBrightness = minBrightness
+        self.maxBrightness = maxBrightness
+        self.flashCount = flashCount
+        self.flashOnSeconds = flashOnSeconds
+        self.flashGapSeconds = flashGapSeconds
+    }
 
-    func normalized(fallback: AmbientStateRule, state: AmbientStateKey) -> AmbientStateRule {
+    public var flashCycleSeconds: Double { flashOnSeconds + flashGapSeconds }
+    public var flashBurstDuration: Double { Double(flashCount) * flashCycleSeconds }
+    public var flashEdgeSeconds: Double { min(0.06, flashOnSeconds * 0.2) }
+
+    public func normalized(fallback: AmbientStateRule, state: AmbientStateKey) -> AmbientStateRule {
         let cleanColor = Self.validHex(color) ?? fallback.color
         let allowed = AmbientMotionStyle.options(for: state)
         let validStyle = allowed.contains(style) ? style : fallback.style
@@ -136,21 +158,21 @@ struct AmbientStateRule: Codable, Equatable, Sendable {
         )
     }
 
-    static func validHex(_ raw: String) -> String? {
+    public static func validHex(_ raw: String) -> String? {
         DeckFrame.normalizedHex(raw)
     }
 }
 
-struct AmbientLightingConfig: Codable, Equatable, Sendable {
-    var brightness: Double = 1.0
-    var priorityOrder: [AmbientStateKey] = [.error, .waiting, .running, .idle]
-    var rules: [String: AmbientStateRule] = Self.defaultRules
-    var transitionSeconds: Double = 0.85
-    var urgentTransitionSeconds: Double = 0.18
-    var transitionCurve: TransitionCurve = .smootherstep
-    var syncKeyColors: Bool = true
+public struct AmbientLightingConfig: Codable, Equatable, Sendable {
+    public var brightness: Double = 1.0
+    public var priorityOrder: [AmbientStateKey] = [.error, .waiting, .running, .idle]
+    public var rules: [String: AmbientStateRule] = Self.defaultRules
+    public var transitionSeconds: Double = 0.85
+    public var urgentTransitionSeconds: Double = 0.18
+    public var transitionCurve: TransitionCurve = .smootherstep
+    public var syncKeyColors: Bool = true
 
-    static let defaultRules: [String: AmbientStateRule] = [
+    public static let defaultRules: [String: AmbientStateRule] = [
         AmbientStateKey.error.rawValue: AmbientStateRule(
             enabled: true, color: "FF1E28", style: .flash,
             periodSeconds: 0.8, minBrightness: 0.16, maxBrightness: 1.0,
@@ -174,10 +196,10 @@ struct AmbientLightingConfig: Codable, Equatable, Sendable {
     ]
 
     /// Standard dynamic preset: Red 5x flash > Yellow fast breath > Blue ping-pong > White slow breath.
-    static let standard = AmbientLightingConfig()
+    public static let standard = AmbientLightingConfig()
 
     /// Focus preset: yields back to keyboard onboard lighting when idle; softer brightness and extra-smooth transitions.
-    static let focus: AmbientLightingConfig = {
+    public static let focus: AmbientLightingConfig = {
         var config = AmbientLightingConfig.standard
         config.brightness = 0.80
         config.transitionSeconds = 1.15
@@ -189,7 +211,7 @@ struct AmbientLightingConfig: Codable, Equatable, Sendable {
     }()
 
     /// Minimal preset: steady solid colors for running/waiting/idle with clean 0.45s crossfade; 3x red flash on failure.
-    static let minimal: AmbientLightingConfig = {
+    public static let minimal: AmbientLightingConfig = {
         var config = AmbientLightingConfig.standard
         config.transitionSeconds = 0.45
         config.transitionCurve = .smoothstep
@@ -204,7 +226,7 @@ struct AmbientLightingConfig: Codable, Equatable, Sendable {
         return config
     }()
 
-    init(brightness: Double = 1.0,
+    public init(brightness: Double = 1.0,
          priorityOrder: [AmbientStateKey] = [.error, .waiting, .running, .idle],
          rules: [String: AmbientStateRule] = Self.defaultRules,
          transitionSeconds: Double = 0.85,
@@ -220,7 +242,7 @@ struct AmbientLightingConfig: Codable, Equatable, Sendable {
         self.syncKeyColors = syncKeyColors
     }
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         brightness = try values.decodeIfPresent(Double.self, forKey: .brightness) ?? 1.0
         priorityOrder = try values.decodeIfPresent([AmbientStateKey].self, forKey: .priorityOrder) ?? [.error, .waiting, .running, .idle]
@@ -231,17 +253,17 @@ struct AmbientLightingConfig: Codable, Equatable, Sendable {
         syncKeyColors = try values.decodeIfPresent(Bool.self, forKey: .syncKeyColors) ?? true
     }
 
-    func rule(for key: AmbientStateKey) -> AmbientStateRule {
+    public func rule(for key: AmbientStateKey) -> AmbientStateRule {
         let fallback = Self.defaultRules[key.rawValue]!
         return (rules[key.rawValue] ?? fallback).normalized(fallback: fallback, state: key)
     }
 
-    mutating func setRule(_ rule: AmbientStateRule, for key: AmbientStateKey) {
+    public mutating func setRule(_ rule: AmbientStateRule, for key: AmbientStateKey) {
         let fallback = Self.defaultRules[key.rawValue]!
         rules[key.rawValue] = rule.normalized(fallback: fallback, state: key)
     }
 
-    mutating func movePriority(_ key: AmbientStateKey, by delta: Int) {
+    public mutating func movePriority(_ key: AmbientStateKey, by delta: Int) {
         var order = normalizedOrder(priorityOrder)
         guard let current = order.firstIndex(of: key) else { return }
         let target = min(order.count - 1, max(0, current + delta))
@@ -251,7 +273,7 @@ struct AmbientLightingConfig: Codable, Equatable, Sendable {
         priorityOrder = order
     }
 
-    func normalized() -> AmbientLightingConfig {
+    public func normalized() -> AmbientLightingConfig {
         var next = self
         next.brightness = min(1.0, max(0.20, brightness.isFinite ? brightness : 1.0))
         next.priorityOrder = normalizedOrder(priorityOrder)
@@ -265,7 +287,7 @@ struct AmbientLightingConfig: Codable, Equatable, Sendable {
         return next
     }
 
-    func effectiveKeyColors(overrides: [String: String]) -> [String: String] {
+    public func effectiveKeyColors(overrides: [String: String]) -> [String: String] {
         guard syncKeyColors else { return overrides }
         var merged = overrides
         for key in AmbientStateKey.allCases {
@@ -282,27 +304,35 @@ struct AmbientLightingConfig: Codable, Equatable, Sendable {
     }
 }
 
-enum AmbientPreviewRequest: Equatable, Sendable {
+public enum AmbientPreviewRequest: Equatable, Sendable {
     case state(AmbientStateKey, id: UUID = UUID())
     case transitionDemo(id: UUID = UUID())
 }
 
-struct AmbientLiveSnapshot: Equatable, Sendable {
+public struct AmbientLiveSnapshot: Equatable, Sendable {
     /// Exact 201-LED RGB buffer (603 bytes) currently sent to the MADE90 top light bar,
     /// or nil when hardware ambient control is disabled, disconnected, or released to onboard lighting.
-    var rgb: [UInt8]?
-    var label: String
-    var hardwareActive: Bool
+    public var rgb: [UInt8]?
+    public var label: String
+    public var hardwareActive: Bool
 
-    static let inactive = AmbientLiveSnapshot(rgb: nil, label: "顶部氛围灯未启用", hardwareActive: false)
+    public init(rgb: [UInt8]?, label: String, hardwareActive: Bool) {
+        self.rgb = rgb
+        self.label = label
+        self.hardwareActive = hardwareActive
+    }
+
+    public static let inactive = AmbientLiveSnapshot(rgb: nil, label: "顶部氛围灯未启用", hardwareActive: false)
 }
 
 /// Separate ObservableObject so hardware frame mirroring only redraws
 /// the small ambient preview bar without triggering full-window SwiftUI redraws.
-@MainActor final class AmbientLiveState: ObservableObject {
-    @Published var snapshot: AmbientLiveSnapshot = .inactive
+@MainActor public final class AmbientLiveState: ObservableObject {
+    @Published public var snapshot: AmbientLiveSnapshot = .inactive
 
-    func update(_ next: AmbientLiveSnapshot) {
+    public init() {}
+
+    public func update(_ next: AmbientLiveSnapshot) {
         guard snapshot != next else { return }
         snapshot = next
     }

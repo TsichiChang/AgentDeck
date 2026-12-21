@@ -1,18 +1,18 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
-mkdir -p .build dist/AgentDeck.app/Contents/MacOS
-arch="$(uname -m)"
-xcrun swiftc -swift-version 5 -target "${arch}-apple-macosx14.0" -O -parse-as-library Sources/*.swift -o .build/AgentDeck
-cp .build/AgentDeck dist/AgentDeck.app/Contents/MacOS/AgentDeck
+mkdir -p dist/AgentDeck.app/Contents/MacOS
+swift build -c release --product AgentDeck
+bin_path="$(swift build -c release --show-bin-path)/AgentDeck"
+cp "$bin_path" dist/AgentDeck.app/Contents/MacOS/AgentDeck
 cp Info.plist dist/AgentDeck.app/Contents/Info.plist
 
 sign_identity="${AGENTDECK_CODESIGN_IDENTITY:-}"
 sign_label=""
 if [ -z "$sign_identity" ]; then
   # Prefer a real local Apple Development / Developer ID identity so macOS TCC
-  # (Accessibility / Input Monitoring / Notifications) persists across rebuilds
-  # instead of pinning to a volatile ad-hoc CDHash.
+  # (Accessibility / Notifications) persists across rebuilds instead of pinning
+  # to a volatile ad-hoc CDHash.
   identity_line="$(python3 - <<'PY'
 import os, re, subprocess
 

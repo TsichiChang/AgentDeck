@@ -1,4 +1,5 @@
 import CoreGraphics
+import Made90Lighting
 import SwiftUI
 
 /// Local software renderer that mirrors `Made90AmbientEngine` for smooth, real-time
@@ -497,13 +498,13 @@ struct LightingView: View {
         }
     }
 
-    // MARK: - 6-Key Status LEDs
+    // MARK: - Slot State Colors
 
     private var keypadColorsSection: some View {
         let effective = lighting.effectiveKeyColors(overrides: store.preferences.colors)
         return StudioSectionCard(
-            "数字区 6 键状态灯",
-            subtitle: "MADE90 Codex 专用协议（0xFF00 · A1–A6）各状态键灯配色",
+            "会话槽位状态配色",
+            subtitle: "控制台各会话状态指示灯配色（默认与顶部 201 颗光幕同步）",
             icon: "square.grid.3x2.fill",
             trailing: {
                 Button {
@@ -1137,7 +1138,7 @@ struct AmbientLightBarView: View {
 
     var body: some View {
         Group {
-            if let rgb = live.snapshot.rgb, rgb.count == Made90LightingPreview.ambientLampCount * 3 {
+            if let rgb = live.snapshot.rgb, rgb.count == Made90Geometry.ambientLampCount * 3 {
                 opticalBar(rgb: rgb, overlayLabel: nil)
             } else if !windowVisible, followSlot != -1, let fallbackHex {
                 opticalBar(rgb: Self.solidRGB(fallbackHex), overlayLabel: nil)
@@ -1289,7 +1290,8 @@ struct AmbientLightBarView: View {
     }
 
     private static func solidRGB(_ hex: String) -> [UInt8] {
-        Made90LightingPreview.solidAmbientRGB(hex: hex) ?? Made90LightingPreview.solidAmbientRGB(r: 0x51, g: 0x56, b: 0x5F)
+        (try? Made90AmbientFrame.solid(hex: hex).rgbBytes)
+            ?? Made90AmbientFrame.solid(Made90Color(r: 0x51, g: 0x56, b: 0x5F)).rgbBytes
     }
 
     private static let srgbColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
@@ -1334,7 +1336,7 @@ struct AmbientLightBarView: View {
     }
 
     private static func makeOpticalImage(rgb: [UInt8]) -> CGImage? {
-        guard rgb.count == Made90LightingPreview.ambientLampCount * 3 else { return nil }
+        guard rgb.count == Made90Geometry.ambientLampCount * 3 else { return nil }
         let cols = 68, rows = 3
         var data = Data(count: cols * rows * 4)
         data.withUnsafeMutableBytes { raw in

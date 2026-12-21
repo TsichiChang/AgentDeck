@@ -1,6 +1,7 @@
 import AppKit
-import SwiftUI
 import Carbon.HIToolbox
+import Made90Lighting
+import SwiftUI
 @preconcurrency import UserNotifications
 
 @MainActor final class Hotkeys {
@@ -27,11 +28,25 @@ import Carbon.HIToolbox
         let result = InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
             guard let event, let context else { return OSStatus(eventNotHandledErr) }
             var hotkeyID = EventHotKeyID()
-            let result = GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &hotkeyID)
+            let result = GetEventParameter(
+                event,
+                EventParamName(kEventParamDirectObject),
+                EventParamType(typeEventHotKeyID),
+                nil,
+                MemoryLayout<EventHotKeyID>.size,
+                nil,
+                &hotkeyID
+            )
             guard result == noErr, hotkeyID.signature == 0x4147444B else { return OSStatus(eventNotHandledErr) }
-            let owner = Unmanaged<Hotkeys>.fromOpaque(context).takeUnretainedValue()
+            let rawContext = UInt(bitPattern: context)
             let id = Int(hotkeyID.id)
-            DispatchQueue.main.async { owner.dispatch(id) }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let ptr = UnsafeMutableRawPointer(bitPattern: rawContext) else { return }
+                    let owner = Unmanaged<Hotkeys>.fromOpaque(ptr).takeUnretainedValue()
+                    owner.dispatch(id)
+                }
+            }
             return noErr
         }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &handler)
         guard result == noErr else { return "全局快捷键注册失败（\(result)）。" }
@@ -39,10 +54,19 @@ import Carbon.HIToolbox
         for (index, binding) in bindings.enumerated() {
             var ref: EventHotKeyRef?
             let id = EventHotKeyID(signature: 0x4147444B, id: UInt32(index + 1))
-            let status = RegisterEventHotKey(UInt32(binding.code), UInt32(controlKey | optionKey | cmdKey), id, GetApplicationEventTarget(), 0, &ref)
+            let status = RegisterEventHotKey(
+                UInt32(binding.code),
+                UInt32(controlKey | optionKey | cmdKey),
+                id,
+                GetApplicationEventTarget(),
+                0,
+                &ref
+            )
             if status == noErr, let ref { refs.append(ref) } else { failed.append(binding.name) }
         }
-        return failed.isEmpty ? "已注册 \(refs.count) 个全局快捷键。" : "已注册 \(refs.count)/\(bindings.count)；冲突或不可用：\(failed.joined(separator: ", "))。"
+        return failed.isEmpty
+            ? "已注册 \(refs.count) 个全局快捷键。"
+            : "已注册 \(refs.count)/\(bindings.count)；冲突或不可用：\(failed.joined(separator: ", "))。"
     }
     func unregister() {
         for ref in refs { UnregisterEventHotKey(ref) }; refs.removeAll()
@@ -59,10 +83,7 @@ import Carbon.HIToolbox
     private let permissions = DeckPermissionsMonitor()
     private let windowVisibility = DeckWindowVisibility(isVisible: false)
     private let hotkeys = Hotkeys()
-    private let hardware = Made90HIDController()
-    private let ambient = Made90AmbientController()
-    private var nativeKeyboardEnabled = false
-    private var nativeCommandsEnabled = false
+    private let ambient = Made90LightingAdapter()
     private var nativeAmbientEnabled = false
     private var hotkeysEnabled = false
     private var notificationsEnabled = false
@@ -73,7 +94,12 @@ import Carbon.HIToolbox
         NSApp.setActivationPolicy(.accessory)
         setupMainMenu()
         let defaultProject = defaultProjectPath()
-        store = DeckStore(client: T3Client.discover(), persistence: .standard(), defaultProject: defaultProject, desktop: MacT3DesktopController())
+        store = DeckStore(
+            client: T3Client.discover(),
+            persistence: .standard(),
+            defaultProject: defaultProject,
+            desktop: MacT3DesktopController()
+        )
         let hosting = NSHostingController(rootView: DeckView(
             store: store,
             ui: deckUI,
@@ -99,8 +125,7 @@ import Carbon.HIToolbox
             store: store,
             deckUI: deckUI,
             permissions: permissions,
-            onOpenLighting: { [weak self] in self?.showDashboard(tab: 2) },
-            onOpenSimulator: { [weak self] in self?.showDashboard(tab: 3) }
+            onOpenLighting: { [weak self] in self?.showDashboard(tab: 2) }
         )
 
         menuBar = MenuBarController(
@@ -146,7 +171,6 @@ import Carbon.HIToolbox
         store.didUpdate = { [weak self] in
             guard let self else { return }
             self.menuBar.updateStatusItem()
-            if self.nativeKeyboardEnabled { self.hardware.syncNow() }
             if self.nativeAmbientEnabled { self.ambient.syncNow() }
         }
         store.preferencesChanged = { [weak self] in
@@ -194,7 +218,7 @@ import Carbon.HIToolbox
         appItem.submenu = appMenu
         mainMenu.addItem(appItem)
 
-        // Edit Menu (enables standard Cmd+C/V/X/A/Z across all TextFields & TextEditors)
+        // Edit Menu
         let editItem = NSMenuItem()
         let editMenu = NSMenu(title: "编辑")
         editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
@@ -227,16 +251,18 @@ import Carbon.HIToolbox
         NSApp.mainMenu = mainMenu
         NSApp.windowsMenu = windowMenu
     }
+
     private func defaultProjectPath() -> String? {
         let args = CommandLine.arguments
-        if let index = args.firstIndex(of: "--project"), args.indices.contains(index+1) { return args[index+1] }
+        if let index = args.firstIndex(of: "--project"), args.indices.contains(index + 1) { return args[index + 1] }
         if let env = ProcessInfo.processInfo.environment["AGENTDECK_PROJECT"] { return env }
-        // The application repository may live outside any registered T3 project.
         return nil
     }
+
     private func isAnyUIVisible() -> Bool {
         windowVisibility.isVisible || menuBar.isPanelVisible || settingsWindow.isVisible
     }
+
     private func syncWindowVisibility() {
         guard let window else { return }
         let visible = window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible) && !NSApp.isHidden
@@ -246,6 +272,7 @@ import Carbon.HIToolbox
             ambient.syncNow()
         }
     }
+
     func windowDidChangeOcclusionState(_ notification: Notification) { syncWindowVisibility() }
     func windowWillClose(_ notification: Notification) { windowVisibility.update(false) }
     func windowDidMiniaturize(_ notification: Notification) { windowVisibility.update(false) }
@@ -253,32 +280,30 @@ import Carbon.HIToolbox
     func applicationDidHide(_ notification: Notification) { windowVisibility.update(false) }
     func applicationDidUnhide(_ notification: Notification) { syncWindowVisibility() }
     func applicationDidBecomeActive(_ notification: Notification) { permissions.refresh() }
+
     @objc private func openMainWindow() {
         showDashboard(tab: nil)
     }
+
     private func showDashboard(tab: Int? = nil) {
         if let tab { deckUI.tab = tab }
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         syncWindowVisibility()
     }
+
     @objc private func openSettingsMenuAction() {
         openSettings(pane: nil)
     }
+
     private func openSettings(pane: SettingsPane?) {
         settingsWindow.open(pane: pane)
     }
+
     @objc private func refresh() { store.input(.refresh) }
     @objc private func quit() { NSApp.terminate(nil) }
+
     private func updatePreferences(requestPermission: Bool = true) {
-        if store.preferences.nativeKeyboard != nativeKeyboardEnabled || store.preferences.nativeCommands != nativeCommandsEnabled {
-            nativeKeyboardEnabled = store.preferences.nativeKeyboard
-            nativeCommandsEnabled = store.preferences.nativeCommands
-            if nativeKeyboardEnabled { hardware.start(store: store, bindActions: nativeCommandsEnabled) }
-            else { hardware.stop() }
-        } else if nativeKeyboardEnabled {
-            hardware.syncNow()
-        }
         if store.preferences.nativeAmbient != nativeAmbientEnabled {
             nativeAmbientEnabled = store.preferences.nativeAmbient
             if nativeAmbientEnabled {
@@ -323,120 +348,78 @@ import Carbon.HIToolbox
             }
         }
     }
+
     private func notify(_ session: DeckSession) {
         guard notificationsEnabled, notificationAllowed else { return }
         let content = UNMutableNotificationContent()
         content.title = "AgentDeck · \(session.state.title)"
-        // Avoid leaking project or thread names in lock-screen previews.
         content.body = "一个 T3 会话状态已更新。打开 AgentDeck 查看。"
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+        UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+        )
     }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
-    func applicationWillTerminate(_ notification: Notification) { menuBar?.shutdown(); ambient.stopSynchronously(); hardware.stop(); store.stopPolling(); hotkeys.unregister() }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        menuBar?.shutdown()
+        ambient.stopSynchronously()
+        store.stopPolling()
+        hotkeys.unregister()
+    }
 }
 
-@main struct AgentDeckMain {
-    private static func replayPaths(in args: [String], at index: Int, fixtureArgument: String) -> (fixture: String, project: String) {
-        guard args.indices.contains(index + 1),
-              let projectIndex = args.firstIndex(of: "--project"), args.indices.contains(projectIndex + 1) else {
-            print("Usage: AgentDeck \(args[index]) <\(fixtureArgument)> --project <registered-project>")
-            exit(1)
-        }
-        return (args[index + 1], args[projectIndex + 1])
-    }
-
-    @MainActor private static func replayStore(project: String, preferencesPrefix: String) -> DeckStore {
-        let preferencesURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("\(preferencesPrefix)-\(UUID().uuidString).json")
-        return DeckStore(client: ReplayReadOnlyT3(base: T3Client.discover()),
-                         persistence: PreferenceStore(url: preferencesURL), defaultProject: project)
-    }
-
-    private static func printReplay(_ output: some Encodable) throws {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        FileHandle.standardOutput.write(try encoder.encode(output))
-        print()
-    }
-
-    @MainActor static func main() {
-        let args = CommandLine.arguments
-        if let index = args.firstIndex(of: "--replay-signals") {
-            let (fixture, project) = replayPaths(in: args, at: index, fixtureArgument: "fixture.json")
-            Task {
-                do {
-                    let trace = try DeckSignalTrace.decode(Data(contentsOf: URL(fileURLWithPath: fixture)))
-                    let store = replayStore(project: project, preferencesPrefix: "agentdeck-replay")
-                    await store.refresh()
-                    let steps = await DeckSignalReplay.run(trace, store: store)
-                    struct Output: Encodable {
-                        let format: String
-                        let hiveVerified = false // No native MADE90 device or proprietary protocol validation.
-                        let readOnly = true
-                        let sessionCount: Int
-                        let readErrors: [String]
-                        let steps: [DeckSignalReplay.Step]
-                    }
-                    try printReplay(Output(format: trace.sourceFormat, sessionCount: store.sessions.count, readErrors: store.errors, steps: steps))
-                    exit(store.errors.isEmpty ? 0 : 1)
-                } catch { print("Signal replay failed: \(error.localizedDescription)"); exit(1) }
-            }
-            RunLoop.main.run()
-        } else if let index = args.firstIndex(of: "--replay-codex-reports") {
-            let (fixture, project) = replayPaths(in: args, at: index, fixtureArgument: "scenario.json")
-            Task {
-                do {
-                    let scenario = try Made90CodexScenario.decode(Data(contentsOf: URL(fileURLWithPath: fixture)))
-                    let store = replayStore(project: project, preferencesPrefix: "agentdeck-wire-replay")
-                    await store.refresh()
-                    let steps = try await Made90CodexReplay.run(scenario, store: store)
-                    struct Output: Encodable {
-                        let format: String
-                        let synthetic = true
-                        let hiveVerified = false
-                        let hardwareVerified = false
-                        let readOnly = true
-                        let sessionCount: Int
-                        let readErrors: [String]
-                        let steps: [Made90CodexReplay.Step]
-                    }
-                    try printReplay(Output(format: scenario.format, sessionCount: store.sessions.count, readErrors: store.errors, steps: steps))
-                    exit(store.errors.isEmpty ? 0 : 1)
-                } catch { print("Codex report replay failed: \(error.localizedDescription)"); exit(1) }
-            }
-            RunLoop.main.run()
-        } else if args.contains("--made90-ambient-check") {
-            guard let options = Made90AmbientCheck.Options(arguments: Array(args.dropFirst())) else {
-                print("Usage: AgentDeck --made90-ambient-check [--seconds 1...20]"); exit(1)
-            }
+public enum AgentDeckRuntime {
+    @MainActor
+    public static func runMain(arguments: [String] = CommandLine.arguments) {
+        switch AgentDeckCLI.parseAction(arguments: arguments) {
+        case .ambientCheck(let options):
             Task { exit(await Made90AmbientCheck.run(options)) }
             RunLoop.main.run()
-        } else if args.contains("--made90-check") {
-            guard let options = Made90ArrivalCheck.Options(arguments: Array(args.dropFirst())) else {
-                print("Usage: AgentDeck --made90-check [--seconds 1...120] [--lights]"); exit(1)
+
+        case .made90Doctor:
+            do {
+                FileHandle.standardOutput.write(try AgentDeckDiagnostics.made90DoctorJSON())
+                print()
+            } catch {
+                print("MADE90 diagnostic failed: \(error.localizedDescription)")
+                exit(1)
             }
-            Task { exit(await Made90ArrivalCheck.run(options)) }
-            RunLoop.main.run()
-        } else if args.contains("--made90-doctor") {
-            do { FileHandle.standardOutput.write(try Made90HIDController.diagnostic()); print() }
-            catch { print("MADE90 diagnostic failed: \(error.localizedDescription)"); exit(1) }
-        } else if args.contains("--list-hid") {
-            do { FileHandle.standardOutput.write(try HIDInventory.json()); print() }
-            catch { print("HID inventory failed: \(error.localizedDescription)"); exit(1) }
-        } else if let index = args.firstIndex(of: "--probe"), args.indices.contains(index+1) {
-            let path = args[index+1]
+
+        case .listHID:
+            do {
+                FileHandle.standardOutput.write(try AgentDeckDiagnostics.listHIDJSON())
+                print()
+            } catch {
+                print("HID inventory failed: \(error.localizedDescription)")
+                exit(1)
+            }
+
+        case .probe(let path):
             Task {
                 do {
-                    let client = T3Client.discover(), rows = try await client.list(project: DeckProject(path: path))
+                    let client = T3Client.discover()
+                    let rows = try await client.list(project: DeckProject(path: path))
                     print("T3 live probe: \(rows.count) sessions")
                     let grouped = Dictionary(grouping: rows, by: \.status).mapValues(\.count)
                     print("States: \(grouped)")
-                    if let row = rows.first { let detail = try await client.detail(id: row.id); print("Detail (zero messages): status=\(detail.status), pendingRequests=\(detail.pendingRequestCount ?? 0)") }
+                    if let row = rows.first {
+                        let detail = try await client.detail(id: row.id)
+                        print("Detail (zero messages): status=\(detail.status), pendingRequests=\(detail.pendingRequestCount ?? 0)")
+                    }
                     exit(0)
-                } catch { print("Probe failed: \(error.localizedDescription)"); exit(1) }
+                } catch {
+                    print("Probe failed: \(error.localizedDescription)")
+                    exit(1)
+                }
             }
             RunLoop.main.run()
-        } else {
+
+        case .invalidUsage(let usage):
+            print(usage)
+            exit(1)
+
+        case .launchApp:
             let app = NSApplication.shared
             let delegate = DeckAppDelegate()
             app.delegate = delegate
