@@ -35,7 +35,6 @@ struct DashboardView: View {
 
     private let sessionColumns = Array(repeating: GridItem(.flexible(), spacing: 11), count: 3)
     private let commandColumns = Array(repeating: GridItem(.flexible(), spacing: 9), count: 4)
-    private let commandHotkeyLetters = ["Q", "W", "E", "R", "T", "Y", "U"]
 
     var body: some View {
         HStack(spacing: 0) {
@@ -279,9 +278,11 @@ struct DashboardView: View {
                     ForEach(projectedItems) { item in
                         let selected = item.id == store.selectedID
                         let isFavorite = store.preferences.favorites.contains(item.id)
+                        let anchorBadges = store.anchors(matching: item.session)
 
                         SessionDeckCard(
                             item: item,
+                            anchorLabels: anchorBadges.map(\.label),
                             selected: selected,
                             isFavorite: isFavorite,
                             onSelect: {
@@ -347,7 +348,7 @@ struct DashboardView: View {
                 ForEach(Array(store.preferences.commands.enumerated()), id: \.element.id) { index, command in
                     CommandMacroPad(
                         index: index,
-                        hotkeyLetter: commandHotkeyLetters.indices.contains(index) ? commandHotkeyLetters[index] : nil,
+                        hotkeyDisplay: store.preferences.hotkeyBindings.t3Commands[command.id]?.displayString,
                         showHotkey: store.preferences.globalHotkeys,
                         title: command.title,
                         promptPreview: command.prompt,
@@ -511,7 +512,7 @@ struct DashboardView: View {
         }()
 
         return VStack(alignment: .leading, spacing: 11) {
-            // Status + Slot + Pin
+            // Status + Harness + Constant Anchor Badges + Pin
             HStack(spacing: 8) {
                 QuietStatusLabel(title: signal.detailLabel, dotColor: signal.dotColor, textColor: signal.textColor)
                     .padding(.horizontal, 8.5)
@@ -520,6 +521,19 @@ struct DashboardView: View {
                     .overlay(Capsule().strokeBorder(DeckPalette.border, lineWidth: 0.8))
 
                 KeycapBadge(text: session.harness.shortLabel, fontSize: 10)
+
+                ForEach(store.anchors(matching: session)) { anchor in
+                    HStack(spacing: 3) {
+                        Image(systemName: "pin.square.fill")
+                            .font(.system(size: 8.5))
+                        Text(anchor.label)
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(DeckPalette.accent)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2.5)
+                    .background(DeckPalette.accentSoft, in: Capsule())
+                }
 
                 Spacer()
 
@@ -840,6 +854,7 @@ struct DashboardView: View {
 private struct SessionDeckCard: View {
     @Environment(\.colorScheme) private var scheme
     let item: DeckSurfaceSessionItem
+    var anchorLabels: [String] = []
     let selected: Bool
     let isFavorite: Bool
     let onSelect: () -> Void
@@ -885,6 +900,16 @@ private struct SessionDeckCard: View {
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1.5)
                             .background(DeckPalette.surfaceRecessed, in: Capsule())
+                    }
+
+                    if let firstAnchor = anchorLabels.first {
+                        Text(anchorLabels.count > 1 ? "\(firstAnchor) +\(anchorLabels.count - 1)" : firstAnchor)
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(DeckPalette.accent)
+                            .lineLimit(1)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1.5)
+                            .background(DeckPalette.accentSoft, in: Capsule())
                     }
 
                     if let rel = DeckTimeFormatter.shortRelative(session.updatedAt) {
@@ -1018,7 +1043,7 @@ private struct SessionDeckCard: View {
 private struct CommandMacroPad: View {
     @Environment(\.colorScheme) private var scheme
     let index: Int
-    let hotkeyLetter: String?
+    let hotkeyDisplay: String?
     let showHotkey: Bool
     let title: String
     let promptPreview: String
@@ -1033,8 +1058,8 @@ private struct CommandMacroPad: View {
                     KeycapBadge(text: "C\(index + 1)", fontSize: 10)
                     Spacer()
                     if isHovered && !disabled {
-                        if showHotkey, let letter = hotkeyLetter {
-                            Text("⌃⌥⌘\(letter)")
+                        if showHotkey, let hotkeyDisplay {
+                            Text(hotkeyDisplay)
                                 .font(.system(size: 9, weight: .medium, design: .monospaced))
                                 .foregroundStyle(DeckPalette.textSecondary)
                         } else {

@@ -73,7 +73,11 @@ struct DeckView: View {
 
     private var missingPermissionCount: Int {
         DeckPermissionRequirement
-            .evaluate(snapshot: permissions.snapshot, preferences: store.preferences)
+            .evaluate(
+                snapshot: permissions.snapshot,
+                preferences: store.preferences,
+                t3DetectedAvailable: store.t3Availability.isAvailable
+            )
             .filter(\.needsAttention)
             .count
     }
@@ -602,7 +606,7 @@ struct ConfirmationSheet: View {
                     Text(isNewSession ? "确认新建 T3 会话" : "确认发送指令到 T3")
                         .font(.system(size: 15.5, weight: .bold))
                         .foregroundStyle(DeckPalette.textPrimary)
-                    Text("目标已锁定，不会随槽位切换变化")
+                    Text("目标已锁定，不会随焦点切换变化")
                         .font(.system(size: 11.5))
                         .foregroundStyle(DeckPalette.textSecondary)
                 }

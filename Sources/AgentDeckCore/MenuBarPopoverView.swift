@@ -184,6 +184,7 @@ struct MenuBarPopoverView: View {
     @AppStorage("agentdeck.appearance") private var appearanceRaw = DeckAppearance.system.rawValue
 
     let onOpenDashboard: () -> Void
+    var onOpenQuickSwitcher: () -> Void = {}
     let onInspectSession: (DeckSession) -> Void
     let onPrepareCommand: (DeckSession, String) -> Void
     let onOpenSettings: (SettingsPane) -> Void
@@ -197,7 +198,11 @@ struct MenuBarPopoverView: View {
 
     private var missingPermissions: [DeckPermissionRequirement] {
         DeckPermissionRequirement
-            .evaluate(snapshot: permissions.snapshot, preferences: store.preferences)
+            .evaluate(
+                snapshot: permissions.snapshot,
+                preferences: store.preferences,
+                t3DetectedAvailable: store.t3Availability.isAvailable
+            )
             .filter(\.needsAttention)
     }
 
@@ -362,6 +367,13 @@ struct MenuBarPopoverView: View {
             Spacer(minLength: 4)
 
             HStack(spacing: 4) {
+                popoverIconButton(
+                    icon: "magnifyingglass",
+                    help: "呼出速切浮窗（Quick Switcher）"
+                ) {
+                    onOpenQuickSwitcher()
+                }
+
                 popoverIconButton(
                     icon: interaction.isPinned ? "pin.fill" : "pin",
                     active: interaction.isPinned,
@@ -734,10 +746,12 @@ struct MenuBarPopoverView: View {
         let canSend = store.canSendHostAction(to: session)
         let isExpanded = canSend && interaction.quickCommandSessionID == session.id
         let isPinnedFav = store.preferences.favorites.contains(session.id)
+        let anchorLabels = store.anchors(matching: session).map(\.label)
 
         return VStack(spacing: 0) {
             PopoverSessionRow(
                 item: item,
+                anchorLabels: anchorLabels,
                 emphasized: emphasized,
                 focused: isFocused,
                 drawerOpen: isExpanded,
@@ -757,7 +771,14 @@ struct MenuBarPopoverView: View {
                     }
                 },
                 onInspect: { onInspectSession(session) },
-                onToggleFavorite: { store.toggleFavorite(session) }
+                onToggleFavorite: { store.toggleFavorite(session) },
+                onPinSessionAnchor: {
+                    let anchor = DeckAnchor(
+                        label: session.title,
+                        target: .session(sessionId: session.id, titleHint: session.title)
+                    )
+                    _ = store.edit(.upsertAnchor(anchor))
+                }
             )
 
             if isExpanded {
@@ -1128,6 +1149,7 @@ struct MenuBarPopoverView: View {
 private struct PopoverSessionRow: View {
     @Environment(\.colorScheme) private var scheme
     let item: DeckSurfaceSessionItem
+    var anchorLabels: [String] = []
     let emphasized: Bool
     let focused: Bool
     let drawerOpen: Bool
@@ -1137,6 +1159,7 @@ private struct PopoverSessionRow: View {
     let onToggleQuickCommands: () -> Void
     let onInspect: () -> Void
     let onToggleFavorite: () -> Void
+    var onPinSessionAnchor: () -> Void = {}
 
     @State private var hovered = false
     @State private var cmdHovered = false
@@ -1184,6 +1207,14 @@ private struct PopoverSessionRow: View {
                                 .font(.system(size: 12, weight: .regular))
                                 .foregroundStyle(DeckPalette.textPrimary.opacity(0.92))
                                 .lineLimit(1)
+                            if let firstAnchor = anchorLabels.first {
+                                Text(firstAnchor)
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(DeckPalette.accent)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(DeckPalette.accentSoft, in: Capsule())
+                            }
                             Text("· \(item.workspaceName)")
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(DeckPalette.textTertiary)
@@ -1217,6 +1248,14 @@ private struct PopoverSessionRow: View {
                                     .font(.system(size: 12, weight: emphasized ? .semibold : .medium))
                                     .foregroundStyle(DeckPalette.textPrimary)
                                     .lineLimit(1)
+                                if let firstAnchor = anchorLabels.first {
+                                    Text(firstAnchor)
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(DeckPalette.accent)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(DeckPalette.accentSoft, in: Capsule())
+                                }
                                 if isFavorite {
                                     Image(systemName: "pin.fill")
                                         .font(.system(size: 8))
@@ -1315,6 +1354,7 @@ private struct PopoverSessionRow: View {
             Button("在主控制台查看", action: onInspect)
             Divider()
             Button(isFavorite ? "取消固定收藏" : "固定到收藏", action: onToggleFavorite)
+            Button("钉住此会话为空间锚点（Anchor）", action: onPinSessionAnchor)
             Button("拷贝会话标题") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(session.title, forType: .string)

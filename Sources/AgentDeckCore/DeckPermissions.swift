@@ -27,7 +27,7 @@ public enum DeckPermissionKind: String, CaseIterable, Identifiable, Sendable {
     public var scopeSummary: String {
         switch self {
         case .accessibility:
-            "未绑定槽位自动切到 T3 并触发 ⌘1–6 快捷键。"
+            "启用 T3 集成且绑定了 T3 ⌘1–9 侧边栏全局快切时需要。"
         case .notifications:
             "任务完成、等待审批或失败时推送隐私安全通知横幅。"
         }
@@ -128,15 +128,19 @@ public struct DeckPermissionRequirement: Equatable, Sendable {
         }
     }
 
-    public static func evaluate(snapshot: DeckPermissionSnapshot, preferences: DeckPreferences) -> [DeckPermissionRequirement] {
-        let t3Active = preferences.t3IntegrationEnabled != false
-        let hasUnboundSlot = t3Active && preferences.indexedSlotProjects.count < 6
+    public static func evaluate(
+        snapshot: DeckPermissionSnapshot,
+        preferences: DeckPreferences,
+        t3DetectedAvailable: Bool = true
+    ) -> [DeckPermissionRequirement] {
+        let t3Active = preferences.isT3Enabled(detectedAvailable: t3DetectedAvailable)
+        let needsSyntheticT3Shortcut = t3Active && preferences.hotkeyBindings.hasAnyT3SidebarShortcut
         return [
             DeckPermissionRequirement(
                 kind: .accessibility,
                 status: snapshot.accessibility,
-                neededByCurrentConfig: hasUnboundSlot,
-                reasonBadge: hasUnboundSlot ? "未绑定槽位需要" : "可选"
+                neededByCurrentConfig: needsSyntheticT3Shortcut,
+                reasonBadge: needsSyntheticT3Shortcut ? "T3 ⌘1–9 快切需要" : "按需可选"
             ),
             DeckPermissionRequirement(
                 kind: .notifications,

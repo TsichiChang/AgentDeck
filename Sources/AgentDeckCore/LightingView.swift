@@ -591,7 +591,7 @@ struct LightingView: View {
     private var keypadColorsSection: some View {
         let effective = lighting.effectiveKeyColors(overrides: store.preferences.colors)
         return StudioSectionCard(
-            "会话槽位状态配色",
+            "会话与指示键状态配色",
             subtitle: "控制台各会话状态指示灯配色（默认与顶部 201 颗光幕同步）",
             icon: "square.grid.3x2.fill",
             trailing: {

@@ -460,7 +460,7 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
 }
 
 public enum DeckInput: Equatable, Sendable {
-    case slot(Int), command(Int), refresh
+    case command(Int), refresh
 }
 
 public struct ActionIntent: Identifiable, Sendable {

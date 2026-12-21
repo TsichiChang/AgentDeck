@@ -1,4 +1,6 @@
 import AppKit
+import Carbon.HIToolbox
+import Made90Lighting
 import SwiftUI
 
 // MARK: - Commands Studio (C1–C7)
@@ -7,7 +9,6 @@ struct CommandsView: View {
     @Environment(\.colorScheme) private var scheme
     @ObservedObject var store: DeckStore
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 14), count: 2)
-    private let hotkeyLetters = ["Q", "W", "E", "R", "T", "Y", "U"]
 
     var body: some View {
         ScrollView {
@@ -57,7 +58,7 @@ struct CommandsView: View {
                         CommandEditorCard(
                             index: index,
                             command: command,
-                            hotkeyLetter: hotkeyLetters.indices.contains(index) ? hotkeyLetters[index] : nil,
+                            hotkeyDisplay: store.preferences.hotkeyBindings.t3Commands[command.id]?.displayString,
                             canDraft: canDraft,
                             onSaveTitle: { value in
                                 guard store.preferences.commands.contains(where: { $0.id == command.id }) else { return }
@@ -90,7 +91,7 @@ struct CommandsView: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 guideBullet(icon: "hand.tap", text: "控制台底部宏键区与菜单栏指令抽屉")
-                guideBullet(icon: "command", text: "全局快捷键 ⌃⌥⌘ + Q–U 随时呼出草稿")
+                guideBullet(icon: "command", text: "可在「设置 → 快捷键与通知」按需录制自定义全局快捷键")
                 guideBullet(icon: "checkmark.shield", text: "所有方式均只准备草稿，需确认后发送")
             }
 
@@ -129,7 +130,7 @@ private struct CommandEditorCard: View {
     @Environment(\.colorScheme) private var scheme
     let index: Int
     let command: DeckCommand
-    let hotkeyLetter: String?
+    let hotkeyDisplay: String?
     let canDraft: Bool
     let onSaveTitle: (String) -> Void
     let onSavePrompt: (String) -> Void
@@ -142,7 +143,7 @@ private struct CommandEditorCard: View {
     init(
         index: Int,
         command: DeckCommand,
-        hotkeyLetter: String?,
+        hotkeyDisplay: String?,
         canDraft: Bool,
         onSaveTitle: @escaping (String) -> Void,
         onSavePrompt: @escaping (String) -> Void,
@@ -150,7 +151,7 @@ private struct CommandEditorCard: View {
     ) {
         self.index = index
         self.command = command
-        self.hotkeyLetter = hotkeyLetter
+        self.hotkeyDisplay = hotkeyDisplay
         self.canDraft = canDraft
         self.onSaveTitle = onSaveTitle
         self.onSavePrompt = onSavePrompt
@@ -163,8 +164,8 @@ private struct CommandEditorCard: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 7) {
                 KeycapBadge(text: "C\(index + 1)", highlighted: false, fontSize: 11)
-                if let hotkeyLetter {
-                    Text("⌃⌥⌘\(hotkeyLetter)")
+                if let hotkeyDisplay {
+                    Text(hotkeyDisplay)
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
                         .foregroundStyle(DeckPalette.textSecondary)
                         .padding(.horizontal, 6.5)
@@ -277,6 +278,7 @@ struct SettingsWindowView: View {
     @ObservedObject var store: DeckStore
     @ObservedObject var ui: DeckViewState
     @ObservedObject var permissions: DeckPermissionsMonitor
+    @ObservedObject var hotkeyCenter: HotkeyCenter
     @ObservedObject var navigation: SettingsNavigationState
     @ObservedObject var loginManager: LaunchAtLoginManager
     @ObservedObject var harnessOnboarding: HarnessOnboardingController
@@ -286,11 +288,16 @@ struct SettingsWindowView: View {
     @State private var hoveredPane: SettingsPane?
     @State private var pendingDeleteProfile: DeckProfile?
     @State private var confirmResetBindings = false
+    @State private var confirmClearHotkeys = false
     @State private var confirmResetTCC = false
     @State private var showManualProjectInput = false
     @State private var troubleshootingExpandedOverride: Bool? = nil
     @State private var expandedPreviewPaths: Set<String> = []
+    @State private var newAnchorLabel: String = ""
+    @State private var newAnchorPath: String = ""
+    @State private var newAnchorHost: DeckHostKind = .t3
 
+    var openQuickSwitcher: () -> Void = {}
     let openLighting: () -> Void
 
     private var appearance: DeckAppearance {
@@ -307,7 +314,11 @@ struct SettingsWindowView: View {
     }
 
     private var permissionRequirements: [DeckPermissionRequirement] {
-        DeckPermissionRequirement.evaluate(snapshot: permissions.snapshot, preferences: store.preferences)
+        DeckPermissionRequirement.evaluate(
+            snapshot: permissions.snapshot,
+            preferences: store.preferences,
+            t3DetectedAvailable: store.t3Availability.isAvailable
+        )
     }
 
     private var missingPermissionCount: Int {
@@ -362,15 +373,27 @@ struct SettingsWindowView: View {
         } message: { profile in
             Text("确定要删除配置档「\(profile.name)」吗？此操作无法撤销。")
         }
-        .alert("重置全部槽位绑定", isPresented: $confirmResetBindings) {
+        .alert("清空全部空间锚点", isPresented: $confirmResetBindings) {
             Button("取消", role: .cancel) {}
-            Button("全部重置", role: .destructive) {
-                if store.edit(.clearSlotBindings) {
-                    navigation.showNotice("已重置全部 A1–A6 槽位为默认 ⌘1–6")
+            Button("全部清空", role: .destructive) {
+                if store.edit(.clearAnchors) {
+                    hotkeyCenter.sync()
+                    navigation.showNotice("已清空全部空间锚点（Anchor）")
                 }
             }
         } message: {
-            Text("所有已固定绑定的槽位将恢复为默认触发 T3 快捷键 ⌘1–6。")
+            Text("将移除所有已配置的工作区与钉住会话空间锚点（Anchor）。")
+        }
+        .alert("解除全部全局快捷键", isPresented: $confirmClearHotkeys) {
+            Button("取消", role: .cancel) {}
+            Button("全部解除", role: .destructive) {
+                if store.edit(.clearAllHotkeys) {
+                    hotkeyCenter.sync()
+                    navigation.showNotice("已解除全部全局快捷键绑定")
+                }
+            }
+        } message: {
+            Text("所有已录制的 Attention Queue、速切浮窗、空间锚点与 T3 全局快捷键将被清除。")
         }
         .alert("清理旧版本授权缓存", isPresented: $confirmResetTCC) {
             Button("取消", role: .cancel) {}
@@ -1715,131 +1738,318 @@ struct SettingsWindowView: View {
                     .strokeBorder(highlightGlow(["watch-all-t3", "manual-projects"]), lineWidth: 2)
             )
 
-            StudioSectionCard(
-                "槽位 A1–A6 绑定",
-                subtitle: "未绑定时触发 T3 ⌘1–6；绑定后直达该工程最新会话。",
-                icon: "square.grid.3x2.fill",
-                trailing: {
-                    if !store.preferences.slotProjects.isEmpty {
-                        Button("重置全部") {
+            anchorStudioSection
+        }
+    }
+
+    private var emptyWorkspaceHostChoices: [DeckHostKind] {
+        var list: [DeckHostKind] = []
+        if store.isT3Enabled { list.append(.t3) }
+        list.append(contentsOf: [.codexDesktop, .vscode, .cursor, .zed])
+        return list
+    }
+
+    private var anchorStudioSection: some View {
+        StudioSectionCard(
+            "空间锚点（Anchor）",
+            subtitle: "配置 0…N 个恒定不漂移的工作区或钉住会话捷径：有活跃会话时静默跳至最需关注的一项；空工作区免确认直达公开 CLI 新建界面。",
+            icon: "pin.square.fill",
+            trailing: {
+                HStack(spacing: 6) {
+                    if !store.sessions.isEmpty {
+                        Menu {
+                            ForEach(store.sessions) { session in
+                                Button {
+                                    let anchor = DeckAnchor(
+                                        label: session.title,
+                                        target: .session(sessionId: session.id, titleHint: session.title)
+                                    )
+                                    if store.edit(.upsertAnchor(anchor)) {
+                                        navigation.showNotice("已钉住会话「\(session.title)」为 Anchor")
+                                    }
+                                } label: {
+                                    Text("\(session.harness.shortLabel) · \(session.title)")
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "pin.fill")
+                                    .font(.system(size: 10))
+                                Text("钉住活跃会话…")
+                            }
+                        }
+                        .menuStyle(.button)
+                        .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                    }
+
+                    if !store.preferences.anchors.isEmpty {
+                        Button("清空全部") {
                             confirmResetBindings = true
                         }
                         .buttonStyle(DeckSecondaryButtonStyle(compact: true))
                     }
                 }
-            ) {
-                VStack(alignment: .leading, spacing: 11) {
-                    StudioToggleRow(
-                        title: "与 T3 活跃列表实时同步顺序",
-                        isOn: Binding(
-                            get: { store.preferences.liveSlotOrder },
-                            set: { value in store.edit(.liveSlotOrder(value)) }
-                        )
-                    )
+            }
+        ) {
+            VStack(alignment: .leading, spacing: 12) {
+                // Quick Add Workspace Anchor Bar
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        TextField("锚点名称（留空取目录名）", text: $newAnchorLabel)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12))
+                            .frame(width: 150)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6.5)
+                            .background(DeckPalette.inputWell, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(DeckPalette.borderStrong, lineWidth: 0.9))
 
-                    StudioDivider()
+                        TextField("工作区目录路径…", text: $newAnchorPath)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6.5)
+                            .background(DeckPalette.inputWell, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(DeckPalette.borderStrong, lineWidth: 0.9))
 
-                    LazyVGrid(columns: slotGridColumns, spacing: 10) {
-                        ForEach(0..<6, id: \.self) { index in
-                            let bound = store.preferences.slotProject(at: index)
-                            let occupant = bound.flatMap { proj in
-                                store.sessions.first { $0.project.id == proj.id }
-                            } ?? (store.visible.indices.contains(index) ? store.visible[index] : nil)
-                            let lightHex = occupant.map { store.surfaceSnapshot.colorHex(for: $0.state) } ?? DeckColorHex.emptyStateColor
-                            slotBinderTile(index, occupant: occupant, lightHex: lightHex)
+                        if !store.allProjects.isEmpty {
+                            Menu {
+                                ForEach(store.allProjects) { proj in
+                                    Button("\(proj.name) (\(proj.path))") {
+                                        newAnchorPath = proj.path
+                                        if newAnchorLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                            newAnchorLabel = proj.name
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "folder")
+                                    .font(.system(size: 11.5))
+                            }
+                            .menuStyle(.button)
+                            .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                            .help("从已知项目选择")
                         }
-                    }
-                }
-            }
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(highlightGlow(["live-slot-order", "slot-bindings"]), lineWidth: 2)
-            )
-        }
-    }
 
-    private func slotBinderTile(_ index: Int, occupant: DeckSession?, lightHex: String) -> some View {
-        let bound = store.preferences.slotProject(at: index)
-        return VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                KeycapBadge(text: "A\(index + 1)", highlighted: bound != nil, fontSize: 10)
-                Spacer()
-                Text(bound != nil ? "固定工程" : "默认 ⌘\(index + 1)")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(bound != nil ? DeckPalette.accent : DeckPalette.textTertiary)
-            }
-
-            Menu {
-                Button {
-                    store.bindSlot(index, to: nil)
-                } label: {
-                    HStack {
-                        Text("跟随 T3 快捷键 ⌘\(index + 1)")
-                        if bound == nil { Image(systemName: "checkmark") }
-                    }
-                }
-                if !store.allProjects.isEmpty {
-                    Divider()
-                    ForEach(store.allProjects) { project in
-                        Button {
-                            store.bindSlot(index, to: project)
-                        } label: {
-                            HStack {
-                                Text(project.name)
-                                if bound?.path == project.path { Image(systemName: "checkmark") }
+                        Button("浏览…") {
+                            let panel = NSOpenPanel()
+                            panel.canChooseFiles = false
+                            panel.canChooseDirectories = true
+                            panel.allowsMultipleSelection = false
+                            if panel.runModal() == .OK, let url = panel.url {
+                                newAnchorPath = url.path
+                                if newAnchorLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    newAnchorLabel = url.lastPathComponent
+                                }
                             }
                         }
+                        .buttonStyle(DeckSecondaryButtonStyle(compact: true))
                     }
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    if bound != nil {
-                        Image(systemName: "folder.fill")
-                            .font(.system(size: 10))
-                            .foregroundStyle(DeckPalette.accent)
-                    }
-                    Text(bound?.name ?? "自动匹配")
-                        .font(.system(size: 11.5, weight: bound != nil ? .semibold : .medium))
-                        .foregroundStyle(bound != nil ? DeckPalette.textPrimary : DeckPalette.textSecondary)
-                        .lineLimit(1)
-                    Spacer(minLength: 2)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundStyle(DeckPalette.textTertiary)
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
-                .background(DeckPalette.surface, in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 7.5, style: .continuous).strokeBorder(DeckPalette.borderStrong, lineWidth: 0.8))
-            }
-            .menuStyle(.button)
-            .buttonStyle(.plain)
-            .menuIndicator(.hidden)
 
-            if let occupant {
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(Color(deckHex: lightHex))
-                        .frame(width: 5, height: 5)
-                    Text(occupant.title)
-                        .font(.system(size: 10))
-                        .foregroundStyle(DeckPalette.textTertiary)
-                        .lineLimit(1)
+                    HStack(spacing: 8) {
+                        Text("空工作区打开方式：")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(DeckPalette.textSecondary)
+
+                        Menu {
+                            ForEach(emptyWorkspaceHostChoices) { hostKind in
+                                Button {
+                                    newAnchorHost = hostKind
+                                } label: {
+                                    HStack {
+                                        Text(hostKind.displayName)
+                                        if effectiveNewAnchorHost == hostKind { Image(systemName: "checkmark") }
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(effectiveNewAnchorHost.displayName)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(DeckPalette.surface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(DeckPalette.borderStrong, lineWidth: 0.8))
+                        }
+                        .menuStyle(.button)
+                        .buttonStyle(.plain)
+                        .menuIndicator(.hidden)
+
+                        Spacer()
+
+                        Button {
+                            let trimmedPath = newAnchorPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !trimmedPath.isEmpty else { return }
+                            let anchor = DeckAnchor(
+                                label: newAnchorLabel,
+                                target: .workspace(path: trimmedPath, preferredHost: effectiveNewAnchorHost)
+                            )
+                            if store.edit(.upsertAnchor(anchor)) {
+                                newAnchorLabel = ""
+                                newAnchorPath = ""
+                                navigation.showNotice("已添加工作区 Anchor「\(anchor.label)」")
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 10.5, weight: .bold))
+                                Text("添加工作区 Anchor")
+                            }
+                        }
+                        .buttonStyle(DeckProminentButtonStyle(compact: true))
+                        .disabled(newAnchorPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
                 }
-            } else {
-                Text("当前空闲")
-                    .font(.system(size: 10))
-                    .foregroundStyle(DeckPalette.textTertiary.opacity(0.7))
+                .padding(11)
+                .background(DeckPalette.surfaceRecessed.opacity(0.55), in: RoundedRectangle(cornerRadius: 10.5, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10.5, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.8))
+
+                if store.preferences.anchors.isEmpty {
+                    Text("当前尚未配置空间锚点（0 个）。你可以按需添加任意数量的工作区或会话 Anchor，并在右侧直接录制快捷键（支持 F13–F20 单键）及 MADE90 97 键物理指示灯。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(DeckPalette.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    VStack(spacing: 9) {
+                        ForEach(store.preferences.anchors) { anchor in
+                            anchorEditorRow(anchor)
+                        }
+                    }
+                }
             }
         }
-        .padding(10)
-        .background(
-            RoundedRectangle(cornerRadius: 10.5, style: .continuous)
-                .fill(bound != nil ? DeckPalette.surfaceElevated : DeckPalette.surfaceRecessed.opacity(0.62))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(highlightGlow(["anchors"]), lineWidth: 2)
         )
+    }
+
+    private var effectiveNewAnchorHost: DeckHostKind {
+        if !store.isT3Enabled && newAnchorHost == .t3 {
+            return .codexDesktop
+        }
+        return newAnchorHost
+    }
+
+    private func anchorEditorRow(_ anchor: DeckAnchor) -> some View {
+        let primary = store.primarySession(for: anchor)
+        let dotHex = primary.map { store.surfaceSnapshot.colorHex(for: $0.state) } ?? DeckColorHex.emptyStateColor
+        let issue = hotkeyCenter.issuesByTarget[.anchor(anchor.id)]
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 9) {
+                Circle()
+                    .fill(Color(deckHex: dotHex))
+                    .frame(width: 7.5, height: 7.5)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(anchor.label)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(DeckPalette.textPrimary)
+
+                        if let primary {
+                            Text("活跃：\(primary.title)（\(primary.state.title)）")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(DeckPalette.textSecondary)
+                                .lineLimit(1)
+                        } else {
+                            Text("当前无活跃会话")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(DeckPalette.textTertiary)
+                        }
+                    }
+
+                    Text(anchor.targetSummary)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(DeckPalette.textTertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                Spacer(minLength: 8)
+
+                if case .workspace(let path, let currentHost) = anchor.target {
+                    Menu {
+                        ForEach(emptyWorkspaceHostChoices) { hostKind in
+                            Button {
+                                var updated = anchor
+                                updated.target = .workspace(path: path, preferredHost: hostKind)
+                                _ = store.edit(.upsertAnchor(updated))
+                            } label: {
+                                HStack {
+                                    Text("空闲打开：\(hostKind.displayName)")
+                                    if currentHost == hostKind { Image(systemName: "checkmark") }
+                                }
+                            }
+                        }
+                    } label: {
+                        Text(currentHost.shortLabel)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(DeckPalette.textSecondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(DeckPalette.surface, in: RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 6.5, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.8))
+                    }
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
+                    .menuIndicator(.hidden)
+                    .help("目标工作区无活跃会话时的免确认启动宿主")
+                }
+
+                Made90PhysicalKeyPicker(
+                    explicitKey: anchor.made90IndicatorKey,
+                    inferredKey: anchor.shortcut?.inferredMade90Key,
+                    onSelect: { selectedKey in
+                        var updated = anchor
+                        updated.made90IndicatorKey = selectedKey
+                        _ = store.edit(.upsertAnchor(updated))
+                    }
+                )
+
+                ShortcutRecorderButton(
+                    target: .anchor(anchor.id),
+                    hotkeyCenter: hotkeyCenter,
+                    onNotice: { navigation.showNotice($0) }
+                )
+
+                Button {
+                    store.triggerAnchor(id: anchor.id)
+                } label: {
+                    Image(systemName: "arrow.up.right")
+                        .font(.system(size: 10.5, weight: .semibold))
+                }
+                .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                .help("立即测试触发该 Anchor")
+
+                Button {
+                    if store.edit(.removeAnchor(anchor.id)) {
+                        hotkeyCenter.sync()
+                        navigation.showNotice("已移除 Anchor「\(anchor.label)」")
+                    }
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(DeckSecondaryButtonStyle(compact: true, destructive: true))
+                .help("移除 Anchor")
+            }
+
+            if let issue {
+                Text(issue.message)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(DeckPalette.signalRed)
+            }
+        }
+        .padding(11)
+        .background(DeckPalette.surfaceRecessed.opacity(0.65), in: RoundedRectangle(cornerRadius: 10.5, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 10.5, style: .continuous)
-                .strokeBorder(bound != nil ? DeckPalette.accent.opacity(0.65) : DeckPalette.border, lineWidth: bound != nil ? 1.25 : 0.8)
+                .strokeBorder(issue != nil ? DeckPalette.signalRed.opacity(0.65) : DeckPalette.border, lineWidth: issue != nil ? 1.1 : 0.8)
         )
     }
 
@@ -2015,34 +2225,115 @@ struct SettingsWindowView: View {
             }
 
             StudioSectionCard(
-                "全局快捷键",
-                icon: "command.square.fill"
+                "自由录制全局快捷键",
+                subtitle: "默认零预占固定组合键。支持录制修饰组合键（如 ⌥Space）或单键触发；MADE90 用户推荐在 MelGeek HIVE 普通模式将专属键改键为 F13–F20 单键（无需开启 Codex 模式，无需输入监控权限）。",
+                icon: "command.square.fill",
+                trailing: {
+                    if !hotkeyCenter.allConfiguredBindings(includingDisabledT3: true).isEmpty {
+                        Button("解除全部") {
+                            confirmClearHotkeys = true
+                        }
+                        .buttonStyle(DeckSecondaryButtonStyle(compact: true, destructive: true))
+                    }
+                }
             ) {
                 VStack(alignment: .leading, spacing: 11) {
                     StudioToggleRow(
-                        title: "启用系统级快捷键（⌃⌥⌘）",
-                        subtitle: store.hotkeyMessage ?? "在任意全屏应用下切换槽位、呼出草稿或控制台",
+                        title: "启用自定义全局快捷键",
+                        subtitle: store.hotkeyMessage ?? "录制任意快捷键后自动生效；关闭可临时暂停所有全局拦截并保留配置",
                         isOn: Binding(
                             get: { store.preferences.globalHotkeys },
-                            set: { value in store.edit(.hotkeys(value)) }
+                            set: { value in
+                                if store.edit(.hotkeys(value)) {
+                                    hotkeyCenter.sync()
+                                }
+                            }
                         )
                     )
 
-                    if store.preferences.globalHotkeys {
-                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 7), count: 5), spacing: 7) {
-                            shortcutChip(keys: "⌃⌥⌘ 1–6", label: "选择槽位")
-                            shortcutChip(keys: "⌃⌥⌘ Q–U", label: "命令 1–7")
-                            shortcutChip(keys: "⌃⌥⌘ [ ]", label: "切换翻页")
-                            shortcutChip(keys: "⌃⌥⌘ 0", label: "立即刷新")
-                            shortcutChip(keys: "⌃⌥⌘ D", label: "主控制台")
+                    StudioDivider()
+
+                    hotkeyBindingRow(
+                        title: "Attention Queue · 下一待处理",
+                        subtitle: "静默直达最高优待处理会话宿主（不强弹 AgentDeck 主窗口），连续按下在多项待处理间依次流转",
+                        target: .attentionQueue,
+                        extraControl: {
+                            Made90PhysicalKeyPicker(
+                                explicitKey: store.preferences.hotkeyBindings.attentionQueueIndicatorKey,
+                                inferredKey: store.preferences.hotkeyBindings.attentionQueue?.inferredMade90Key,
+                                onSelect: { key in
+                                    _ = store.edit(.setAttentionIndicatorKey(key))
+                                }
+                            )
                         }
+                    )
+
+                    hotkeyBindingRow(
+                        title: "速切浮窗（Quick Switcher）",
+                        subtitle: "呼出非抢占键盘检索浮窗，回车秒跳任意未绑 Anchor 或活跃会话",
+                        target: .quickSwitcher,
+                        extraControl: {
+                            Button("立即呼出") {
+                                openQuickSwitcher()
+                            }
+                            .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                        }
+                    )
+
+                    hotkeyBindingRow(
+                        title: "打开 / 收起主控制台",
+                        subtitle: "按需切换 AgentDeck 主面板窗口",
+                        target: .toggleDashboard
+                    )
+
+                    hotkeyBindingRow(
+                        title: "刷新工作区目录",
+                        subtitle: "立即重新扫描已发现的工作区项目列表",
+                        target: .refreshWorkspaces
+                    )
+
+                    HStack(spacing: 8) {
+                        Image(systemName: "pin.square")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(DeckPalette.accent)
+                        Text("空间锚点（Anchor）快捷键：当前已配置 \(store.preferences.anchors.count) 个 Anchor。")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(DeckPalette.textSecondary)
+                        Spacer()
+                        Button("管理空间锚点…") {
+                            navigation.navigate(to: .workspaces, highlight: "anchors")
+                        }
+                        .buttonStyle(DeckSecondaryButtonStyle(compact: true))
                     }
+                    .padding(10)
+                    .background(DeckPalette.surfaceRecessed.opacity(0.55), in: RoundedRectangle(cornerRadius: 9.5, style: .continuous))
                 }
             }
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(highlightGlow(["global-hotkeys"]), lineWidth: 2)
+                    .strokeBorder(highlightGlow(["global-hotkeys", "quick-switcher"]), lineWidth: 2)
             )
+
+            if store.isT3Enabled {
+                t3HotkeysSection
+            } else {
+                StudioSectionCard(
+                    "T3 专属全局快切与预设指令",
+                    subtitle: "当前 T3 Code 宿主集成已关闭，T3 ⌘1–9 侧边栏转发与预设 Host Action 热键已自动隐藏并停用。",
+                    icon: "macwindow"
+                ) {
+                    HStack {
+                        Text("如需使用 T3 侧边栏 ⌘1–9 全局转发，请先在「Harness 接入」中开启 T3 宿主集成。")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(DeckPalette.textSecondary)
+                        Spacer()
+                        Button("前往开启…") {
+                            navigation.navigate(to: .harnesses, highlight: "t3-host-integration")
+                        }
+                        .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                    }
+                }
+            }
 
             StudioSectionCard(
                 "系统通知",
@@ -2095,19 +2386,124 @@ struct SettingsWindowView: View {
         }
     }
 
-    private func shortcutChip(keys: String, label: String) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            KeycapBadge(text: keys, fontSize: 9.5)
-            Text(label)
-                .font(.system(size: 10.5))
-                .foregroundStyle(DeckPalette.textSecondary)
-                .lineLimit(1)
+    private var t3HotkeysSection: some View {
+        StudioSectionCard(
+            "T3 Code 侧边栏 ⌘1–9 转发与预设 Host Action",
+            subtitle: "将任意全局快捷键映射为「激活 T3 并发送 ⌘1…⌘9」或触发预设 T3 指令（经一次性目标确认后投递）。",
+            icon: "macwindow.badge.plus"
+        ) {
+            VStack(alignment: .leading, spacing: 12) {
+                if store.preferences.hotkeyBindings.hasAnyT3SidebarShortcut && !permissions.snapshot.accessibility.isGranted {
+                    HStack(spacing: 8) {
+                        Image(systemName: "accessibility")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(DeckPalette.signalAmber)
+                        Text("转发合成 ⌘1–9 按键到 T3 需要 macOS「辅助功能」权限。")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(DeckPalette.textPrimary)
+                        Spacer()
+                        Button("立即授权") {
+                            navigation.navigate(to: .permissions, highlight: "perm-accessibility")
+                        }
+                        .buttonStyle(DeckProminentButtonStyle(compact: true))
+                    }
+                    .padding(10)
+                    .background(DeckPalette.surfaceRecessed, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+
+                Text("侧边栏位置直达（⌘1 – ⌘9）")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(DeckPalette.textSecondary)
+
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8) {
+                    ForEach(1...9, id: \.self) { digit in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("T3 ⌘\(digit)")
+                                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(DeckPalette.textPrimary)
+                                Spacer()
+                            }
+                            ShortcutRecorderButton(
+                                target: .t3Sidebar(digit),
+                                hotkeyCenter: hotkeyCenter,
+                                compact: true,
+                                onNotice: { navigation.showNotice($0) }
+                            )
+                            if let issue = hotkeyCenter.issuesByTarget[.t3Sidebar(digit)] {
+                                Text(issue.message)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(DeckPalette.signalRed)
+                                    .lineLimit(2)
+                            }
+                        }
+                        .padding(9)
+                        .background(DeckPalette.surfaceRecessed.opacity(0.6), in: RoundedRectangle(cornerRadius: 9.5, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 9.5, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.75))
+                    }
+                }
+
+                StudioDivider()
+
+                Text("预设 T3 Host Action 热键（需确认后发送）")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(DeckPalette.textSecondary)
+
+                VStack(spacing: 7) {
+                    ForEach(Array(store.preferences.commands.enumerated()), id: \.element.id) { index, cmd in
+                        hotkeyBindingRow(
+                            title: "C\(index + 1) · \(cmd.title)",
+                            subtitle: cmd.prompt,
+                            target: .t3HostCommand(cmd.id)
+                        )
+                    }
+                }
+            }
         }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 7.5)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(DeckPalette.surfaceRecessed.opacity(0.65), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.75))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(highlightGlow(["t3-sidebar-hotkeys"]), lineWidth: 2)
+        )
+    }
+
+    private func hotkeyBindingRow<Extra: View>(
+        title: String,
+        subtitle: String,
+        target: DeckHotkeyTarget,
+        @ViewBuilder extraControl: () -> Extra = { EmptyView() }
+    ) -> some View {
+        let issue = hotkeyCenter.issuesByTarget[target]
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(DeckPalette.textPrimary)
+                    Text(subtitle)
+                        .font(.system(size: 11))
+                        .foregroundStyle(DeckPalette.textSecondary)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 8)
+                extraControl()
+                ShortcutRecorderButton(
+                    target: target,
+                    hotkeyCenter: hotkeyCenter,
+                    onNotice: { navigation.showNotice($0) }
+                )
+            }
+            if let issue {
+                Text(issue.message)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(DeckPalette.signalRed)
+            }
+        }
+        .padding(10)
+        .background(DeckPalette.surfaceRecessed.opacity(0.58), in: RoundedRectangle(cornerRadius: 9.5, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9.5, style: .continuous)
+                .strokeBorder(issue != nil ? DeckPalette.signalRed.opacity(0.65) : DeckPalette.border, lineWidth: issue != nil ? 1.1 : 0.75)
+        )
     }
 
     // MARK: - Pane 5: Profiles
@@ -2248,7 +2644,7 @@ struct SettingsWindowView: View {
         return VStack(alignment: .leading, spacing: 14) {
             StudioSectionCard(
                 "系统授权",
-                subtitle: "基础 T3 监控与全局快捷键 ⌃⌥⌘ 无需额外权限。",
+                subtitle: "状态观测与自由录制的全局快捷键（含 F13–F20 单键）无需额外系统权限。",
                 icon: "checkmark.shield.fill"
             ) {
                 VStack(alignment: .leading, spacing: 8) {
@@ -2485,5 +2881,245 @@ struct SettingsWindowView: View {
         )
         .shadow(color: req.needsAttention ? DeckPalette.contactShadow(for: scheme).opacity(0.45) : .clear, radius: 1.5, x: 0, y: 1)
         .help(req.needsAttention ? "" : req.kind.scopeSummary)
+    }
+}
+
+// MARK: - Native Global Shortcut Recorder & MADE90 97-Key Physical Indicator Picker
+
+struct ShortcutRecorderButton: View {
+    let target: DeckHotkeyTarget
+    @ObservedObject var hotkeyCenter: HotkeyCenter
+    var compact: Bool = false
+    var onNotice: (String) -> Void = { _ in }
+
+    @State private var isRecording = false
+    @State private var transientRejection: String?
+    @State private var localMonitor: Any?
+    @State private var symbolicModeToken: UnsafeMutableRawPointer?
+
+    private var currentShortcut: HotkeyShortcut? {
+        hotkeyCenter.currentShortcut(for: target)
+    }
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 3) {
+            HStack(spacing: 4) {
+                Button {
+                    if isRecording {
+                        stopRecording()
+                    } else {
+                        startRecording()
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        if isRecording {
+                            Circle()
+                                .fill(DeckPalette.signalRed)
+                                .frame(width: 6, height: 6)
+                            Text("按下按键… (Esc 取消)")
+                                .font(.system(size: compact ? 10.5 : 11, weight: .semibold))
+                                .foregroundStyle(DeckPalette.accent)
+                        } else if let shortcut = currentShortcut {
+                            Text(shortcut.displayString)
+                                .font(.system(size: compact ? 11 : 11.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(DeckPalette.textPrimary)
+                        } else {
+                            Image(systemName: "record.circle")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(DeckPalette.textTertiary)
+                            Text("录制快捷键")
+                                .font(.system(size: compact ? 10.5 : 11, weight: .medium))
+                                .foregroundStyle(DeckPalette.textSecondary)
+                        }
+                    }
+                    .padding(.horizontal, compact ? 8 : 10)
+                    .padding(.vertical, compact ? 5 : 6)
+                    .background(
+                        isRecording ? DeckPalette.accentSoft : DeckPalette.surface,
+                        in: RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                            .strokeBorder(
+                                isRecording ? DeckPalette.accent : DeckPalette.borderStrong,
+                                lineWidth: isRecording ? 1.35 : 0.85
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("点击后按下任意修饰组合键或 F13–F20 单键；按 Delete 清除，按 Esc 取消")
+
+                if currentShortcut != nil && !isRecording {
+                    Button {
+                        transientRejection = nil
+                        _ = hotkeyCenter.bind(nil, to: target)
+                        onNotice("已解除「\(hotkeyCenter.title(for: target))」快捷键")
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(DeckPalette.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("解除快捷键绑定")
+                }
+            }
+
+            if let transientRejection {
+                Text(transientRejection)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(DeckPalette.signalAmber)
+                    .lineLimit(2)
+            }
+        }
+        .onDisappear {
+            stopRecording()
+        }
+    }
+
+    private func startRecording() {
+        stopRecording()
+        transientRejection = nil
+        isRecording = true
+        symbolicModeToken = PushSymbolicHotKeyMode(OptionBits(kHIHotKeyModeAllDisabled))
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { event in
+            guard isRecording else { return event }
+            switch HotkeyShortcut.evaluateRecording(event: event) {
+            case .ignoreModifierOnly:
+                return nil
+            case .cancelRecording:
+                stopRecording()
+                return nil
+            case .clearBinding:
+                stopRecording()
+                _ = hotkeyCenter.bind(nil, to: target)
+                onNotice("已解除「\(hotkeyCenter.title(for: target))」快捷键")
+                return nil
+            case .rejected(let reason):
+                transientRejection = reason
+                return nil
+            case .accepted(let shortcut):
+                stopRecording()
+                let outcome = hotkeyCenter.bind(shortcut, to: target)
+                switch outcome {
+                case .bound(let bound):
+                    transientRejection = nil
+                    onNotice("已绑定 \(bound.displayString) → \(hotkeyCenter.title(for: target))")
+                case .unbound:
+                    transientRejection = nil
+                case .rejected(let conflict):
+                    transientRejection = nil
+                    onNotice(conflict.message)
+                }
+                return nil
+            }
+        }
+    }
+
+    private func stopRecording() {
+        isRecording = false
+        if let localMonitor {
+            NSEvent.removeMonitor(localMonitor)
+            self.localMonitor = nil
+        }
+        if let symbolicModeToken {
+            PopSymbolicHotKeyMode(symbolicModeToken)
+            self.symbolicModeToken = nil
+        }
+    }
+}
+
+struct Made90PhysicalKeyPicker: View {
+    let explicitKey: Made90Key?
+    let inferredKey: Made90Key?
+    let onSelect: (Made90Key?) -> Void
+
+    private var labelText: String {
+        if let explicitKey {
+            return "灯位：\(explicitKey.legend)"
+        }
+        if let inferredKey {
+            return "自动：\(inferredKey.legend)"
+        }
+        return "97 键灯位"
+    }
+
+    var body: some View {
+        Menu {
+            Button {
+                onSelect(nil)
+            } label: {
+                HStack {
+                    Text(inferredKey.map { "自动跟随物理键（\($0.legend)）" } ?? "不额外指定（若使用 HIVE F13–F20 请手动选择物理键）")
+                    if explicitKey == nil { Image(systemName: "checkmark") }
+                }
+            }
+
+            Divider()
+
+            Menu("数字小键盘（Numpad）") {
+                ForEach(Made90Key.numpadDigits + Made90Key.numpadOperators, id: \.self) { key in
+                    keyMenuItem(key)
+                }
+            }
+
+            Menu("顶部功能键（F1–F12）") {
+                ForEach(Made90Key.functionRowKeys, id: \.self) { key in
+                    keyMenuItem(key)
+                }
+            }
+
+            Menu("主区数字排（1–0）") {
+                ForEach(Made90Key.numberRowDigits, id: \.self) { key in
+                    keyMenuItem(key)
+                }
+            }
+
+            Menu("导航与方向键区") {
+                ForEach(Made90Key.navigationColumn + Made90Key.arrowCluster, id: \.self) { key in
+                    keyMenuItem(key)
+                }
+            }
+
+            Menu("全部 97 键（按灯珠序号）") {
+                ForEach(Array(Made90Key.allCases), id: \.self) { key in
+                    keyMenuItem(key)
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "lightbulb.led")
+                    .font(.system(size: 9.5))
+                Text(labelText)
+                    .font(.system(size: 10.5, weight: explicitKey != nil ? .semibold : .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(explicitKey != nil ? DeckPalette.accent : DeckPalette.textSecondary)
+            .padding(.horizontal, 7.5)
+            .padding(.vertical, 5)
+            .background(
+                explicitKey != nil ? DeckPalette.accentSoft : DeckPalette.surface,
+                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(explicitKey != nil ? DeckPalette.accent.opacity(0.45) : DeckPalette.border, lineWidth: 0.8)
+            )
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("MADE90 97 键状态灯物理指示位置（HIVE 普通模式映射 F13–F20 时可在此指定实际物理按键）")
+    }
+
+    private func keyMenuItem(_ key: Made90Key) -> some View {
+        Button {
+            onSelect(key)
+        } label: {
+            HStack {
+                Text("\(key.legend)  (LED #\(key.ledIndex))")
+                if explicitKey == key { Image(systemName: "checkmark") }
+            }
+        }
     }
 }
