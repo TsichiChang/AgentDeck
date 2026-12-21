@@ -1,10 +1,17 @@
 import Foundation
 
-struct DeckCommand: Codable, Identifiable, Hashable, Sendable {
-    var id: UUID = UUID()
-    var title: String
-    var prompt: String
-    static let defaults = [
+public struct DeckCommand: Codable, Identifiable, Hashable, Sendable {
+    public var id: UUID = UUID()
+    public var title: String
+    public var prompt: String
+
+    public init(id: UUID = UUID(), title: String, prompt: String) {
+        self.id = id
+        self.title = title
+        self.prompt = prompt
+    }
+
+    public static let defaults = [
         DeckCommand(title: "Code Review", prompt: "Review the current changes. Report correctness issues and suggested fixes; do not modify files."),
         DeckCommand(title: "运行测试", prompt: "Run the project's relevant existing tests and report the results."),
         DeckCommand(title: "解释代码", prompt: "Explain the current implementation and any important trade-offs."),
@@ -15,15 +22,15 @@ struct DeckCommand: Codable, Identifiable, Hashable, Sendable {
     ]
 }
 
-struct DeckProfile: Codable, Identifiable, Sendable {
-    var id = UUID()
-    var name: String
-    var commands: [DeckCommand]
-    var colors: [String: String]
-    var followSlot: Int
-    var lighting: AmbientLightingConfig?
+public struct DeckProfile: Codable, Identifiable, Sendable {
+    public var id = UUID()
+    public var name: String
+    public var commands: [DeckCommand]
+    public var colors: [String: String]
+    public var followSlot: Int
+    public var lighting: AmbientLightingConfig?
 
-    func matches(_ preferences: DeckPreferences) -> Bool {
+    public func matches(_ preferences: DeckPreferences) -> Bool {
         guard colors == preferences.colors,
               followSlot == preferences.followSlot,
               commands.count == preferences.commands.count else { return false }
@@ -34,14 +41,14 @@ struct DeckProfile: Codable, Identifiable, Sendable {
     }
 }
 
-enum MenuBarDisplayStyle: String, Codable, CaseIterable, Identifiable, Sendable {
+public enum MenuBarDisplayStyle: String, Codable, CaseIterable, Identifiable, Sendable {
     case smartCount
     case statusDot
     case iconOnly
 
-    var id: String { rawValue }
+    public var id: String { rawValue }
 
-    var title: String {
+    public var title: String {
         switch self {
         case .smartCount: "图标与计数"
         case .statusDot: "图标与光点"
@@ -49,7 +56,7 @@ enum MenuBarDisplayStyle: String, Codable, CaseIterable, Identifiable, Sendable 
         }
     }
 
-    var subtitle: String {
+    public var subtitle: String {
         switch self {
         case .smartCount: "状态光点与活跃数量"
         case .statusDot: "仅显示状态光点"
@@ -58,41 +65,43 @@ enum MenuBarDisplayStyle: String, Codable, CaseIterable, Identifiable, Sendable 
     }
 }
 
-struct DeckPreferences: Codable, Sendable {
-    var projects: [DeckProject]
-    var watchAllT3Projects: Bool = true
-    var liveSlotOrder: Bool = true
-    var commands: [DeckCommand] = DeckCommand.defaults
-    var favorites: Set<String> = []
-    var followSlot: Int = SessionBoard.dynamicAmbient
-    var refreshSeconds: Double = 5
-    var globalHotkeys: Bool = false
-    var notifications: Bool = false
-    var nativeKeyboard: Bool = false
-    var nativeCommands: Bool = false
-    var nativeAmbient: Bool = false
-    var menuBarStyle: MenuBarDisplayStyle = .smartCount
-    var openWindowOnLaunch: Bool = true
-    var colors: [String: String] = [:]
-    var lighting: AmbientLightingConfig = .standard
-    var profiles: [DeckProfile] = []
+public struct DeckPreferences: Codable, Sendable {
+    public var projects: [DeckProject]
+    public var watchAllT3Projects: Bool = true
+    public var liveSlotOrder: Bool = true
+    public var commands: [DeckCommand] = DeckCommand.defaults
+    public var favorites: Set<String> = []
+    public var followSlot: Int = SessionBoard.dynamicAmbient
+    public var refreshSeconds: Double = 5
+    public var globalHotkeys: Bool = false
+    public var notifications: Bool = false
+    public var nativeAmbient: Bool = false
+    public var menuBarStyle: MenuBarDisplayStyle = .smartCount
+    public var openWindowOnLaunch: Bool = true
+    public var colors: [String: String] = [:]
+    public var lighting: AmbientLightingConfig = .standard
+    public var profiles: [DeckProfile] = []
     /// Per-slot project binding keyed by slot number ("1"..."6"). Unbound slots
     /// stay absent and use T3's default Cmd+1..Cmd+6 shortcut selection.
-    var slotProjects: [String: UUID] = [:]
-    static let refreshIntervals: [Double] = [3, 5, 10, 30]
-    static func initial(project: String?) -> Self { .init(projects: project.map { [DeckProject(path: $0)] } ?? []) }
+    public var slotProjects: [String: UUID] = [:]
+    public static let refreshIntervals: [Double] = [3, 5, 10, 30]
+    public static func initial(project: String?) -> Self { .init(projects: project.map { [DeckProject(path: $0)] } ?? []) }
 
-    func slotProjectID(at index: Int) -> UUID? {
+    public init(projects: [DeckProject]) {
+        self.projects = projects
+    }
+
+    public func slotProjectID(at index: Int) -> UUID? {
         guard (0..<SessionBoard.size).contains(index) else { return nil }
         return slotProjects[String(index + 1)]
     }
 
-    func slotProject(at index: Int) -> DeckProject? {
+    public func slotProject(at index: Int) -> DeckProject? {
         guard let id = slotProjectID(at: index) else { return nil }
         return projects.first { $0.id == id }
     }
 
-    var indexedSlotProjects: [Int: UUID] {
+    public var indexedSlotProjects: [Int: UUID] {
         var mapped: [Int: UUID] = [:]
         for index in 0..<SessionBoard.size {
             if let id = slotProjectID(at: index) { mapped[index] = id }
@@ -103,7 +112,7 @@ struct DeckPreferences: Codable, Sendable {
 
 // Older settings files may omit subsequently introduced fields. Preserve everything readable.
 extension DeckPreferences {
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         projects = try values.decodeIfPresent([DeckProject].self, forKey: .projects) ?? []
         watchAllT3Projects = try values.decodeIfPresent(Bool.self, forKey: .watchAllT3Projects) ?? true
@@ -114,8 +123,6 @@ extension DeckPreferences {
         refreshSeconds = try values.decodeIfPresent(Double.self, forKey: .refreshSeconds) ?? 5
         globalHotkeys = try values.decodeIfPresent(Bool.self, forKey: .globalHotkeys) ?? false
         notifications = try values.decodeIfPresent(Bool.self, forKey: .notifications) ?? false
-        nativeKeyboard = try values.decodeIfPresent(Bool.self, forKey: .nativeKeyboard) ?? false
-        nativeCommands = try values.decodeIfPresent(Bool.self, forKey: .nativeCommands) ?? false
         nativeAmbient = try values.decodeIfPresent(Bool.self, forKey: .nativeAmbient) ?? false
         menuBarStyle = try values.decodeIfPresent(MenuBarDisplayStyle.self, forKey: .menuBarStyle) ?? .smartCount
         openWindowOnLaunch = try values.decodeIfPresent(Bool.self, forKey: .openWindowOnLaunch) ?? true
@@ -126,33 +133,39 @@ extension DeckPreferences {
     }
 }
 
-enum PreferenceEdit {
+public enum PreferenceEdit {
     case addProject(String), removeProject(UUID), toggleFavorite(String)
     case watchAllT3Projects(Bool), liveSlotOrder(Bool)
     case bindSlotProject(Int, UUID?), clearSlotBindings
     case commandTitle(UUID, String), commandPrompt(UUID, String), resetCommands
-    case refreshInterval(Double), hotkeys(Bool), notifications(Bool), nativeKeyboard(Bool), nativeCommands(Bool), nativeAmbient(Bool)
+    case refreshInterval(Double), hotkeys(Bool), notifications(Bool), nativeAmbient(Bool)
     case menuBarStyle(MenuBarDisplayStyle), openWindowOnLaunch(Bool)
     case followSlot(Int), color(DeckState, String), resetColors
     case updateLighting(AmbientLightingConfig), applyLightingPreset(AmbientLightingConfig), resetLighting
     case saveProfile(String), updateProfile(UUID), applyProfile(UUID), removeProfile(UUID)
 }
 
-struct LoadedPreferences {
-    var value: DeckPreferences
-    var warning: String?
+public struct LoadedPreferences {
+    public var value: DeckPreferences
+    public var warning: String?
 }
 
 /// The preference module owns validation, old-file normalization, profiles, and atomic persistence.
 /// Edits publish a new value only after it has been saved; callers cannot bypass these rules.
-struct PreferenceStore {
-    let url: URL
-    struct Rejection: LocalizedError { let message: String; var errorDescription: String? { message } }
-    static func standard() -> Self {
+public struct PreferenceStore {
+    public let url: URL
+    public struct Rejection: LocalizedError {
+        public let message: String
+        public var errorDescription: String? { message }
+    }
+    public init(url: URL) {
+        self.url = url
+    }
+    public static func standard() -> Self {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("AgentDeck", isDirectory: true)
         return Self(url: dir.appendingPathComponent("preferences.json"))
     }
-    func load(defaultProject: String?) -> LoadedPreferences {
+    public func load(defaultProject: String?) -> LoadedPreferences {
         do {
             let data = try Data(contentsOf: url)
             return LoadedPreferences(value: Self.normalize(try JSONDecoder().decode(DeckPreferences.self, from: data)))
@@ -161,7 +174,7 @@ struct PreferenceStore {
             return LoadedPreferences(value: Self.normalize(.initial(project: defaultProject)), warning: missing ? nil : "配置无法读取；已使用默认值。请先备份或修复原文件，再修改配置。")
         }
     }
-    func apply(_ edit: PreferenceEdit, to current: DeckPreferences) throws -> DeckPreferences {
+    public func apply(_ edit: PreferenceEdit, to current: DeckPreferences) throws -> DeckPreferences {
         var next = current
         switch edit {
         case .addProject(let path):
@@ -199,8 +212,6 @@ struct PreferenceStore {
             guard DeckPreferences.refreshIntervals.contains(value) else { throw Rejection(message: "不支持该刷新间隔。") }; next.refreshSeconds = value
         case .hotkeys(let value): next.globalHotkeys = value
         case .notifications(let value): next.notifications = value
-        case .nativeKeyboard(let value): next.nativeKeyboard = value
-        case .nativeCommands(let value): next.nativeCommands = value
         case .nativeAmbient(let value): next.nativeAmbient = value
         case .menuBarStyle(let style): next.menuBarStyle = style
         case .openWindowOnLaunch(let value): next.openWindowOnLaunch = value

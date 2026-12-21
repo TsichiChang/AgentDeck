@@ -1,10 +1,11 @@
 import Foundation
+import Made90Lighting
 
-enum Made90AmbientOutput: Equatable, Sendable {
+public enum Made90AmbientOutput: Equatable, Sendable {
     case releaseNative(state: AmbientStateKey?)
     case frame(state: AmbientStateKey, style: AmbientMotionStyle, rgb: [UInt8])
 
-    var statusLabel: String {
+    public var statusLabel: String {
         switch self {
         case .releaseNative(let state):
             if let state { return "\(state.shortTitle) · 交还原生灯效" }
@@ -17,23 +18,14 @@ enum Made90AmbientOutput: Equatable, Sendable {
 
 /// Pure, deterministic animation engine for MADE90's 201 top ambient LEDs
 /// (lamp IDs 97...297, arranged across 3 vertically aligned rows: 68 + 65 + 68).
-struct Made90AmbientEngine: Sendable {
-    private static let columnPositions: [Double] = (0..<68).map { Double($0) / 67.0 }
+public struct Made90AmbientEngine: Sendable {
+    private static let columnPositions: [Double] = (0..<Made90Geometry.ambientColumnCount).map {
+        Double($0) / Double(Made90Geometry.ambientColumnCount - 1)
+    }
 
     /// Normalized horizontal positions u in [0, 1] for each of the 201 ambient LEDs
-    /// (lamp IDs 97...297), matching MelGeek MADE90's physical 3-row top light matrix:
-    /// - Row 0 (68 LEDs, IDs 97...164): cols 0...67
-    /// - Row 1 (65 LEDs, IDs 165...229): col 0, then cols 4...67
-    /// - Row 2 (68 LEDs, IDs 230...297): cols 0...67
-    static let horizontalPositions: [Double] = {
-        var u: [Double] = []
-        u.reserveCapacity(Made90LightingPreview.ambientLampCount)
-        u.append(contentsOf: columnPositions)
-        u.append(columnPositions[0])
-        u.append(contentsOf: columnPositions[4..<68])
-        u.append(contentsOf: columnPositions)
-        return u
-    }()
+    /// (lamp IDs 97...297), delegated directly to `Made90Geometry.ambientHorizontalPositions`.
+    public static let horizontalPositions: [Double] = Made90Geometry.ambientHorizontalPositions
 
     private struct ObservedSignature: Equatable, Sendable {
         let id: String
@@ -72,7 +64,9 @@ struct Made90AmbientEngine: Sendable {
     private var cachedRawConfig: AmbientLightingConfig?
     private var cachedNormalizedConfig: AmbientLightingConfig?
 
-    mutating func reset() {
+    public init() {}
+
+    public mutating func reset() {
         lastObserved.removeAll()
         hasObserved = false
         seenErrorIDs.removeAll()
@@ -93,7 +87,7 @@ struct Made90AmbientEngine: Sendable {
     /// Diff-gated observation shared by hardware & local preview renderers.
     /// Tracks `hasUnseenError` explicitly so viewing a failed thread in T3 clears red ambient lighting immediately.
     @discardableResult
-    mutating func observeIfChanged(sessions: [DeckSession], now: Double) -> Bool {
+    public mutating func observeIfChanged(sessions: [DeckSession], now: Double) -> Bool {
         var changed = !hasObserved || sessions.count != lastObserved.count
         if !changed {
             for (index, session) in sessions.enumerated() {
@@ -124,7 +118,7 @@ struct Made90AmbientEngine: Sendable {
 
     /// Observes the latest session list and records newly triggered states.
     /// Ignores settled or already-visited failures so old errors do not flash on startup.
-    mutating func observe(sessions: [DeckSession], now: Double) {
+    public mutating func observe(sessions: [DeckSession], now: Double) {
         var currentErrors = Set<String>()
         var currentWaiting = Set<String>()
         var currentRunning = Set<String>()
@@ -165,7 +159,7 @@ struct Made90AmbientEngine: Sendable {
         hasRunning = !currentRunning.isEmpty
     }
 
-    mutating func startPreview(_ request: AmbientPreviewRequest, at now: Double, config: AmbientLightingConfig) {
+    public mutating func startPreview(_ request: AmbientPreviewRequest, at now: Double, config: AmbientLightingConfig) {
         switch request {
         case .state(let key, _):
             let rule = config.rule(for: key)
@@ -178,11 +172,11 @@ struct Made90AmbientEngine: Sendable {
         }
     }
 
-    mutating func clearPreview() {
+    public mutating func clearPreview() {
         preview = nil
     }
 
-    var isPreviewActive: Bool { preview != nil }
+    public var isPreviewActive: Bool { preview != nil }
 
     private func previewState(at now: Double) -> (state: AmbientStateKey, burstElapsed: Double)? {
         guard let preview else { return nil }
@@ -223,7 +217,7 @@ struct Made90AmbientEngine: Sendable {
         return config.normalized()
     }
 
-    func activeState(at now: Double, config: AmbientLightingConfig = .standard) -> AmbientStateKey? {
+    public func activeState(at now: Double, config: AmbientLightingConfig = .standard) -> AmbientStateKey? {
         activeState(at: now, normalized: normalizedConfig(config))
     }
 
@@ -268,7 +262,7 @@ struct Made90AmbientEngine: Sendable {
 
     /// Returns whether the ambient output will visually change over time at `now`.
     /// False for static styles (`.steady` / `.releaseNative`) when no preview or crossfade is active.
-    func needsAnimation(at now: Double, config: AmbientLightingConfig = .standard) -> Bool {
+    public func needsAnimation(at now: Double, config: AmbientLightingConfig = .standard) -> Bool {
         if previewState(at: now) != nil { return true }
         let cfg = normalizedConfig(config)
         let state = activeState(at: now, normalized: cfg)
@@ -295,7 +289,7 @@ struct Made90AmbientEngine: Sendable {
 
     /// Renders either a 201-LED RGB frame or `.releaseNative` when the active state hands
     /// lighting back to the keyboard's onboard effects. Smoothly crossfades across all 201 LEDs.
-    mutating func render(at now: Double, config: AmbientLightingConfig = .standard) -> Made90AmbientOutput {
+    public mutating func render(at now: Double, config: AmbientLightingConfig = .standard) -> Made90AmbientOutput {
         let cfg = resolveConfig(config)
         let activePreview = previewState(at: now)
         if preview != nil && activePreview == nil {
@@ -334,7 +328,7 @@ struct Made90AmbientEngine: Sendable {
                 let prevRule = cfg.rule(for: current)
                 if prevRule.style == .releaseNative {
                     // Coming back from keyboard onboard lighting: gentle fade up from black/current.
-                    outgoingFrozenRGB = Array(repeating: 0, count: Made90LightingPreview.ambientLampCount * 3)
+                    outgoingFrozenRGB = Array(repeating: 0, count: Made90Geometry.ambientLampCount * 3)
                     outgoingState = nil
                 } else if wasMidTransition, let snapshot = lastRenderedRGB {
                     outgoingFrozenRGB = snapshot
@@ -393,7 +387,7 @@ struct Made90AmbientEngine: Sendable {
     }
 
     /// Direct stateless rule renderer (also used by UI preview strip and unit tests).
-    func renderRule(_ rule: AmbientStateRule, now: Double, burstElapsed: Double = 0, masterBrightness: Double = 1.0) -> [UInt8] {
+    public func renderRule(_ rule: AmbientStateRule, now: Double, burstElapsed: Double = 0, masterBrightness: Double = 1.0) -> [UInt8] {
         let base = Self.rgbBytes(rule.color)
         let gain = min(1.0, max(0.0, masterBrightness))
         let minL = rule.minBrightness
@@ -401,7 +395,7 @@ struct Made90AmbientEngine: Sendable {
 
         switch rule.style {
         case .releaseNative:
-            return Array(repeating: 0, count: Made90LightingPreview.ambientLampCount * 3)
+            return Array(repeating: 0, count: Made90Geometry.ambientLampCount * 3)
 
         case .steady:
             return Self.uniform(base, scale: rule.maxBrightness * gain)
@@ -462,7 +456,7 @@ struct Made90AmbientEngine: Sendable {
             colRGB[idx + 2] = Self.scaled(base.2, level)
         }
         var out = [UInt8]()
-        out.reserveCapacity(Made90LightingPreview.ambientLampCount * 3)
+        out.reserveCapacity(Made90Geometry.ambientLampCount * 3)
         // Row 0: cols 0..<68
         out.append(contentsOf: colRGB)
         // Row 1: col 0, then cols 4..<68
@@ -477,7 +471,7 @@ struct Made90AmbientEngine: Sendable {
         let r = scaled(rgb.0, scale)
         let g = scaled(rgb.1, scale)
         let b = scaled(rgb.2, scale)
-        return Made90LightingPreview.solidAmbientRGB(r: r, g: g, b: b)
+        return Made90AmbientFrame.solid(Made90Color(r: r, g: g, b: b)).rgbBytes
     }
 
     private static func scaled(_ channel: UInt8, _ factor: Double) -> UInt8 {

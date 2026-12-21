@@ -1,17 +1,32 @@
 import AppKit
 import SwiftUI
 
-struct MenuBarStatusSignature: Equatable {
-    let running: Int
-    let pending: Int
-    let errors: Int
-    let hasSyncError: Bool
-    let style: MenuBarDisplayStyle
-    let hardwareConnected: Bool
-    let ambientActive: Bool
+public struct MenuBarStatusSignature: Equatable, Sendable {
+    public let running: Int
+    public let pending: Int
+    public let errors: Int
+    public let hasSyncError: Bool
+    public let style: MenuBarDisplayStyle
+    public let ambientActive: Bool
+
+    public init(
+        running: Int,
+        pending: Int,
+        errors: Int,
+        hasSyncError: Bool,
+        style: MenuBarDisplayStyle,
+        ambientActive: Bool
+    ) {
+        self.running = running
+        self.pending = pending
+        self.errors = errors
+        self.hasSyncError = hasSyncError
+        self.style = style
+        self.ambientActive = ambientActive
+    }
 }
 
-enum MenuBarSemanticTone: Equatable {
+public enum MenuBarSemanticTone: Equatable, Sendable {
     case error
     case waiting
     case running
@@ -29,8 +44,8 @@ enum MenuBarSemanticTone: Equatable {
     }
 }
 
-enum StatusBarIconRenderer {
-    static func tone(for state: MenuBarStatusSignature) -> MenuBarSemanticTone {
+public enum StatusBarIconRenderer {
+    public static func tone(for state: MenuBarStatusSignature) -> MenuBarSemanticTone {
         if state.errors > 0 { return .error }
         if state.pending > 0 { return .waiting }
         if state.running > 0 { return .running }
@@ -38,7 +53,7 @@ enum StatusBarIconRenderer {
         return .idle
     }
 
-    static func badgeTitle(for state: MenuBarStatusSignature) -> String {
+    public static func badgeTitle(for state: MenuBarStatusSignature) -> String {
         guard state.style == .smartCount else { return "" }
         if state.errors > 0 { return " \(state.errors)" }
         if state.pending > 0 { return " \(state.pending)" }
@@ -46,7 +61,7 @@ enum StatusBarIconRenderer {
         return ""
     }
 
-    static func tooltip(for state: MenuBarStatusSignature) -> String {
+    public static func tooltip(for state: MenuBarStatusSignature) -> String {
         var parts: [String] = []
         if state.errors > 0 { parts.append("\(state.errors) 个异常") }
         if state.pending > 0 { parts.append("\(state.pending) 个等待处理") }
@@ -54,8 +69,8 @@ enum StatusBarIconRenderer {
         if parts.isEmpty {
             parts.append(state.hasSyncError ? "T3 同步异常" : "全部会话空闲")
         }
-        if state.hardwareConnected {
-            parts.append("MADE90 已连接")
+        if state.ambientActive {
+            parts.append("MADE90 光幕已接管")
         }
         return "AgentDeck · " + parts.joined(separator: " · ")
     }
@@ -210,7 +225,6 @@ final class MenuBarController: NSObject {
             errors: store.errorCount,
             hasSyncError: !store.errors.isEmpty,
             style: store.preferences.menuBarStyle,
-            hardwareConnected: store.isHardwareConnected,
             ambientActive: store.isAmbientHardwareActive
         )
         if !force, lastSignature == signature { return }

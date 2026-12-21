@@ -1,51 +1,107 @@
 import Foundation
 
-struct DeckProject: Codable, Identifiable, Hashable, Sendable {
-    var id: UUID = UUID()
-    var path: String
-    var name: String { URL(fileURLWithPath: path).lastPathComponent }
+public struct DeckProject: Codable, Identifiable, Hashable, Sendable {
+    public var id: UUID = UUID()
+    public var path: String
+    public var name: String { URL(fileURLWithPath: path).lastPathComponent }
+
+    public init(id: UUID = UUID(), path: String) {
+        self.id = id
+        self.path = path
+    }
 }
 
-struct T3BackgroundTask: Decodable, Hashable, Sendable {
-    let taskId: String
-    let kind: String?
-    let needsUserAction: Bool?
+public struct T3BackgroundTask: Decodable, Hashable, Sendable {
+    public let taskId: String
+    public let kind: String?
+    public let needsUserAction: Bool?
+
+    public init(taskId: String, kind: String?, needsUserAction: Bool?) {
+        self.taskId = taskId
+        self.kind = kind
+        self.needsUserAction = needsUserAction
+    }
 }
 
-struct T3Thread: Decodable, Identifiable, Hashable, Sendable {
-    let threadId: String
-    var id: String { threadId }
-    let projectId: String
-    let title: String
-    let link: String?
-    let status: String
-    let model: String?
-    let providerInstanceId: String?
-    let updatedAt: String?
-    let pinned: Bool?
-    let settled: Bool?
-    var blockedOnThreadWait: Bool?
-    var pendingRequestCount: Int?
-    let archived: Bool?
-    var waitingForInput: Bool? = nil
-    var pendingBackgroundTasks: [T3BackgroundTask]? = nil
+public struct T3Thread: Decodable, Identifiable, Hashable, Sendable {
+    public let threadId: String
+    public var id: String { threadId }
+    public let projectId: String
+    public let title: String
+    public let link: String?
+    public let status: String
+    public let model: String?
+    public let providerInstanceId: String?
+    public let updatedAt: String?
+    public let pinned: Bool?
+    public let settled: Bool?
+    public var blockedOnThreadWait: Bool?
+    public var pendingRequestCount: Int?
+    public let archived: Bool?
+    public var waitingForInput: Bool? = nil
+    public var pendingBackgroundTasks: [T3BackgroundTask]? = nil
     /// Latest timestamp when the user viewed/opened this thread in T3 Code (ISO-8601 UTC),
     /// enriched from read-only local T3 state when available.
-    var lastVisitedAt: String? = nil
+    public var lastVisitedAt: String? = nil
     /// Timestamp of the thread's latest run completion/request (ISO-8601 UTC), used to
     /// distinguish failures that occurred after the user last viewed the thread.
-    var lastRunAt: String? = nil
+    public var lastRunAt: String? = nil
 
-    var isSubagent: Bool { threadId.hasPrefix("thread:subagent:") }
-    var isDisplayable: Bool { archived != true && !isSubagent }
+    public init(
+        threadId: String,
+        projectId: String,
+        title: String,
+        link: String?,
+        status: String,
+        model: String?,
+        providerInstanceId: String?,
+        updatedAt: String?,
+        pinned: Bool?,
+        settled: Bool?,
+        blockedOnThreadWait: Bool?,
+        pendingRequestCount: Int?,
+        archived: Bool?,
+        waitingForInput: Bool? = nil,
+        pendingBackgroundTasks: [T3BackgroundTask]? = nil,
+        lastVisitedAt: String? = nil,
+        lastRunAt: String? = nil
+    ) {
+        self.threadId = threadId
+        self.projectId = projectId
+        self.title = title
+        self.link = link
+        self.status = status
+        self.model = model
+        self.providerInstanceId = providerInstanceId
+        self.updatedAt = updatedAt
+        self.pinned = pinned
+        self.settled = settled
+        self.blockedOnThreadWait = blockedOnThreadWait
+        self.pendingRequestCount = pendingRequestCount
+        self.archived = archived
+        self.waitingForInput = waitingForInput
+        self.pendingBackgroundTasks = pendingBackgroundTasks
+        self.lastVisitedAt = lastVisitedAt
+        self.lastRunAt = lastRunAt
+    }
+
+    public var isSubagent: Bool { threadId.hasPrefix("thread:subagent:") }
+    public var isDisplayable: Bool { archived != true && !isSubagent }
 }
 
-struct DeckSession: Identifiable, Hashable, Sendable {
-    var thread: T3Thread
-    var project: DeckProject
-    var stale = false
-    var id: String { thread.id }
-    var state: DeckState {
+public struct DeckSession: Identifiable, Hashable, Sendable {
+    public var thread: T3Thread
+    public var project: DeckProject
+    public var stale = false
+    public var id: String { thread.id }
+
+    public init(thread: T3Thread, project: DeckProject, stale: Bool = false) {
+        self.thread = thread
+        self.project = project
+        self.stale = stale
+    }
+
+    public var state: DeckState {
         let backgroundNeedsUser = thread.pendingBackgroundTasks?.contains(where: { $0.needsUserAction == true }) == true
         if (thread.pendingRequestCount ?? 0) > 0 || thread.waitingForInput == true || backgroundNeedsUser {
             return .waiting
@@ -77,7 +133,7 @@ struct DeckSession: Identifiable, Hashable, Sendable {
 
     /// True only when this session is currently failed, unsettled, and the user has not
     /// visited/opened it since the failure occurred.
-    var hasUnseenError: Bool {
+    public var hasUnseenError: Bool {
         guard !stale, state == .error, thread.settled != true else { return false }
         guard let visited = Self.parseISO8601(thread.lastVisitedAt) else { return true }
         guard let failedAt = Self.parseISO8601(thread.lastRunAt ?? thread.updatedAt) else { return true }
@@ -90,7 +146,7 @@ struct DeckSession: Identifiable, Hashable, Sendable {
         case fallback
     }
 
-    static func parseISO8601(_ raw: String?) -> Date? {
+    public static func parseISO8601(_ raw: String?) -> Date? {
         guard let raw, !raw.isEmpty else { return nil }
         switch parseRFC3339Fast(raw) {
         case .matched(let date):
@@ -215,33 +271,48 @@ struct DeckSession: Identifiable, Hashable, Sendable {
     }
 }
 
-enum DeckState: String, CaseIterable, Sendable {
+public enum DeckState: String, CaseIterable, Sendable {
     case idle, running, waiting, done, error, unknown, empty
-    var title: String {
+    public var title: String {
         switch self {
         case .idle: "空闲"; case .running: "工作中"; case .waiting: "等待处理"
         case .done: "已完成"; case .error: "失败"; case .unknown: "未知状态"; case .empty: "未分配"
         }
     }
-    var hex: String {
+    public var hex: String {
         switch self {
         case .idle: "E0E3E8"; case .running: "58A7FF"; case .waiting: "FFBF58"
         case .done: "68D99A"; case .error: "FF6E78"; case .unknown: "9BA2AD"; case .empty: "51565F"
         }
     }
-    var priority: Int {
+    public var priority: Int {
         switch self { case .waiting: 0; case .running: 1; case .error: 2; case .idle: 3; case .done: 4; case .unknown: 5; case .empty: 6 }
     }
 }
 
 // The only future hardware integration seam: the UI and a hardware adapter can both consume this.
-struct DeckFrame: Codable, Equatable, Sendable {
-    struct Light: Codable, Equatable, Sendable { let slot: Int; let color: String; let state: String }
-    var slots: [Light]
-    var ambient: String?
+public struct DeckFrame: Codable, Equatable, Sendable {
+    public struct Light: Codable, Equatable, Sendable {
+        public let slot: Int
+        public let color: String
+        public let state: String
+
+        public init(slot: Int, color: String, state: String) {
+            self.slot = slot
+            self.color = color
+            self.state = state
+        }
+    }
+    public var slots: [Light]
+    public var ambient: String?
+
+    public init(slots: [Light], ambient: String?) {
+        self.slots = slots
+        self.ambient = ambient
+    }
 
     /// Canonical zero-allocation validator/normalizer for 6-digit RGB hex strings.
-    static func normalizedHex(_ raw: String) -> String? {
+    public static func normalizedHex(_ raw: String) -> String? {
         let utf8 = raw.utf8
         var start = utf8.startIndex
         var end = utf8.endIndex
@@ -267,7 +338,7 @@ struct DeckFrame: Codable, Equatable, Sendable {
         }
     }
 
-    static func rgbValue(_ hex: String) -> UInt32? {
+    public static func rgbValue(_ hex: String) -> UInt32? {
         let utf8 = hex.utf8
         var start = utf8.startIndex
         var end = utf8.endIndex
@@ -302,12 +373,12 @@ struct DeckFrame: Codable, Equatable, Sendable {
         return value
     }
 
-    static func rgbBytes(_ hex: String) -> (UInt8, UInt8, UInt8)? {
+    public static func rgbBytes(_ hex: String) -> (UInt8, UInt8, UInt8)? {
         guard let value = rgbValue(hex) else { return nil }
         return (UInt8((value >> 16) & 0xFF), UInt8((value >> 8) & 0xFF), UInt8(value & 0xFF))
     }
 
-    static func make(_ sessions: [DeckSession?], follow: Int, colors: [String: String]) -> Self {
+    public static func make(_ sessions: [DeckSession?], follow: Int, colors: [String: String]) -> Self {
         let lights = sessions.enumerated().map { index, session in
             let status: DeckState = session?.stale == true ? .unknown : session?.state ?? .empty
             return Light(slot: index + 1, color: colors[status.rawValue] ?? status.hex, state: status.rawValue)
@@ -316,19 +387,25 @@ struct DeckFrame: Codable, Equatable, Sendable {
     }
 }
 
-enum DeckInput: Equatable, Sendable {
+public enum DeckInput: Equatable, Sendable {
     case slot(Int), nextPage, previousPage, command(Int), refresh
 }
 
-struct ActionIntent: Identifiable, Sendable {
-    enum Target: Sendable {
+public struct ActionIntent: Identifiable, Sendable {
+    public enum Target: Sendable {
         case existing(threadID: String, title: String, project: DeckProject)
         case new(project: DeckProject)
     }
-    let id = UUID()
-    let target: Target
-    let prompt: String
-    var title: String {
+    public let id = UUID()
+    public let target: Target
+    public let prompt: String
+
+    public init(target: Target, prompt: String) {
+        self.target = target
+        self.prompt = prompt
+    }
+
+    public var title: String {
         switch target { case let .existing(_, title, _): "发送给：\(title)"; case let .new(project): "新建会话：\(project.name)" }
     }
 }

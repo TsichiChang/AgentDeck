@@ -2,7 +2,7 @@ import AppKit
 import ServiceManagement
 import SwiftUI
 
-enum SettingsPane: String, CaseIterable, Identifiable, Hashable, Sendable {
+public enum SettingsPane: String, CaseIterable, Identifiable, Hashable, Sendable {
     case general
     case workspaces
     case hardware
@@ -10,9 +10,9 @@ enum SettingsPane: String, CaseIterable, Identifiable, Hashable, Sendable {
     case profiles
     case permissions
 
-    var id: String { rawValue }
+    public var id: String { rawValue }
 
-    var title: String {
+    public var title: String {
         switch self {
         case .general: "通用与菜单栏"
         case .workspaces: "项目与槽位"
@@ -23,18 +23,18 @@ enum SettingsPane: String, CaseIterable, Identifiable, Hashable, Sendable {
         }
     }
 
-    var subtitle: String {
+    public var subtitle: String {
         switch self {
         case .general: "外观、菜单栏样式与启动方式"
         case .workspaces: "监控工程与 A1–A6 槽位绑定"
-        case .hardware: "MADE90 键盘与顶部 201 颗光幕"
+        case .hardware: "MADE90 顶部 201 颗氛围光幕"
         case .automation: "同步节奏、快捷键与系统通知"
         case .profiles: "保存与切换场景方案"
         case .permissions: "按需授予 macOS 系统权限"
         }
     }
 
-    var icon: String {
+    public var icon: String {
         switch self {
         case .general: "gearshape.fill"
         case .workspaces: "folder.fill"
@@ -45,20 +45,20 @@ enum SettingsPane: String, CaseIterable, Identifiable, Hashable, Sendable {
         }
     }
 
-    var shortcutNumber: Int {
+    public var shortcutNumber: Int {
         (Self.allCases.firstIndex(of: self) ?? 0) + 1
     }
 }
 
-struct SettingsSearchEntry: Identifiable, Hashable, Sendable {
-    let id: String
-    let pane: SettingsPane
-    let title: String
-    let subtitle: String
-    let keywords: [String]
+public struct SettingsSearchEntry: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let pane: SettingsPane
+    public let title: String
+    public let subtitle: String
+    public let keywords: [String]
     private let searchableText: String
 
-    init(id: String, pane: SettingsPane, title: String, subtitle: String, keywords: [String]) {
+    public init(id: String, pane: SettingsPane, title: String, subtitle: String, keywords: [String]) {
         self.id = id
         self.pane = pane
         self.title = title
@@ -67,7 +67,7 @@ struct SettingsSearchEntry: Identifiable, Hashable, Sendable {
         self.searchableText = ([title, subtitle, pane.title] + keywords).joined(separator: " ").lowercased()
     }
 
-    func matches(_ query: String) -> Bool {
+    public func matches(_ query: String) -> Bool {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return true }
         let tokens = trimmed.lowercased().split(whereSeparator: \.isWhitespace)
@@ -75,8 +75,8 @@ struct SettingsSearchEntry: Identifiable, Hashable, Sendable {
     }
 }
 
-enum SettingsSearchIndex {
-    static let all: [SettingsSearchEntry] = [
+public enum SettingsSearchIndex {
+    public static let all: [SettingsSearchEntry] = [
         // General
         SettingsSearchEntry(id: "appearance", pane: .general, title: "外观主题", subtitle: "跟随系统、浅色或深色", keywords: ["theme", "dark", "light", "appearance", "暗黑", "深色", "浅色", "主题"]),
         SettingsSearchEntry(id: "menubar-style", pane: .general, title: "菜单栏状态样式", subtitle: "图标与计数、状态光点或极简图标", keywords: ["menubar", "status", "icon", "badge", "notch", "菜单栏", "图标", "计数", "光点"]),
@@ -90,8 +90,6 @@ enum SettingsSearchIndex {
         SettingsSearchEntry(id: "slot-bindings", pane: .workspaces, title: "A1–A6 槽位工程绑定", subtitle: "将 A1–A6 固定绑定到特定工程或保持默认 ⌘1–6", keywords: ["a1", "a2", "a3", "a4", "a5", "a6", "slot", "bind", "cmd", "槽位", "绑定"]),
 
         // Hardware
-        SettingsSearchEntry(id: "made90-hid", pane: .hardware, title: "MADE90 原生键盘接入（0xFF00）", subtitle: "有线 USB Codex 协议与六键状态灯", keywords: ["made90", "usb", "hid", "0xff00", "codex", "keyboard", "键盘", "实体"]),
-        SettingsSearchEntry(id: "made90-commands", pane: .hardware, title: "ACT06–ACT12 功能键映射", subtitle: "将硬件功能键映射到快捷命令 C1–C7（仅准备草稿）", keywords: ["made90", "act06", "act12", "macro", "command", "功能键", "映射", "宏"]),
         SettingsSearchEntry(id: "made90-ambient", pane: .hardware, title: "顶部 201 颗氛围灯控制（0xFF60）", subtitle: "接管顶部光学光幕并按 Agent 状态动态渲染", keywords: ["made90", "201", "led", "ambient", "0xff60", "light", "rgb", "氛围灯", "光幕", "灯光"]),
 
         // Automation
@@ -104,12 +102,11 @@ enum SettingsSearchIndex {
 
         // Permissions
         SettingsSearchEntry(id: "perm-accessibility", pane: .permissions, title: "辅助功能权限", subtitle: "用于未绑定槽位切到 T3 并触发 ⌘1–6", keywords: ["accessibility", "ax", "privacy", "辅助功能", "权限"]),
-        SettingsSearchEntry(id: "perm-input", pane: .permissions, title: "输入监控权限", subtitle: "用于读取 MADE90 0xFF00 专有接口事件", keywords: ["input", "monitoring", "hid", "listen", "输入监控", "权限"]),
         SettingsSearchEntry(id: "perm-notifications", pane: .permissions, title: "系统通知权限", subtitle: "允许 macOS 推送状态变更横幅提醒", keywords: ["notification", "permission", "通知权限"]),
         SettingsSearchEntry(id: "perm-tcc-reset", pane: .permissions, title: "签名状态与清理旧授权", subtitle: "清理旧签名残留的 TCC 缓存、访达定位与重启应用", keywords: ["tcc", "tccutil", "sign", "codesign", "relaunch", "finder", "清理", "签名", "重启", "访达"])
     ]
 
-    static func search(_ query: String) -> [SettingsSearchEntry] {
+    public static func search(_ query: String) -> [SettingsSearchEntry] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
         return all.filter { $0.matches(trimmed) }
@@ -206,7 +203,6 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let loginManager = LaunchAtLoginManager()
     private let visibility = DeckWindowVisibility(isVisible: false)
     private let onOpenLighting: () -> Void
-    private let onOpenSimulator: () -> Void
     private var window: NSWindow?
     var onVisibilityChanged: ((Bool) -> Void)?
 
@@ -214,14 +210,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         store: DeckStore,
         deckUI: DeckViewState,
         permissions: DeckPermissionsMonitor,
-        onOpenLighting: @escaping () -> Void,
-        onOpenSimulator: @escaping () -> Void
+        onOpenLighting: @escaping () -> Void
     ) {
         self.store = store
         self.deckUI = deckUI
         self.permissions = permissions
         self.onOpenLighting = onOpenLighting
-        self.onOpenSimulator = onOpenSimulator
         super.init()
     }
 
@@ -253,8 +247,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             navigation: navigation,
             loginManager: loginManager,
             visibility: visibility,
-            openLighting: { [weak self] in self?.onOpenLighting() },
-            openSimulator: { [weak self] in self?.onOpenSimulator() }
+            openLighting: { [weak self] in self?.onOpenLighting() }
         )
         let hosting = NSHostingController(rootView: rootView)
         let win = NSWindow(contentViewController: hosting)

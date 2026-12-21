@@ -18,8 +18,6 @@ import Foundation
     @Published private(set) var lastRefresh: Date?
     @Published var message: String?
     @Published var hotkeyMessage: String?
-    @Published var hardwareMessage = "实体键盘接入未启用。"
-    @Published private(set) var hardwareConnected = false
     @Published var ambientMessage = "顶部氛围灯接入未启用。"
     let ambientLive = AmbientLiveState()
     private let client: any T3Serving
@@ -79,14 +77,6 @@ import Foundation
     var pendingCount: Int { board.pendingCount }
     var runningCount: Int { board.runningCount }
     var errorCount: Int { board.errorCount }
-    var isHardwareConnected: Bool {
-        preferences.nativeKeyboard && hardwareConnected
-    }
-    func setHardwareConnected(_ connected: Bool) {
-        guard hardwareConnected != connected else { return }
-        hardwareConnected = connected
-        publishBoardUpdate()
-    }
     var isAmbientHardwareActive: Bool {
         preferences.nativeAmbient && ambientLive.snapshot.hardwareActive
     }
