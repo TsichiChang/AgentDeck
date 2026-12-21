@@ -69,6 +69,8 @@ public final class DeckStore: ObservableObject {
     private var transitions = SessionTransitions()
     private var lastDesktopWarning: String?
     private var surfaces: [RegisteredDisplaySurface] = []
+    private var attentionCycleSnapshotIDs: Set<String> = []
+    private var nextAttentionSuccessorIDs: [String] = []
 
     public var isWindowVisible: () -> Bool = { true }
     public var didUpdate: (() -> Void)?
@@ -98,6 +100,9 @@ public final class DeckStore: ObservableObject {
         preferences = loaded.value
         message = loaded.warning
         board.setFavorites(preferences.favorites)
+        keyIndicatorProvider = { [weak self] sessions, attention in
+            self?.computeBoundKeyIndicators(sessions: sessions, attentionQueue: attention) ?? [:]
+        }
         surfaceSnapshot = buildSurfaceSnapshot(ambientHardwareActive: false)
         registerSurface(dashboardSurface)
 
@@ -144,6 +149,38 @@ public final class DeckStore: ObservableObject {
             mapped[key] = .state(state)
         }
         setKeyIndicators(mapped)
+    }
+
+    public func computeBoundKeyIndicators(
+        sessions: [DeckSession],
+        attentionQueue: [DeckSession]
+    ) -> [Made90Key: DeckKeyIndicator] {
+        var indicators: [Made90Key: DeckKeyIndicator] = [:]
+
+        for anchor in preferences.anchors {
+            guard let physicalKey = anchor.resolvedMade90Key else { continue }
+            let matches = Self.sortForAnchorPriority(
+                sessions.filter { !$0.isStale && anchor.matches($0) }
+            )
+            guard let top = matches.first else { continue }
+            let effectiveState: DeckState
+            switch top.state {
+            case .error:
+                effectiveState = top.hasUnseenError ? .error : .idle
+            case .finished:
+                effectiveState = top.hasUnseenFinished ? .finished : .idle
+            case .waitingInput, .working, .idle, .stale:
+                effectiveState = top.state
+            }
+            indicators[physicalKey] = .state(effectiveState)
+        }
+
+        if let attentionKey = preferences.hotkeyBindings.resolvedAttentionIndicatorKey,
+           let topPending = attentionQueue.first {
+            indicators[attentionKey] = .state(topPending.state)
+        }
+
+        return indicators
     }
 
     private func buildSurfaceSnapshot(ambientHardwareActive: Bool? = nil) -> DeckSurfaceSnapshot {
@@ -423,7 +460,7 @@ public final class DeckStore: ObservableObject {
         }
 
         var nextBoard = board
-        nextBoard.replace(projected, favorites: preferences.favorites, autoSort: preferences.liveSlotOrder)
+        nextBoard.replace(projected, favorites: preferences.favorites, autoSort: true)
         let boardChanged = (nextBoard != board)
         if boardChanged {
             board = nextBoard
@@ -452,7 +489,7 @@ public final class DeckStore: ObservableObject {
             return copy
         }
         var nextBoard = board
-        nextBoard.replace(updated, favorites: preferences.favorites, autoSort: preferences.liveSlotOrder)
+        nextBoard.replace(updated, favorites: preferences.favorites, autoSort: true)
         if nextBoard != board {
             board = nextBoard
             publishBoardUpdate()
@@ -461,20 +498,41 @@ public final class DeckStore: ObservableObject {
 
     @discardableResult
     public func activateNextAttentionSession() -> DeckSession? {
-        guard let next = attentionQueue.first else { return nil }
-        selectSession(next.id, acknowledge: true)
-        openSession(next)
-        return next
+        let queue = attentionQueue
+        guard !queue.isEmpty else {
+            attentionCycleSnapshotIDs.removeAll()
+            nextAttentionSuccessorIDs.removeAll()
+            return nil
+        }
+        let routable = queue.filter { $0.host.supportsJump }
+        let candidates = routable.isEmpty ? queue : routable
+
+        let chosenIndex: Int
+        if !attentionCycleSnapshotIDs.contains(candidates[0].id) {
+            chosenIndex = 0
+        } else if let nextMatch = nextAttentionSuccessorIDs.lazy.compactMap({ succID in
+            candidates.firstIndex(where: { $0.id == succID })
+        }).first {
+            chosenIndex = nextMatch
+        } else {
+            chosenIndex = 0
+        }
+
+        let chosen = candidates[chosenIndex]
+        attentionCycleSnapshotIDs = Set(candidates.map(\.id))
+        if chosenIndex + 1 < candidates.count {
+            nextAttentionSuccessorIDs = Array(candidates[(chosenIndex + 1)...].map(\.id))
+        } else {
+            nextAttentionSuccessorIDs = []
+        }
+
+        selectSession(chosen.id, acknowledge: true)
+        openSession(chosen)
+        return chosen
     }
 
     public func input(_ input: DeckInput) {
         switch input {
-        case .slot(let index):
-            board.selectVisible(at: index)
-            if let selected = board.selection {
-                acknowledgeSession(selected.id)
-            }
-            publishBoardUpdate()
         case .command(let index):
             guard canUseQuickCommandsOnSelection else { return }
             if preferences.commands.indices.contains(index) {
@@ -527,17 +585,6 @@ public final class DeckStore: ObservableObject {
     public func addProject(_ path: String) -> Bool { edit(.addProject(path)) }
     public func removeProject(_ id: UUID) { edit(.removeProject(id)) }
 
-    public func bindSlot(_ index: Int, to project: DeckProject?) {
-        guard let project else { _ = edit(.bindSlotProject(index, nil)); return }
-        if let existing = preferences.projects.first(where: { $0.path == project.path }) {
-            _ = edit(.bindSlotProject(index, existing.id))
-            return
-        }
-        guard edit(.addProject(project.path)),
-              let added = preferences.projects.first(where: { $0.path == project.path }) else { return }
-        _ = edit(.bindSlotProject(index, added.id))
-    }
-
     @discardableResult
     public func edit(_ edit: PreferenceEdit) -> Bool {
         let previous = preferences
@@ -552,7 +599,7 @@ public final class DeckStore: ObservableObject {
             }
         }
         if previous.favorites != preferences.favorites {
-            board.setFavorites(preferences.favorites, autoSort: preferences.liveSlotOrder)
+            board.setFavorites(preferences.favorites, autoSort: true)
         }
         let previousT3Enabled = previous.isT3Enabled(detectedAvailable: t3Availability.isAvailable)
         let currentT3Enabled = isT3Enabled
@@ -564,7 +611,6 @@ public final class DeckStore: ObservableObject {
             commands.cancel()
         }
         if previous.projects != preferences.projects
-            || previous.liveSlotOrder != preferences.liveSlotOrder
             || previousT3Enabled != currentT3Enabled,
            let latestSnapshot {
             ingestSnapshot(latestSnapshot)
@@ -572,7 +618,8 @@ public final class DeckStore: ObservableObject {
         if !removed.isEmpty
             || previousT3Enabled != currentT3Enabled
             || previous.t3IntegrationEnabled != preferences.t3IntegrationEnabled
-            || previous.slotProjects != preferences.slotProjects
+            || previous.hotkeyBindings != preferences.hotkeyBindings
+            || previous.anchors != preferences.anchors
             || previous.favorites != preferences.favorites
             || previous.ambientEnabled != preferences.ambientEnabled
             || previous.nativeAmbient != preferences.nativeAmbient
@@ -669,46 +716,118 @@ public final class DeckStore: ObservableObject {
         } catch { message = error.localizedDescription }
     }
 
-    public func activateSlot(_ index: Int) {
-        guard index >= 0 else { return }
-        guard let project = preferences.slotProject(at: index) else {
-            board.selectVisible(at: index)
-            if let selected = board.selection {
-                acknowledgeSession(selected.id)
-                if !isT3Enabled || selected.host.kind != .t3 {
-                    publishBoardUpdate()
-                    Task { await openInHost(session: selected) }
-                    return
-                }
+    // MARK: - Variable 0…N Spatial Anchors & T3 Shortcuts
+
+    public func anchors(matching session: DeckSession) -> [DeckAnchor] {
+        preferences.anchors.filter { $0.matches(session) }
+    }
+
+    public static func anchorUrgencyTier(for session: DeckSession) -> Int {
+        guard !session.isStale else { return 5 }
+        switch session.state {
+        case .waitingInput:
+            return 0
+        case .error:
+            return session.hasUnseenError ? 1 : 4
+        case .finished:
+            return session.hasUnseenFinished ? 2 : 4
+        case .working:
+            return 3
+        case .idle:
+            return 4
+        case .stale:
+            return 5
+        }
+    }
+
+    public static func sortForAnchorPriority(_ sessions: [DeckSession]) -> [DeckSession] {
+        sessions.sorted { lhs, rhs in
+            let lTier = anchorUrgencyTier(for: lhs)
+            let rTier = anchorUrgencyTier(for: rhs)
+            if lTier != rTier { return lTier < rTier }
+            if lhs.host.supportsJump != rhs.host.supportsJump {
+                return lhs.host.supportsJump && !rhs.host.supportsJump
             }
-            publishBoardUpdate()
-            guard isT3Enabled, index < 6 else { return }
-            Task {
-                if let warning = await desktop.activateAndSelectShortcut(index + 1) {
-                    lastDesktopWarning = warning
-                    message = warning
-                } else if let lastDesktopWarning, message == lastDesktopWarning {
-                    self.lastDesktopWarning = nil
-                    message = nil
-                }
+            if lhs.pendingBlockers.count != rhs.pendingBlockers.count {
+                return lhs.pendingBlockers.count > rhs.pendingBlockers.count
             }
-            return
+            if lhs.updatedAt != rhs.updatedAt {
+                return lhs.updatedAt > rhs.updatedAt
+            }
+            return lhs.id < rhs.id
         }
-        if let existing = board.bestSession(forProject: project.id, favorites: preferences.favorites) {
-            selectSession(existing.id, acknowledge: true)
-            Task { await openInHost(session: existing) }
-            return
+    }
+
+    public func matchingSessions(for anchor: DeckAnchor) -> [DeckSession] {
+        let activeMatches = sessions.filter { !$0.isStale && anchor.matches($0) }
+        return Self.sortForAnchorPriority(activeMatches)
+    }
+
+    public func primarySession(for anchor: DeckAnchor) -> DeckSession? {
+        matchingSessions(for: anchor).first
+    }
+
+    @discardableResult
+    public func activateAnchor(_ anchor: DeckAnchor) async -> HostJumpOutcome? {
+        let matches = matchingSessions(for: anchor)
+        if !matches.isEmpty {
+            let chosen = matches.first(where: { $0.host.supportsJump }) ?? matches[0]
+            selectSession(chosen.id, acknowledge: true)
+            return await openInHost(session: chosen)
         }
-        guard isT3Enabled else {
-            message = "「\(project.name)」暂无活跃会话（T3 集成未启用）。"
-            return
+
+        switch anchor.target {
+        case .workspace(let path, let preferredHost):
+            return await openNewSessionInHost(workspacePath: path, preferredHost: preferredHost)
+        case .session(let sessionId, let titleHint):
+            let display = titleHint?.nonEmptyTrimmed ?? sessionId
+            message = "Anchor「\(anchor.label)」指向的会话（\(display)）当前不在线。"
+            return nil
         }
+    }
+
+    public func triggerAnchor(id: UUID) {
+        guard let anchor = preferences.anchors.first(where: { $0.id == id }) else { return }
         Task {
-            let outcome = await openNewSessionInHost(workspacePath: project.path, preferredHost: .t3)
-            if outcome.didJump {
-                message = "「\(project.name)」暂无活跃会话，已在 T3 打开该项目准备新建会话。"
+            _ = await activateAnchor(anchor)
+        }
+    }
+
+    public func triggerT3SidebarShortcut(_ slot: Int) {
+        guard isT3Enabled, (1...9).contains(slot) else { return }
+        Task {
+            if let warning = await desktop.activateAndSelectShortcut(slot) {
+                lastDesktopWarning = warning
+                message = warning
+            } else if let lastDesktopWarning, message == lastDesktopWarning {
+                self.lastDesktopWarning = nil
+                message = nil
             }
         }
+    }
+
+    @discardableResult
+    public func triggerT3HostCommandShortcut(id: UUID) -> Bool {
+        guard isT3Enabled,
+              let command = preferences.commands.first(where: { $0.id == id }) else {
+            return false
+        }
+        let targetSession: DeckSession?
+        if let current = selection, canSendHostAction(to: current) {
+            targetSession = current
+        } else {
+            targetSession = attentionQueue.first(where: { canSendHostAction(to: $0) })
+                ?? sessions.first(where: { canSendHostAction(to: $0) })
+        }
+        guard let targetSession else {
+            message = "当前没有可接收 T3 指令的活跃 T3 会话。"
+            return false
+        }
+        if selectedID != targetSession.id {
+            selectSession(targetSession.id, acknowledge: false)
+        }
+        prepareSend(command.prompt)
+        return intent != nil
     }
 
     /// Confirmation-free workspace opener for empty-workspace new-session launch (Ticket #5 & Ticket #6 Anchors).
@@ -736,6 +855,12 @@ public final class DeckStore: ObservableObject {
             message = msg
         }
         return outcome
+    }
+
+    @discardableResult
+    public func jumpSilently(to session: DeckSession) async -> HostJumpOutcome {
+        acknowledgeSession(session.id)
+        return await openInHost(session: session)
     }
 
     public func openSession(_ session: DeckSession) {

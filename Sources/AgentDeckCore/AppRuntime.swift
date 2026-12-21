@@ -4,86 +4,18 @@ import Made90Lighting
 import SwiftUI
 @preconcurrency import UserNotifications
 
-@MainActor final class Hotkeys {
-    private var handler: EventHandlerRef?
-    private var refs: [EventHotKeyRef] = []
-    private let bindings: [(code: Int, name: String, input: DeckInput?)] = [
-        (kVK_ANSI_1, "1", .slot(0)), (kVK_ANSI_2, "2", .slot(1)), (kVK_ANSI_3, "3", .slot(2)),
-        (kVK_ANSI_4, "4", .slot(3)), (kVK_ANSI_5, "5", .slot(4)), (kVK_ANSI_6, "6", .slot(5)),
-        (kVK_ANSI_D, "D", nil),
-        (kVK_ANSI_Q, "Q", .command(0)), (kVK_ANSI_W, "W", .command(1)), (kVK_ANSI_E, "E", .command(2)),
-        (kVK_ANSI_R, "R", .command(3)), (kVK_ANSI_T, "T", .command(4)), (kVK_ANSI_Y, "Y", .command(5)),
-        (kVK_ANSI_U, "U", .command(6)),
-        (kVK_ANSI_0, "0", .refresh)
-    ]
-    var action: ((DeckInput?) -> Void)?
-    private func dispatch(_ id: Int) {
-        guard bindings.indices.contains(id - 1) else { return }
-        action?(bindings[id - 1].input)
-    }
-    func register() -> String {
-        unregister()
-        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        let result = InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
-            guard let event, let context else { return OSStatus(eventNotHandledErr) }
-            var hotkeyID = EventHotKeyID()
-            let result = GetEventParameter(
-                event,
-                EventParamName(kEventParamDirectObject),
-                EventParamType(typeEventHotKeyID),
-                nil,
-                MemoryLayout<EventHotKeyID>.size,
-                nil,
-                &hotkeyID
-            )
-            guard result == noErr, hotkeyID.signature == 0x4147444B else { return OSStatus(eventNotHandledErr) }
-            let rawContext = UInt(bitPattern: context)
-            let id = Int(hotkeyID.id)
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    guard let ptr = UnsafeMutableRawPointer(bitPattern: rawContext) else { return }
-                    let owner = Unmanaged<Hotkeys>.fromOpaque(ptr).takeUnretainedValue()
-                    owner.dispatch(id)
-                }
-            }
-            return noErr
-        }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &handler)
-        guard result == noErr else { return "全局快捷键注册失败（\(result)）。" }
-        var failed: [String] = []
-        for (index, binding) in bindings.enumerated() {
-            var ref: EventHotKeyRef?
-            let id = EventHotKeyID(signature: 0x4147444B, id: UInt32(index + 1))
-            let status = RegisterEventHotKey(
-                UInt32(binding.code),
-                UInt32(controlKey | optionKey | cmdKey),
-                id,
-                GetApplicationEventTarget(),
-                0,
-                &ref
-            )
-            if status == noErr, let ref { refs.append(ref) } else { failed.append(binding.name) }
-        }
-        return failed.isEmpty
-            ? "已注册 \(refs.count) 个全局快捷键。"
-            : "已注册 \(refs.count)/\(bindings.count)；冲突或不可用：\(failed.joined(separator: ", "))。"
-    }
-    func unregister() {
-        for ref in refs { UnregisterEventHotKey(ref) }; refs.removeAll()
-        if let handler { RemoveEventHandler(handler); self.handler = nil }
-    }
-}
-
 @MainActor final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var store: DeckStore!
     private var window: NSWindow!
     private var menuBar: MenuBarController!
     private var settingsWindow: SettingsWindowController!
+    private var hotkeyCenter: HotkeyCenter!
+    private var quickSwitcher: QuickSwitcherPanelController!
+    private var commandConfirmationPanel: CommandConfirmationPanelController!
     private let deckUI = DeckViewState()
     private let permissions = DeckPermissionsMonitor()
     private let windowVisibility = DeckWindowVisibility(isVisible: false)
-    private let hotkeys = Hotkeys()
     private let ambient = Made90LightingAdapter()
-    private var hotkeysEnabled = false
     private var notificationsEnabled = false
     private var notificationAllowed = false
     private var notificationGeneration = 0
@@ -123,10 +55,20 @@ import SwiftUI
         window.isReleasedWhenClosed = false
         window.center()
 
+        hotkeyCenter = HotkeyCenter(
+            store: store,
+            registrar: MacCarbonHotkeyRegistrar(),
+            symbolicProvider: MacSymbolicHotKeyProvider()
+        )
+        quickSwitcher = QuickSwitcherPanelController(store: store)
+        commandConfirmationPanel = CommandConfirmationPanelController(store: store)
+
         settingsWindow = SettingsWindowController(
             store: store,
             deckUI: deckUI,
             permissions: permissions,
+            hotkeyCenter: hotkeyCenter,
+            onOpenQuickSwitcher: { [weak self] in self?.quickSwitcher.show() },
             onOpenLighting: { [weak self] in self?.showDashboard(tab: 2) }
         )
 
@@ -135,6 +77,7 @@ import SwiftUI
             permissions: permissions,
             actions: .init(
                 openDashboard: { [weak self] in self?.showDashboard(tab: 0) },
+                openQuickSwitcher: { [weak self] in self?.quickSwitcher.show() },
                 inspectSession: { [weak self] session in
                     guard let self else { return }
                     self.store.selectSession(session.id)
@@ -160,6 +103,7 @@ import SwiftUI
         }
         menuBar.onVisibilityChanged = handleAnyVisibilityChange
         settingsWindow.onVisibilityChanged = handleAnyVisibilityChange
+        quickSwitcher.onVisibilityChanged = handleAnyVisibilityChange
 
         permissions.onSnapshotChanged = { [weak self] snapshot in
             guard let self else { return }
@@ -186,10 +130,19 @@ import SwiftUI
             guard let self else { return }
             self.ambient.triggerPreview(request, config: self.store.preferences.lighting)
         }
-        hotkeys.action = { [weak self] input in
+        hotkeyCenter.onSummonQuickSwitcher = { [weak self] in
+            self?.quickSwitcher.toggle()
+        }
+        hotkeyCenter.onToggleDashboard = { [weak self] in
+            self?.toggleDashboard()
+        }
+        hotkeyCenter.onPresentCommandConfirmation = { [weak self] intent in
             guard let self else { return }
-            if let input { self.store.input(input) }
-            self.showDashboard(tab: 0)
+            if self.windowVisibility.isVisible {
+                self.showDashboard(tab: 0)
+            } else {
+                self.commandConfirmationPanel.present(intent: intent)
+            }
         }
         permissions.refresh()
         updatePreferences(requestPermission: false)
@@ -208,6 +161,7 @@ import SwiftUI
         let appItem = NSMenuItem()
         let appMenu = NSMenu(title: "AgentDeck")
         appMenu.addItem(withTitle: "打开主控制台", action: #selector(openMainWindow), keyEquivalent: "o")
+        appMenu.addItem(withTitle: "速切浮窗…", action: #selector(openQuickSwitcherMenuAction), keyEquivalent: "")
         appMenu.addItem(withTitle: "设置…", action: #selector(openSettingsMenuAction), keyEquivalent: ",")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "隐藏 AgentDeck", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
@@ -216,7 +170,7 @@ import SwiftUI
         appMenu.addItem(withTitle: "全部显示", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "退出 AgentDeck", action: #selector(quit), keyEquivalent: "q")
-        for item in appMenu.items where item.target == nil && (item.action == #selector(openMainWindow) || item.action == #selector(openSettingsMenuAction) || item.action == #selector(quit)) {
+        for item in appMenu.items where item.target == nil && (item.action == #selector(openMainWindow) || item.action == #selector(openQuickSwitcherMenuAction) || item.action == #selector(openSettingsMenuAction) || item.action == #selector(quit)) {
             item.target = self
         }
         appItem.submenu = appMenu
@@ -264,7 +218,10 @@ import SwiftUI
     }
 
     private func isAnyUIVisible() -> Bool {
-        windowVisibility.isVisible || menuBar.isPanelVisible || settingsWindow.isVisible
+        windowVisibility.isVisible
+            || menuBar.isPanelVisible
+            || settingsWindow.isVisible
+            || (quickSwitcher?.isVisible ?? false)
     }
 
     private func syncWindowVisibility() {
@@ -289,6 +246,19 @@ import SwiftUI
         showDashboard(tab: nil)
     }
 
+    @objc private func openQuickSwitcherMenuAction() {
+        quickSwitcher?.toggle()
+    }
+
+    private func toggleDashboard() {
+        if window.isVisible && window.isKeyWindow && !NSApp.isHidden {
+            window.orderOut(nil)
+            windowVisibility.update(false)
+        } else {
+            showDashboard(tab: 0)
+        }
+    }
+
     private func showDashboard(tab: Int? = nil) {
         if let tab { deckUI.tab = tab }
         NSApp.activate(ignoringOtherApps: true)
@@ -308,11 +278,7 @@ import SwiftUI
     @objc private func quit() { NSApp.terminate(nil) }
 
     private func updatePreferences(requestPermission: Bool = true) {
-        if store.preferences.globalHotkeys != hotkeysEnabled {
-            hotkeysEnabled = store.preferences.globalHotkeys
-            if hotkeysEnabled { store.hotkeyMessage = hotkeys.register() }
-            else { hotkeys.unregister(); store.hotkeyMessage = "全局快捷键已关闭。" }
-        }
+        hotkeyCenter?.sync()
         if store.preferences.notifications != notificationsEnabled {
             notificationsEnabled = store.preferences.notifications
             notificationAllowed = permissions.snapshot.notifications.isGranted
@@ -356,10 +322,12 @@ import SwiftUI
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ notification: Notification) {
+        quickSwitcher?.close()
+        commandConfirmationPanel?.close()
         menuBar?.shutdown()
         ambient.stopSynchronously()
         store.stopMonitoring(synchronously: true)
-        hotkeys.unregister()
+        hotkeyCenter?.unregisterAll()
     }
 }
 

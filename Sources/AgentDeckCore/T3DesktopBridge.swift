@@ -6,7 +6,7 @@ import Foundation
 /// Abstracts macOS desktop interaction with the T3 Code app so tests stay pure
 /// and never launch external applications or synthesize keyboard events.
 public protocol T3DesktopControlling: Sendable {
-    /// Show T3 Code and press Cmd+1...Cmd+6. Returns nil on success or a user-facing message.
+    /// Show T3 Code and press Cmd+1...Cmd+9. Returns nil on success or a user-facing message.
     @MainActor func activateAndSelectShortcut(_ slotNumber: Int) async -> String?
     /// Open a specific thread link in T3 Code Desktop (or fallback URL handler).
     @MainActor func openThread(_ session: DeckSession) async -> Bool
@@ -21,16 +21,27 @@ public struct NoopT3DesktopController: T3DesktopControlling {
     @MainActor public func activateApp() async -> Bool { false }
 }
 
-@MainActor final class MacT3DesktopController: T3DesktopControlling {
+@MainActor public final class MacT3DesktopController: T3DesktopControlling {
     private static let bundleID = "com.t3tools.t3code"
-    private static let slotKeyCodes: [Int: CGKeyCode] = [
-        1: CGKeyCode(kVK_ANSI_1),
-        2: CGKeyCode(kVK_ANSI_2),
-        3: CGKeyCode(kVK_ANSI_3),
-        4: CGKeyCode(kVK_ANSI_4),
-        5: CGKeyCode(kVK_ANSI_5),
-        6: CGKeyCode(kVK_ANSI_6)
+    /// Exact non-contiguous Apple ANSI Carbon virtual keycodes for `1…9`:
+    /// `0x12, 0x13, 0x14, 0x15, 0x17, 0x16, 0x1A, 0x1C, 0x19`.
+    nonisolated public static let sidebarKeyCodes: [Int: CGKeyCode] = [
+        1: CGKeyCode(kVK_ANSI_1), // 0x12
+        2: CGKeyCode(kVK_ANSI_2), // 0x13
+        3: CGKeyCode(kVK_ANSI_3), // 0x14
+        4: CGKeyCode(kVK_ANSI_4), // 0x15
+        5: CGKeyCode(kVK_ANSI_5), // 0x17
+        6: CGKeyCode(kVK_ANSI_6), // 0x16
+        7: CGKeyCode(kVK_ANSI_7), // 0x1A
+        8: CGKeyCode(kVK_ANSI_8), // 0x1C
+        9: CGKeyCode(kVK_ANSI_9)  // 0x19
     ]
+
+    nonisolated public static func keyCode(forSidebarDigit digit: Int) -> CGKeyCode? {
+        sidebarKeyCodes[digit]
+    }
+
+    public init() {}
     private var promptedAccessibility = false
     private var latestShortcutID: UInt64 = 0
     private var inFlightShortcut: Task<Void, Never>?
@@ -54,7 +65,7 @@ public struct NoopT3DesktopController: T3DesktopControlling {
             || (front.localizedName ?? "").localizedCaseInsensitiveContains("T3 Code")
     }
 
-    func activateApp() async -> Bool {
+    public func activateApp() async -> Bool {
         if isFrontmost(), runningApp()?.isHidden != true {
             return true
         }
@@ -86,8 +97,8 @@ public struct NoopT3DesktopController: T3DesktopControlling {
         return isFrontmost()
     }
 
-    func activateAndSelectShortcut(_ slotNumber: Int) async -> String? {
-        guard let keyCode = Self.slotKeyCodes[slotNumber] else { return "无效的槽位快捷键 ⌘\(slotNumber)。" }
+    public func activateAndSelectShortcut(_ slotNumber: Int) async -> String? {
+        guard let keyCode = Self.sidebarKeyCodes[slotNumber] else { return "无效的 T3 侧边栏快切编号 ⌘\(slotNumber)（仅支持 1–9）。" }
         latestShortcutID &+= 1
         let requestID = latestShortcutID
         let previous = inFlightShortcut
@@ -134,7 +145,7 @@ public struct NoopT3DesktopController: T3DesktopControlling {
         return nil
     }
 
-    func openThread(_ session: DeckSession) async -> Bool {
+    public func openThread(_ session: DeckSession) async -> Bool {
         guard let raw = session.externalLink, let url = URL(string: raw),
               (url.scheme == "https" && url.host == "app.t3.codes") || url.scheme == "t3code" else {
             return false

@@ -64,10 +64,6 @@ final class Ticket2SeamsTests: XCTestCase {
         XCTAssertEqual(snap.grantedCount, 1)
 
         var prefs = DeckPreferences.initial(project: "/tmp/repo")
-        let projectID = prefs.projects[0].id
-        for slot in 1...6 {
-            prefs.slotProjects[String(slot)] = projectID
-        }
         prefs.nativeAmbient = true
         prefs.notifications = true
 

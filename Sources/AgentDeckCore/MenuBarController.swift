@@ -196,6 +196,7 @@ final class MenuBarController: NSObject, DisplaySurface {
 
     struct Actions {
         let openDashboard: () -> Void
+        let openQuickSwitcher: () -> Void
         let inspectSession: (DeckSession) -> Void
         let prepareCommand: (DeckSession, String) -> Void
         let openSettings: (SettingsPane) -> Void
@@ -359,6 +360,10 @@ final class MenuBarController: NSObject, DisplaySurface {
             onOpenDashboard: { [weak self] in
                 self?.closePanel()
                 self?.actions.openDashboard()
+            },
+            onOpenQuickSwitcher: { [weak self] in
+                self?.closePanel()
+                self?.actions.openQuickSwitcher()
             },
             onInspectSession: { [weak self] session in
                 self?.closePanel()
@@ -620,6 +625,10 @@ final class MenuBarController: NSObject, DisplaySurface {
         openItem.target = self
         menu.addItem(openItem)
 
+        let quickSwitchItem = NSMenuItem(title: "打开速切浮窗（Quick Switcher）…", action: #selector(contextOpenQuickSwitcher), keyEquivalent: "")
+        quickSwitchItem.target = self
+        menu.addItem(quickSwitchItem)
+
         let refreshItem = NSMenuItem(title: "刷新工作区目录", action: #selector(contextRefresh), keyEquivalent: "r")
         refreshItem.target = self
         menu.addItem(refreshItem)
@@ -671,6 +680,7 @@ final class MenuBarController: NSObject, DisplaySurface {
     }
 
     @objc private func contextOpenDashboard() { actions.openDashboard() }
+    @objc private func contextOpenQuickSwitcher() { actions.openQuickSwitcher() }
     @objc private func contextRefresh() { store.input(.refresh) }
     @objc private func contextTogglePin() {
         interaction.isPinned.toggle()
