@@ -1,7 +1,7 @@
 .DS_Store
 .build/
 .swiftpm/
-dist/
+/dist/
 *.xcuserstate
 *.log
 *.local.json

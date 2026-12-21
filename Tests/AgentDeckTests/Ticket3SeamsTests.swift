@@ -588,20 +588,19 @@ final class Ticket3SeamsTests: XCTestCase {
         proc.arguments = [
             runtimeDir.appendingPathComponent("bin/agent-monitor.js").path,
             "hook",
-            "claude",
-            "--sync"
+            "claude"
         ]
         var env = ProcessInfo.processInfo.environment
         env["AGENT_MONITOR_SOCKET"] = socketPath
         env["AGENT_MONITOR_DISABLED"] = nil
         proc.environment = env
         let inPipe = Pipe()
+        inPipe.fileHandleForWriting.write(Data(payload.utf8))
+        try? inPipe.fileHandleForWriting.close()
         proc.standardInput = inPipe
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
         try proc.run()
-        inPipe.fileHandleForWriting.write(Data(payload.utf8))
-        try? inPipe.fileHandleForWriting.close()
         proc.waitUntilExit()
         XCTAssertEqual(proc.terminationStatus, 0)
     }
