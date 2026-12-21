@@ -30,7 +30,7 @@ public enum SettingsPane: String, CaseIterable, Identifiable, Hashable, Sendable
         case .general: "外观、菜单栏样式与启动方式"
         case .harnesses: "Claude / Codex / AGY / Pi 健康度与一键配置"
         case .workspaces: "监控工程与 A1–A6 槽位绑定"
-        case .hardware: "MADE90 顶部 201 颗氛围光幕"
+        case .hardware: "MADE90 201 颗环境灯箱与可选 97 键状态灯"
         case .automation: "全局快捷键与系统隐私通知"
         case .profiles: "保存与切换场景方案"
         case .permissions: "按需授予 macOS 系统权限"
@@ -98,7 +98,8 @@ public enum SettingsSearchIndex {
         SettingsSearchEntry(id: "slot-bindings", pane: .workspaces, title: "A1–A6 槽位工程绑定", subtitle: "将 A1–A6 固定绑定到特定工程或保持默认 ⌘1–6", keywords: ["a1", "a2", "a3", "a4", "a5", "a6", "slot", "bind", "cmd", "槽位", "绑定"]),
 
         // Hardware
-        SettingsSearchEntry(id: "made90-ambient", pane: .hardware, title: "顶部 201 颗氛围灯控制（0xFF60）", subtitle: "接管顶部光学光幕并按 Agent 状态动态渲染", keywords: ["made90", "201", "led", "ambient", "0xff60", "light", "rgb", "氛围灯", "光幕", "灯光"]),
+        SettingsSearchEntry(id: "made90-ambient", pane: .hardware, title: "顶部 201 颗氛围灯控制（0xFF60）", subtitle: "接管顶部光学光幕并按单一全局最高优状态动态渲染", keywords: ["made90", "201", "led", "ambient", "0xff60", "light", "rgb", "氛围灯", "光幕", "灯光", "灯箱"]),
+        SettingsSearchEntry(id: "made90-key-matrix", pane: .hardware, title: "MADE90 97 键矩阵状态灯（可选）", subtitle: "按需点亮已绑定的功能指示键并为其余按键铺设可配置的静默底色，默认关闭以保留原厂按键背光", keywords: ["made90", "97", "key", "matrix", "backlight", "background", "0xff60", "按键灯", "矩阵", "底色", "背光", "指示灯"]),
 
         // Automation
         SettingsSearchEntry(id: "global-hotkeys", pane: .automation, title: "全局快捷键（⌃⌥⌘）", subtitle: "系统级槽位切换、命令草稿、翻页与刷新热键", keywords: ["hotkey", "shortcut", "global", "ctrl", "option", "command", "快捷键", "热键"]),

@@ -5,6 +5,7 @@ public struct MenuBarStatusSignature: Equatable, Sendable {
     public let running: Int
     public let pending: Int
     public let errors: Int
+    public let finished: Int
     public let hasSyncError: Bool
     public let style: MenuBarDisplayStyle
     public let ambientActive: Bool
@@ -13,6 +14,7 @@ public struct MenuBarStatusSignature: Equatable, Sendable {
         running: Int,
         pending: Int,
         errors: Int,
+        finished: Int = 0,
         hasSyncError: Bool,
         style: MenuBarDisplayStyle,
         ambientActive: Bool
@@ -20,9 +22,22 @@ public struct MenuBarStatusSignature: Equatable, Sendable {
         self.running = running
         self.pending = pending
         self.errors = errors
+        self.finished = finished
         self.hasSyncError = hasSyncError
         self.style = style
         self.ambientActive = ambientActive
+    }
+
+    public init(snapshot: DeckSurfaceSnapshot) {
+        self.init(
+            running: snapshot.workingCount,
+            pending: snapshot.waitingInputCount,
+            errors: snapshot.unseenErrorCount,
+            finished: snapshot.unseenFinishedCount,
+            hasSyncError: snapshot.hasMonitorError,
+            style: snapshot.menuBarStyle,
+            ambientActive: snapshot.ambientHardwareActive
+        )
     }
 }
 
@@ -30,6 +45,7 @@ public enum MenuBarSemanticTone: Equatable, Sendable {
     case error
     case waiting
     case running
+    case finished
     case syncWarning
     case idle
 
@@ -38,6 +54,7 @@ public enum MenuBarSemanticTone: Equatable, Sendable {
         case .error: NSColor(srgbRed: 1.0, green: 0.23, blue: 0.19, alpha: 1.0)
         case .waiting: NSColor(srgbRed: 1.0, green: 0.62, blue: 0.04, alpha: 1.0)
         case .running: NSColor(srgbRed: 0.04, green: 0.52, blue: 1.0, alpha: 1.0)
+        case .finished: NSColor(srgbRed: 0.19, green: 0.82, blue: 0.35, alpha: 1.0)
         case .syncWarning: NSColor(srgbRed: 0.96, green: 0.62, blue: 0.04, alpha: 1.0)
         case .idle: nil
         }
@@ -49,6 +66,7 @@ public enum StatusBarIconRenderer {
         if state.errors > 0 { return .error }
         if state.pending > 0 { return .waiting }
         if state.running > 0 { return .running }
+        if state.finished > 0 { return .finished }
         if state.hasSyncError { return .syncWarning }
         return .idle
     }
@@ -58,6 +76,7 @@ public enum StatusBarIconRenderer {
         if state.errors > 0 { return " \(state.errors)" }
         if state.pending > 0 { return " \(state.pending)" }
         if state.running > 0 { return " \(state.running)" }
+        if state.finished > 0 { return " \(state.finished)" }
         return ""
     }
 
@@ -66,8 +85,9 @@ public enum StatusBarIconRenderer {
         if state.errors > 0 { parts.append("\(state.errors) 个异常") }
         if state.pending > 0 { parts.append("\(state.pending) 个等待处理") }
         if state.running > 0 { parts.append("\(state.running) 个工作中") }
+        if state.finished > 0 { parts.append("\(state.finished) 个待验收") }
         if parts.isEmpty {
-            parts.append(state.hasSyncError ? "T3 同步异常" : "全部会话空闲")
+            parts.append(state.hasSyncError ? "观测流连接异常" : "全部会话空闲")
         }
         if state.ambientActive {
             parts.append("MADE90 光幕已接管")
@@ -171,7 +191,9 @@ private final class TopAnchoredHostingController<Content: View>: NSHostingContro
 }
 
 @MainActor
-final class MenuBarController: NSObject {
+final class MenuBarController: NSObject, DisplaySurface {
+    let surfaceID = "menubar"
+
     struct Actions {
         let openDashboard: () -> Void
         let inspectSession: (DeckSession) -> Void
@@ -211,6 +233,8 @@ final class MenuBarController: NSObject {
             button.action = #selector(handleStatusItemClick(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
+        store.registerSurface(interaction)
+        store.registerSurface(self)
         updateStatusItem(force: true)
     }
 
@@ -218,15 +242,15 @@ final class MenuBarController: NSObject {
         panel?.isVisible ?? false
     }
 
+    func render(snapshot: DeckSurfaceSnapshot) {
+        applyStatusSignature(MenuBarStatusSignature(snapshot: snapshot), force: false)
+    }
+
     func updateStatusItem(force: Bool = false) {
-        let signature = MenuBarStatusSignature(
-            running: store.runningCount,
-            pending: store.pendingCount,
-            errors: store.errorCount,
-            hasSyncError: !store.errors.isEmpty,
-            style: store.preferences.menuBarStyle,
-            ambientActive: store.isAmbientHardwareActive
-        )
+        applyStatusSignature(MenuBarStatusSignature(snapshot: store.surfaceSnapshot), force: force)
+    }
+
+    private func applyStatusSignature(_ signature: MenuBarStatusSignature, force: Bool) {
         if !force, lastSignature == signature { return }
         lastSignature = signature
 
@@ -486,14 +510,14 @@ final class MenuBarController: NSObject {
                         if event.keyCode == 36 || event.keyCode == 76 { // Cmd+Return
                             if isEditingText,
                                let sessionID = self.interaction.quickCommandSessionID,
-                               let session = self.store.sessions.first(where: { $0.id == sessionID }) {
+                               let session = self.interaction.snapshot.sessions.first(where: { $0.id == sessionID }) {
                                 let prompt = self.interaction.quickPromptText.trimmingCharacters(in: .whitespacesAndNewlines)
                                 if !prompt.isEmpty {
                                     self.closePanel()
                                     self.actions.prepareCommand(session, prompt)
                                     return nil
                                 }
-                            } else if let target = self.interaction.focusedSession(in: self.store) {
+                            } else if let target = self.interaction.focusedSession() {
                                 self.closePanel()
                                 self.actions.inspectSession(target)
                                 return nil
@@ -506,13 +530,13 @@ final class MenuBarController: NSObject {
                 if !isEditingText && !mods.contains(.command) && !mods.contains(.option) {
                     switch event.keyCode {
                     case 125: // Down Arrow
-                        self.interaction.moveFocus(by: 1, store: self.store)
+                        self.interaction.moveFocus(by: 1)
                         return nil
                     case 126: // Up Arrow
-                        self.interaction.moveFocus(by: -1, store: self.store)
+                        self.interaction.moveFocus(by: -1)
                         return nil
                     case 36, 76: // Return / Enter
-                        if let target = self.interaction.focusedSession(in: self.store) {
+                        if let target = self.interaction.focusedSession() {
                             self.store.openSession(target)
                             if !self.isPinned { self.closePanel() }
                             return nil
@@ -530,17 +554,12 @@ final class MenuBarController: NSObject {
                     default:
                         if mods.contains(.control), let ch = event.charactersIgnoringModifiers?.lowercased() {
                             if ch == "n" {
-                                self.interaction.moveFocus(by: 1, store: self.store)
+                                self.interaction.moveFocus(by: 1)
                                 return nil
                             } else if ch == "p" {
-                                self.interaction.moveFocus(by: -1, store: self.store)
+                                self.interaction.moveFocus(by: -1)
                                 return nil
                             }
-                        }
-                        if mods.isEmpty, let ch = event.charactersIgnoringModifiers, let digit = Int(ch), (1...6).contains(digit) {
-                            self.store.activateSlot(digit - 1)
-                            if !self.isPinned { self.closePanel() }
-                            return nil
                         }
                     }
                 }
@@ -601,7 +620,7 @@ final class MenuBarController: NSObject {
         openItem.target = self
         menu.addItem(openItem)
 
-        let refreshItem = NSMenuItem(title: "立即刷新 T3 会话", action: #selector(contextRefresh), keyEquivalent: "r")
+        let refreshItem = NSMenuItem(title: "刷新工作区目录", action: #selector(contextRefresh), keyEquivalent: "r")
         refreshItem.target = self
         menu.addItem(refreshItem)
 

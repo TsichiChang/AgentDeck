@@ -1,5 +1,7 @@
 import Foundation
 
+private let legacyTemporaryShortcutSlotCount = 6
+
 public struct DeckCommand: Codable, Identifiable, Hashable, Sendable {
     public var id: UUID = UUID()
     public var title: String
@@ -27,12 +29,55 @@ public struct DeckProfile: Codable, Identifiable, Sendable {
     public var name: String
     public var commands: [DeckCommand]
     public var colors: [String: String]
-    public var followSlot: Int
+    public var ambientEnabled: Bool = true
     public var lighting: AmbientLightingConfig?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, commands, colors, ambientEnabled, lighting
+    }
+
+    private enum LegacyCodingKeys: String, CodingKey {
+        case followSlot
+    }
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        commands: [DeckCommand],
+        colors: [String: String],
+        ambientEnabled: Bool = true,
+        lighting: AmbientLightingConfig?
+    ) {
+        self.id = id
+        self.name = name
+        self.commands = commands
+        self.colors = colors
+        self.ambientEnabled = ambientEnabled
+        self.lighting = lighting
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try values.decode(String.self, forKey: .name)
+        commands = try values.decodeIfPresent([DeckCommand].self, forKey: .commands) ?? DeckCommand.defaults
+        colors = try values.decodeIfPresent([String: String].self, forKey: .colors) ?? [:]
+        if let explicitAmbient = try values.decodeIfPresent(Bool.self, forKey: .ambientEnabled) {
+            ambientEnabled = explicitAmbient
+        } else {
+            let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
+            if let legacySlot = try legacy.decodeIfPresent(Int.self, forKey: .followSlot) {
+                ambientEnabled = (legacySlot != -1)
+            } else {
+                ambientEnabled = true
+            }
+        }
+        lighting = try values.decodeIfPresent(AmbientLightingConfig.self, forKey: .lighting)
+    }
 
     public func matches(_ preferences: DeckPreferences) -> Bool {
         guard colors == preferences.colors,
-              followSlot == preferences.followSlot,
+              ambientEnabled == preferences.ambientEnabled,
               commands.count == preferences.commands.count else { return false }
         for (lhs, rhs) in zip(commands, preferences.commands) {
             if lhs.title != rhs.title || lhs.prompt != rhs.prompt { return false }
@@ -73,7 +118,7 @@ public struct DeckPreferences: Codable, Sendable {
     public var liveSlotOrder: Bool = true
     public var commands: [DeckCommand] = DeckCommand.defaults
     public var favorites: Set<String> = []
-    public var followSlot: Int = SessionBoard.dynamicAmbient
+    public var ambientEnabled: Bool = true
     public var refreshSeconds: Double = 5
     public var globalHotkeys: Bool = false
     public var notifications: Bool = false
@@ -83,8 +128,7 @@ public struct DeckPreferences: Codable, Sendable {
     public var colors: [String: String] = [:]
     public var lighting: AmbientLightingConfig = .standard
     public var profiles: [DeckProfile] = []
-    /// Per-slot project binding keyed by slot number ("1"..."6"). Unbound slots
-    /// stay absent and use T3's default Cmd+1..Cmd+6 shortcut selection.
+    /// Temporary workspace shortcut bindings retained until Ticket #6 replaces fixed hotkeys with `0…N` Anchors.
     public var slotProjects: [String: UUID] = [:]
     public static let refreshIntervals: [Double] = [3, 5, 10, 30]
     public static func initial(project: String?) -> Self { .init(projects: project.map { [DeckProject(path: $0)] } ?? []) }
@@ -98,7 +142,7 @@ public struct DeckPreferences: Codable, Sendable {
     }
 
     public func slotProjectID(at index: Int) -> UUID? {
-        guard (0..<SessionBoard.size).contains(index) else { return nil }
+        guard (0..<legacyTemporaryShortcutSlotCount).contains(index) else { return nil }
         return slotProjects[String(index + 1)]
     }
 
@@ -109,15 +153,19 @@ public struct DeckPreferences: Codable, Sendable {
 
     public var indexedSlotProjects: [Int: UUID] {
         var mapped: [Int: UUID] = [:]
-        for index in 0..<SessionBoard.size {
+        for index in 0..<legacyTemporaryShortcutSlotCount {
             if let id = slotProjectID(at: index) { mapped[index] = id }
         }
         return mapped
     }
 }
 
-// Older settings files may omit subsequently introduced fields. Preserve everything readable.
+// Older settings files may omit subsequently introduced fields or carry retired keys such as `followSlot`.
 extension DeckPreferences {
+    private enum LegacyCodingKeys: String, CodingKey {
+        case followSlot
+    }
+
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         projects = try values.decodeIfPresent([DeckProject].self, forKey: .projects) ?? []
@@ -126,7 +174,16 @@ extension DeckPreferences {
         liveSlotOrder = try values.decodeIfPresent(Bool.self, forKey: .liveSlotOrder) ?? true
         commands = try values.decodeIfPresent([DeckCommand].self, forKey: .commands) ?? DeckCommand.defaults
         favorites = try values.decodeIfPresent(Set<String>.self, forKey: .favorites) ?? []
-        followSlot = try values.decodeIfPresent(Int.self, forKey: .followSlot) ?? SessionBoard.dynamicAmbient
+        if let explicitAmbient = try values.decodeIfPresent(Bool.self, forKey: .ambientEnabled) {
+            ambientEnabled = explicitAmbient
+        } else {
+            let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
+            if let legacySlot = try legacy.decodeIfPresent(Int.self, forKey: .followSlot) {
+                ambientEnabled = (legacySlot != -1)
+            } else {
+                ambientEnabled = true
+            }
+        }
         refreshSeconds = try values.decodeIfPresent(Double.self, forKey: .refreshSeconds) ?? 5
         globalHotkeys = try values.decodeIfPresent(Bool.self, forKey: .globalHotkeys) ?? false
         notifications = try values.decodeIfPresent(Bool.self, forKey: .notifications) ?? false
@@ -148,7 +205,8 @@ public enum PreferenceEdit {
     case commandTitle(UUID, String), commandPrompt(UUID, String), resetCommands
     case refreshInterval(Double), hotkeys(Bool), notifications(Bool), nativeAmbient(Bool)
     case menuBarStyle(MenuBarDisplayStyle), openWindowOnLaunch(Bool)
-    case followSlot(Int), color(DeckState, String), resetColors
+    case ambientEnabled(Bool), color(DeckState, String), resetColors
+    case keyMatrixEnabled(Bool), keyMatrixBackgroundColor(String)
     case updateLighting(AmbientLightingConfig), applyLightingPreset(AmbientLightingConfig), resetLighting
     case saveProfile(String), updateProfile(UUID), applyProfile(UUID), removeProfile(UUID)
 }
@@ -203,7 +261,7 @@ public struct PreferenceStore {
         case .liveSlotOrder(let value):
             next.liveSlotOrder = value
         case .bindSlotProject(let index, let projectID):
-            guard (0..<SessionBoard.size).contains(index) else { throw Rejection(message: "无效的槽位编号。") }
+            guard (0..<legacyTemporaryShortcutSlotCount).contains(index) else { throw Rejection(message: "无效的槽位编号。") }
             let key = String(index + 1)
             if let projectID {
                 guard next.projects.contains(where: { $0.id == projectID }) else { throw Rejection(message: "目标项目不存在。") }
@@ -225,29 +283,36 @@ public struct PreferenceStore {
         case .nativeAmbient(let value): next.nativeAmbient = value
         case .menuBarStyle(let style): next.menuBarStyle = style
         case .openWindowOnLaunch(let value): next.openWindowOnLaunch = value
-        case .followSlot(let index):
-            guard Self.isValidFollowSlot(index) else { throw Rejection(message: "无效的氛围灯槽位。") }; next.followSlot = index
+        case .ambientEnabled(let value): next.ambientEnabled = value
         case .color(let state, let raw):
             guard let color = Self.validColor(raw) else { throw Rejection(message: "颜色必须为六位 RGB HEX。") }; next.colors[state.rawValue] = color
         case .resetColors: next.colors.removeAll()
+        case .keyMatrixEnabled(let value):
+            next.lighting.keyMatrixEnabled = value
+        case .keyMatrixBackgroundColor(let raw):
+            guard let color = Self.validColor(raw) else { throw Rejection(message: "底色必须为六位 RGB HEX。") }
+            next.lighting.keyMatrixBackgroundColor = color
         case .updateLighting(let config): next.lighting = config.normalized()
         case .applyLightingPreset(let config):
-            next.followSlot = SessionBoard.dynamicAmbient
-            next.lighting = config.normalized()
+            next.ambientEnabled = true
+            var merged = config.normalized()
+            merged.keyMatrixEnabled = next.lighting.keyMatrixEnabled
+            merged.keyMatrixBackgroundColor = next.lighting.keyMatrixBackgroundColor
+            next.lighting = merged
         case .resetLighting: next.lighting = .standard
         case .saveProfile(let raw):
             let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty else { throw Rejection(message: "请输入配置档名称。") }
-            next.profiles.append(DeckProfile(name: name, commands: Self.freshCommands(next.commands), colors: next.colors, followSlot: next.followSlot, lighting: next.lighting.normalized()))
+            next.profiles.append(DeckProfile(name: name, commands: Self.freshCommands(next.commands), colors: next.colors, ambientEnabled: next.ambientEnabled, lighting: next.lighting.normalized()))
         case .updateProfile(let id):
             guard let i = next.profiles.firstIndex(where: { $0.id == id }) else { throw Rejection(message: "该配置档不存在。") }
             next.profiles[i].commands = Self.freshCommands(next.commands)
             next.profiles[i].colors = next.colors
-            next.profiles[i].followSlot = next.followSlot
+            next.profiles[i].ambientEnabled = next.ambientEnabled
             next.profiles[i].lighting = next.lighting.normalized()
         case .applyProfile(let id):
             guard let profile = next.profiles.first(where: { $0.id == id }) else { throw Rejection(message: "该配置档不存在。") }
-            next.commands = Self.freshCommands(profile.commands); next.colors = profile.colors; next.followSlot = profile.followSlot
+            next.commands = Self.freshCommands(profile.commands); next.colors = profile.colors; next.ambientEnabled = profile.ambientEnabled
             if let savedLighting = profile.lighting { next.lighting = savedLighting.normalized() }
         case .removeProfile(let id): next.profiles.removeAll { $0.id == id }
         }
@@ -274,14 +339,13 @@ public struct PreferenceStore {
     }
     private static func normalizedPath(_ path: String) -> String { URL(fileURLWithPath: (path as NSString).expandingTildeInPath).standardizedFileURL.path }
     private static func validColor(_ raw: String) -> String? {
-        DeckFrame.normalizedHex(raw)
+        DeckColorHex.normalizedHex(raw)
     }
     private static func normalizedColors(_ colors: [String: String]) -> [String: String] {
         var migrated: [String: String] = [:]
         for (rawKey, rawColor) in colors {
             guard let state = DeckState.migrateLegacyKey(rawKey),
                   let valid = validColor(rawColor) else { continue }
-            // Canonical keys win over legacy aliases if both exist
             if rawKey == state.rawValue || migrated[state.rawValue] == nil {
                 migrated[state.rawValue] = valid
             }
@@ -312,10 +376,9 @@ public struct PreferenceStore {
         next.colors = normalizedColors(value.colors)
         next.lighting = value.lighting.normalized()
         if !DeckPreferences.refreshIntervals.contains(value.refreshSeconds) { next.refreshSeconds = 5 }
-        if !Self.isValidFollowSlot(value.followSlot) { next.followSlot = SessionBoard.dynamicAmbient }
         let validProjectIDs = Set(next.projects.map(\.id))
         var normalizedSlots: [String: UUID] = [:]
-        for slot in 1...SessionBoard.size {
+        for slot in 1...legacyTemporaryShortcutSlotCount {
             let key = String(slot)
             if let id = value.slotProjects[key], validProjectIDs.contains(id) {
                 normalizedSlots[key] = id
@@ -328,12 +391,8 @@ public struct PreferenceStore {
             guard !copy.name.isEmpty else { return nil }
             if !profileIDs.insert(copy.id).inserted { copy.id = UUID(); profileIDs.insert(copy.id) }
             copy.commands = normalizedCommands(copy.commands); copy.colors = normalizedColors(copy.colors)
-            if !Self.isValidFollowSlot(copy.followSlot) { copy.followSlot = SessionBoard.dynamicAmbient }
             return copy
         }
         return next
-    }
-    private static func isValidFollowSlot(_ index: Int) -> Bool {
-        index == SessionBoard.dynamicAmbient || index == SessionBoard.followSelected || (-1..<SessionBoard.size).contains(index)
     }
 }

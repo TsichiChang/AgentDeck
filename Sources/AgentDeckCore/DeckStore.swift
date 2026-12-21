@@ -1,22 +1,44 @@
 import AppKit
 import Combine
 import Foundation
+import Made90Lighting
 
 @MainActor
 public final class DeckStore: ObservableObject {
+    private struct RegisteredDisplaySurface {
+        let id: String
+        weak var surface: (any DisplaySurface)?
+    }
+
     @Published public private(set) var preferences: DeckPreferences
     @Published public private(set) var t3Availability: T3AvailabilitySnapshot
     @Published public private(set) var discoveredProjects: [DeckProject] = []
     @Published private var board = SessionBoard()
+    @Published public private(set) var surfaceSnapshot: DeckSurfaceSnapshot = .empty
+    public let dashboardSurface = DashboardSurfaceModel()
+    public private(set) var keyIndicators: [Made90Key: DeckKeyIndicator] = [:]
+    public var keyIndicatorProvider: (([DeckSession], [DeckSession]) -> [Made90Key: DeckKeyIndicator])?
+
     public var filter: UUID? {
         get { board.filter }
-        set { board.setFilter(newValue); publishBoardUpdate() }
+        set {
+            board.setFilter(newValue)
+            if dashboardSurface.selectedProjectID != newValue {
+                dashboardSurface.selectedProjectID = newValue
+            }
+            publishBoardUpdate()
+        }
     }
     public var hostFilter: DeckHostKind? {
         get { board.hostFilter }
-        set { board.setHostFilter(newValue); publishBoardUpdate() }
+        set {
+            board.setHostFilter(newValue)
+            if dashboardSurface.selectedHostKind != newValue {
+                dashboardSurface.selectedHostKind = newValue
+            }
+            publishBoardUpdate()
+        }
     }
-    public var page: Int { board.page }
     public var selectedID: String? { board.selectedID }
     public var sessions: [DeckSession] { board.sessions }
     @Published public private(set) var isRefreshing = false
@@ -39,12 +61,14 @@ public final class DeckStore: ObservableObject {
     private let t3AvailabilityDetector: any T3AvailabilityDetecting
     private let persistence: PreferenceStore
     private var monitorTask: Task<Void, Never>?
+    private var ambientHardwareCancellable: AnyCancellable?
     private var latestSnapshot: MonitorSnapshot?
     private var acknowledgedWatermarks: [String: SessionStateWatermark] = [:]
     private var manualPersistentHostSessionIDs: Set<String> = []
     private var manualExternalLinksBySessionID: [String: String] = [:]
     private var transitions = SessionTransitions()
     private var lastDesktopWarning: String?
+    private var surfaces: [RegisteredDisplaySurface] = []
 
     public var isWindowVisible: () -> Bool = { true }
     public var didUpdate: (() -> Void)?
@@ -74,7 +98,95 @@ public final class DeckStore: ObservableObject {
         preferences = loaded.value
         message = loaded.warning
         board.setFavorites(preferences.favorites)
-        board.setSlotProjects(preferences.indexedSlotProjects)
+        surfaceSnapshot = buildSurfaceSnapshot(ambientHardwareActive: false)
+        registerSurface(dashboardSurface)
+
+        ambientHardwareCancellable = ambientLive.$snapshot
+            .map(\.hardwareActive)
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] active in
+                guard let self else { return }
+                self.refreshSurfaceSnapshot(
+                    broadcast: true,
+                    ambientHardwareActiveOverride: (self.preferences.nativeAmbient || self.preferences.lighting.keyMatrixEnabled) && active
+                )
+            }
+    }
+
+    // MARK: - DisplaySurface Registration & Broadcast
+
+    public var registeredSurfaceIDs: [String] {
+        surfaces.compactMap { $0.surface != nil ? $0.id : nil }
+    }
+
+    public func registerSurface(_ surface: any DisplaySurface) {
+        let id = surface.surfaceID
+        surfaces.removeAll { $0.surface == nil || $0.id == id }
+        surfaces.append(RegisteredDisplaySurface(id: id, surface: surface))
+        surface.render(snapshot: surfaceSnapshot)
+    }
+
+    public func unregisterSurface(id: String) {
+        surfaces.removeAll { $0.surface == nil || $0.id == id }
+    }
+
+    public func setKeyIndicators(_ indicators: [Made90Key: DeckKeyIndicator]) {
+        guard keyIndicators != indicators else { return }
+        keyIndicators = indicators
+        publishBoardUpdate()
+    }
+
+    public func setKeyIndicatorStates(_ states: [Made90Key: DeckState]) {
+        var mapped: [Made90Key: DeckKeyIndicator] = [:]
+        mapped.reserveCapacity(states.count)
+        for (key, state) in states {
+            mapped[key] = .state(state)
+        }
+        setKeyIndicators(mapped)
+    }
+
+    private func buildSurfaceSnapshot(ambientHardwareActive: Bool? = nil) -> DeckSurfaceSnapshot {
+        let currentSessions = board.sessions
+        let currentAttention = attentionQueue
+        var effectiveIndicators = keyIndicatorProvider?(currentSessions, currentAttention) ?? [:]
+        for (key, indicator) in keyIndicators {
+            effectiveIndicators[key] = indicator
+        }
+        return DeckSurfaceSnapshot(
+            sessions: currentSessions,
+            attentionQueue: currentAttention,
+            waitingInputCount: board.pendingCount,
+            unseenErrorCount: board.errorCount,
+            workingCount: board.runningCount,
+            unseenFinishedCount: board.finishedCount,
+            isMonitorConnected: isMonitorConnected,
+            monitorErrors: errors,
+            menuBarStyle: preferences.menuBarStyle,
+            ambientEnabled: preferences.ambientEnabled,
+            nativeAmbientEnabled: preferences.nativeAmbient,
+            ambientHardwareActive: ambientHardwareActive ?? isAmbientHardwareActive,
+            lighting: preferences.lighting,
+            colorOverrides: preferences.colors,
+            keyIndicators: effectiveIndicators
+        )
+    }
+
+    private func refreshSurfaceSnapshot(
+        broadcast: Bool,
+        ambientHardwareActiveOverride: Bool? = nil
+    ) {
+        let next = buildSurfaceSnapshot(ambientHardwareActive: ambientHardwareActiveOverride)
+        let changed = (next != surfaceSnapshot)
+        if changed {
+            surfaceSnapshot = next
+        }
+        guard broadcast && changed else { return }
+        surfaces.removeAll { $0.surface == nil }
+        let activeSurfaces = surfaces.compactMap(\.surface)
+        for surface in activeSurfaces {
+            surface.render(snapshot: next)
+        }
     }
 
     public var isT3Enabled: Bool {
@@ -110,6 +222,7 @@ public final class DeckStore: ObservableObject {
     }
 
     private func publishBoardUpdate() {
+        refreshSurfaceSnapshot(broadcast: true)
         didUpdate?()
     }
 
@@ -132,16 +245,7 @@ public final class DeckStore: ObservableObject {
         let present = Set(sessions.map { $0.host.kind })
         return DeckHostKind.allCases.filter { present.contains($0) }
     }
-    public var pageCount: Int { board.pageCount }
-    public var slots: [DeckSession?] { board.slots }
     public var selection: DeckSession? { board.selection }
-    public var selectedSlotNumber: Int? {
-        board.selectedSlotIndex.map { $0 + 1 }
-    }
-    public var frame: DeckFrame {
-        let effectiveColors = preferences.lighting.effectiveKeyColors(overrides: preferences.colors)
-        return board.frame(follow: preferences.followSlot, colors: effectiveColors)
-    }
     public func previewAmbient(_ request: AmbientPreviewRequest) {
         ambientPreviewRequested?(request)
     }
@@ -150,7 +254,7 @@ public final class DeckStore: ObservableObject {
     public var finishedCount: Int { board.finishedCount }
     public var errorCount: Int { board.errorCount }
     public var isAmbientHardwareActive: Bool {
-        preferences.nativeAmbient && ambientLive.snapshot.hardwareActive
+        (preferences.nativeAmbient || preferences.lighting.keyMatrixEnabled) && ambientLive.snapshot.hardwareActive
     }
 
     /// Ordered Attention Queue (`waiting_input` > unseen `error` > unseen `finished`).
@@ -226,7 +330,10 @@ public final class DeckStore: ObservableObject {
         } else {
             monitor.stop()
         }
-        isMonitorConnected = false
+        if isMonitorConnected {
+            isMonitorConnected = false
+            refreshSurfaceSnapshot(broadcast: true)
+        }
     }
 
     public func refreshDiscoveredProjects() async {
@@ -250,8 +357,10 @@ public final class DeckStore: ObservableObject {
     private func handleStreamEvent(_ event: AgentMonitorStreamEvent) {
         switch event {
         case .connected:
+            let changed = !isMonitorConnected || !errors.isEmpty
             isMonitorConnected = true
             if !errors.isEmpty { errors = [] }
+            if changed { publishBoardUpdate() }
         case .snapshot(let snapshot):
             isMonitorConnected = true
             if !errors.isEmpty { errors = [] }
@@ -361,16 +470,10 @@ public final class DeckStore: ObservableObject {
     public func input(_ input: DeckInput) {
         switch input {
         case .slot(let index):
-            board.selectSlot(index)
+            board.selectVisible(at: index)
             if let selected = board.selection {
                 acknowledgeSession(selected.id)
             }
-            publishBoardUpdate()
-        case .nextPage:
-            board.movePage(1)
-            publishBoardUpdate()
-        case .previousPage:
-            board.movePage(-1)
             publishBoardUpdate()
         case .command(let index):
             guard canUseQuickCommandsOnSelection else { return }
@@ -408,9 +511,11 @@ public final class DeckStore: ObservableObject {
         }
         if let activeFilter = board.filter, activeFilter != next.project.id {
             board.setFilter(nil)
+            dashboardSurface.selectedProjectID = nil
         }
         if let activeHostFilter = board.hostFilter, activeHostFilter != next.host.kind {
             board.setHostFilter(nil)
+            dashboardSurface.selectedHostKind = nil
         }
         board.selectSession(next.id)
         publishBoardUpdate()
@@ -440,19 +545,21 @@ public final class DeckStore: ObservableObject {
         catch { message = "配置未保存：\(error.localizedDescription)"; return false }
         let activeIDs = Set(preferences.projects.map(\.id))
         let removed = Set(previous.projects.map(\.id)).subtracting(activeIDs)
-        for id in removed { board.removeProject(id) }
+        for id in removed {
+            board.removeProject(id)
+            if dashboardSurface.selectedProjectID == id {
+                dashboardSurface.selectedProjectID = nil
+            }
+        }
         if previous.favorites != preferences.favorites {
             board.setFavorites(preferences.favorites, autoSort: preferences.liveSlotOrder)
-        }
-        let nextSlots = preferences.indexedSlotProjects
-        if board.slotProjects != nextSlots {
-            board.setSlotProjects(nextSlots)
         }
         let previousT3Enabled = previous.isT3Enabled(detectedAvailable: t3Availability.isAvailable)
         let currentT3Enabled = isT3Enabled
         if !currentT3Enabled {
             if board.hostFilter == .t3 {
                 board.setHostFilter(nil)
+                dashboardSurface.selectedHostKind = nil
             }
             commands.cancel()
         }
@@ -467,7 +574,9 @@ public final class DeckStore: ObservableObject {
             || previous.t3IntegrationEnabled != preferences.t3IntegrationEnabled
             || previous.slotProjects != preferences.slotProjects
             || previous.favorites != preferences.favorites
-            || previous.followSlot != preferences.followSlot
+            || previous.ambientEnabled != preferences.ambientEnabled
+            || previous.nativeAmbient != preferences.nativeAmbient
+            || previous.menuBarStyle != preferences.menuBarStyle
             || previous.lighting != preferences.lighting
             || previous.colors != preferences.colors {
             publishBoardUpdate()
@@ -561,9 +670,9 @@ public final class DeckStore: ObservableObject {
     }
 
     public func activateSlot(_ index: Int) {
-        guard (0..<SessionBoard.size).contains(index) else { return }
+        guard index >= 0 else { return }
         guard let project = preferences.slotProject(at: index) else {
-            board.selectSlot(index)
+            board.selectVisible(at: index)
             if let selected = board.selection {
                 acknowledgeSession(selected.id)
                 if !isT3Enabled || selected.host.kind != .t3 {
@@ -573,7 +682,7 @@ public final class DeckStore: ObservableObject {
                 }
             }
             publishBoardUpdate()
-            guard isT3Enabled else { return }
+            guard isT3Enabled, index < 6 else { return }
             Task {
                 if let warning = await desktop.activateAndSelectShortcut(index + 1) {
                     lastDesktopWarning = warning

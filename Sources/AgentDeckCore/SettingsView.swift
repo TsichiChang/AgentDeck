@@ -1739,11 +1739,14 @@ struct SettingsWindowView: View {
 
                     StudioDivider()
 
-                    let currentSlots = store.page == 0 ? store.slots : Array(repeating: nil, count: SessionBoard.size)
-                    let currentFrame = store.frame
                     LazyVGrid(columns: slotGridColumns, spacing: 10) {
-                        ForEach(0..<SessionBoard.size, id: \.self) { index in
-                            slotBinderTile(index, occupant: currentSlots[index], lightHex: currentFrame.slots[index].color)
+                        ForEach(0..<6, id: \.self) { index in
+                            let bound = store.preferences.slotProject(at: index)
+                            let occupant = bound.flatMap { proj in
+                                store.sessions.first { $0.project.id == proj.id }
+                            } ?? (store.visible.indices.contains(index) ? store.visible[index] : nil)
+                            let lightHex = occupant.map { store.surfaceSnapshot.colorHex(for: $0.state) } ?? DeckColorHex.emptyStateColor
+                            slotBinderTile(index, occupant: occupant, lightHex: lightHex)
                         }
                     }
                 }
@@ -1864,8 +1867,8 @@ struct SettingsWindowView: View {
                             live: store.ambientLive,
                             lightingConfig: store.preferences.lighting,
                             sessions: store.sessions,
-                            followSlot: store.preferences.followSlot,
-                            fallbackHex: store.frame.ambient,
+                            ambientEnabled: store.preferences.ambientEnabled,
+                            fallbackHex: store.surfaceSnapshot.macroColorHex,
                             height: 14,
                             showBezel: true
                         )
@@ -1894,6 +1897,76 @@ struct SettingsWindowView: View {
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(highlightGlow(["made90-ambient"]), lineWidth: 2)
+            )
+
+            StudioSectionCard(
+                "MADE90 97 键矩阵状态灯（可选）",
+                subtitle: "默认关闭以保留原厂按键背光；开启时按需点亮已绑定的功能指示键，并为其余未绑定按键填充统一静默底色，关闭或退出时恢复原厂灯效。",
+                icon: "keyboard.fill"
+            ) {
+                VStack(alignment: .leading, spacing: 11) {
+                    StudioToggleRow(
+                        title: "启用 97 键矩阵状态灯模式",
+                        subtitle: store.preferences.lighting.keyMatrixEnabled
+                            ? "已启用（已绑定指示键 \(store.surfaceSnapshot.keyColors.count) 颗 · 底色 #\(store.preferences.lighting.keyMatrixBackgroundColor)）"
+                            : "已关闭 · 保留键盘板载原厂按键背光",
+                        isOn: Binding(
+                            get: { store.preferences.lighting.keyMatrixEnabled },
+                            set: { value in store.edit(.keyMatrixEnabled(value)) }
+                        )
+                    )
+
+                    StudioDivider()
+
+                    HStack(spacing: 10) {
+                        Text("未绑定按键静默底色")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(DeckPalette.textSecondary)
+
+                        ForEach([("纯黑", "000000"), ("微光石板", "0E1117"), ("深海暗蓝", "0B1320"), ("暖炭", "171412")], id: \.1) { item in
+                            let active = store.preferences.lighting.keyMatrixBackgroundColor == item.1
+                            Button {
+                                store.edit(.keyMatrixBackgroundColor(item.1))
+                            } label: {
+                                HStack(spacing: 4.5) {
+                                    Circle()
+                                        .fill(Color(deckHex: item.1))
+                                        .frame(width: 7.5, height: 7.5)
+                                        .overlay(Circle().strokeBorder(DeckPalette.borderStrong, lineWidth: 0.7))
+                                    Text(item.0)
+                                        .font(.system(size: 11, weight: active ? .semibold : .medium))
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4.5)
+                                .background(
+                                    active ? DeckPalette.surfaceElevated : DeckPalette.surfaceRecessed.opacity(0.65),
+                                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .strokeBorder(active ? DeckPalette.accent : DeckPalette.border, lineWidth: active ? 1.15 : 0.75)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        Spacer()
+
+                        ColorPicker("", selection: Binding(
+                            get: { Color(deckHex: store.preferences.lighting.keyMatrixBackgroundColor) },
+                            set: { value in store.edit(.keyMatrixBackgroundColor(value.deckHex)) }
+                        ), supportsOpacity: false)
+                        .labelsHidden()
+
+                        Text("#\(store.preferences.lighting.keyMatrixBackgroundColor)")
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(DeckPalette.textTertiary)
+                    }
+                }
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(highlightGlow(["made90-key-matrix"]), lineWidth: 2)
             )
         }
     }

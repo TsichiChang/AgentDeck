@@ -5,19 +5,21 @@ public enum Made90AmbientSource: Equatable, Sendable {
     case off
     case solid(String)
     case dynamic(sessions: [DeckSession], config: AmbientLightingConfig)
+    case surface(DeckSurfaceSnapshot)
 }
 
-/// AgentDeck's MADE90 `0xFF60` top lightbox adapter.
-/// Bridges `DeckSession` state & `Made90AmbientEngine` spatial waveforms into `Made90LightingController`,
-/// claiming only the 201-LED top ambient zone (`0x02`) and releasing takeover (`0x85(0)`) when idle
-/// under `.releaseNative`, when disabled, or synchronously (`400ms`) on application exit.
+/// AgentDeck's MADE90 `0xFF60` Display Surface adapter.
+/// Bridges `DeckSurfaceSnapshot` & `Made90AmbientEngine` spatial waveforms into `Made90LightingController`.
 @MainActor
-public final class Made90LightingAdapter {
+public final class Made90LightingAdapter: DisplaySurface {
+    public let surfaceID: String = "made90-lighting"
+
     public struct Snapshot: Equatable, Encodable, Sendable {
         public let candidateCount: Int
         public let connected: Bool
         public let active: Bool
         public let target: String?
+        public let activeZone: Made90LightingZone?
         public let currentMode: String?
         public let ackTakeoverCount: Int
         public let ackZonesCount: Int
@@ -48,6 +50,12 @@ public final class Made90LightingAdapter {
     private var liveSink: ((AmbientLiveSnapshot) -> Void)?
     private var windowVisibleProvider: (() -> Bool)?
 
+    private var boundSurfaceMode = false
+    private var latestSurfaceSnapshot: DeckSurfaceSnapshot?
+    private var boundStatusSink: ((String) -> Void)?
+    private var boundLiveSink: ((AmbientLiveSnapshot) -> Void)?
+    private var boundWindowVisibleProvider: (() -> Bool)?
+
     public init(
         transport: any Made90HIDTransport = IOKitMade90HIDTransport(),
         keepaliveInterval: Duration = .milliseconds(600),
@@ -72,6 +80,7 @@ public final class Made90LightingAdapter {
             connected: raw.connected,
             active: raw.active,
             target: Self.localizedTargetLabel(raw.target),
+            activeZone: raw.activeZone,
             currentMode: lastDisplayLabel,
             ackTakeoverCount: raw.ackTakeoverCount,
             ackZonesCount: raw.ackZonesCount,
@@ -83,21 +92,62 @@ public final class Made90LightingAdapter {
         )
     }
 
-    func start(store: DeckStore, isWindowVisible: @escaping () -> Bool = { true }) {
+    /// Registers this adapter as a `DisplaySurface` on `DeckStore` and reacts automatically to `DeckSurfaceSnapshot` broadcasts.
+    public func bind(to store: DeckStore, isWindowVisible: @escaping () -> Bool = { true }) {
+        boundSurfaceMode = true
+        boundStatusSink = { [weak store] in store?.ambientMessage = $0 }
+        boundLiveSink = { [weak store] snap in store?.ambientLive.update(snap) }
+        boundWindowVisibleProvider = isWindowVisible
+        store.registerSurface(self)
+    }
+
+    public func render(snapshot: DeckSurfaceSnapshot) {
+        latestSurfaceSnapshot = snapshot
+        guard boundSurfaceMode else {
+            if running { syncNow() }
+            return
+        }
+        let shouldRunHardware = snapshot.nativeAmbientEnabled || snapshot.keyMatrixEnabled
+        if shouldRunHardware {
+            if !running {
+                startBoundSurfaceSession()
+            } else {
+                syncNow()
+            }
+        } else if running {
+            stopHardwareKeepingBinding()
+        }
+    }
+
+    private func startBoundSurfaceSession() {
         start(
-            source: { [weak store] in
-                guard let store else { return .off }
-                let follow = store.preferences.followSlot
-                if follow == -1 { return .off }
-                if follow == SessionBoard.dynamicAmbient {
-                    return .dynamic(sessions: store.sessions, config: store.preferences.lighting)
-                }
-                return store.frame.ambient.map { .solid($0) } ?? .off
+            source: { [weak self] in
+                guard let snap = self?.latestSurfaceSnapshot else { return .off }
+                return .surface(snap)
             },
-            status: { [weak store] in store?.ambientMessage = $0 },
-            live: { [weak store] snapshot in store?.ambientLive.update(snapshot) },
-            isWindowVisible: isWindowVisible
+            status: { [weak self] msg in self?.boundStatusSink?(msg) },
+            live: { [weak self] live in self?.boundLiveSink?(live) },
+            isWindowVisible: { [weak self] in self?.boundWindowVisibleProvider?() ?? true }
         )
+    }
+
+    private func stopHardwareKeepingBinding() {
+        running = false
+        updateTimer(interval: nil)
+        controller.stop()
+        engine.reset()
+        lastDisplayLabel = nil
+        lastRenderedRGB = nil
+        lastLiveMirrorAt = nil
+        currentSourceIsOff = false
+        hadActiveHardwareBeforeOff = false
+        statusMessage = "顶部氛围灯接入未启用。"
+        boundStatusSink?(statusMessage)
+        boundLiveSink?(.inactive)
+    }
+
+    func start(store: DeckStore, isWindowVisible: @escaping () -> Bool = { true }) {
+        bind(to: store, isWindowVisible: isWindowVisible)
     }
 
     public func start(
@@ -154,6 +204,11 @@ public final class Made90LightingAdapter {
     }
 
     public func stop() {
+        boundSurfaceMode = false
+        boundStatusSink = nil
+        boundLiveSink = nil
+        boundWindowVisibleProvider = nil
+        latestSurfaceSnapshot = nil
         running = false
         updateTimer(interval: nil)
         controller.stop()
@@ -173,6 +228,11 @@ public final class Made90LightingAdapter {
 
     /// Synchronously flushes `0x85(0)` release and `IOHIDDeviceClose` within `timeoutMilliseconds` (`400ms` default).
     public func stopSynchronously(timeoutMilliseconds: Int = 400) {
+        boundSurfaceMode = false
+        boundStatusSink = nil
+        boundLiveSink = nil
+        boundWindowVisibleProvider = nil
+        latestSurfaceSnapshot = nil
         running = false
         updateTimer(interval: nil)
         controller.stopSynchronously(timeoutMilliseconds: timeoutMilliseconds)
@@ -189,6 +249,11 @@ public final class Made90LightingAdapter {
     }
 
     public func stopAndWait(timeout: Duration = .seconds(2)) async -> Bool {
+        boundSurfaceMode = false
+        boundStatusSink = nil
+        boundLiveSink = nil
+        boundWindowVisibleProvider = nil
+        latestSurfaceSnapshot = nil
         running = false
         updateTimer(interval: nil)
         let closed = await controller.stopAndWait(timeout: timeout)
@@ -238,7 +303,7 @@ public final class Made90LightingAdapter {
 
         case .solid(let rawHex):
             currentSourceIsOff = false
-            guard let cleanHex = DeckFrame.normalizedHex(rawHex),
+            guard let cleanHex = DeckColorHex.normalizedHex(rawHex),
                   let frame = try? Made90AmbientFrame.solid(hex: cleanHex) else {
                 lastDisplayLabel = "颜色格式无效"
                 lastRenderedRGB = nil
@@ -260,39 +325,135 @@ public final class Made90LightingAdapter {
             )
 
         case .dynamic(let sessions, let config):
-            currentSourceIsOff = false
-            engine.observeIfChanged(sessions: sessions, now: now)
-            let rendered = engine.render(at: now, config: config)
-            switch rendered {
-            case .releaseNative:
-                lastDisplayLabel = rendered.statusLabel
-                lastRenderedRGB = nil
-                return EvaluatedOutput(
-                    source: source,
-                    now: now,
-                    output: .releaseNative,
-                    labelChanged: previousLabel != rendered.statusLabel
-                )
+            return evaluateDynamic(
+                source: source,
+                now: now,
+                previousLabel: previousLabel,
+                sessions: sessions,
+                config: config
+            )
 
-            case .frame(_, _, let rgb):
-                let label = engine.isPreviewActive ? "预览 · \(rendered.statusLabel)" : rendered.statusLabel
-                lastDisplayLabel = label
-                lastRenderedRGB = rgb
-                guard let frame = try? Made90AmbientFrame(rgbBytes: rgb) else {
+        case .surface(let snapshot):
+            if !snapshot.keyMatrixEnabled {
+                guard snapshot.ambientEnabled else {
+                    if !currentSourceIsOff {
+                        hadActiveHardwareBeforeOff = controller.snapshot().active || controller.snapshot().connected
+                    }
+                    currentSourceIsOff = true
+                    lastDisplayLabel = "已关闭 · 键盘原生灯效"
+                    lastRenderedRGB = nil
                     return EvaluatedOutput(
                         source: source,
                         now: now,
                         output: .releaseNative,
-                        labelChanged: previousLabel != label
+                        labelChanged: previousLabel != lastDisplayLabel
                     )
                 }
+                return evaluateDynamic(
+                    source: source,
+                    now: now,
+                    previousLabel: previousLabel,
+                    sessions: snapshot.sessions,
+                    config: snapshot.lighting
+                )
+            }
+
+            currentSourceIsOff = false
+            let keyFrame = Made90KeyMatrixFrame(
+                background: snapshot.keyMatrixBackgroundColor,
+                keyColors: snapshot.keyColors
+            )
+            guard snapshot.ambientEnabled else {
+                let label = "97 键状态灯 · 灯箱已关闭"
+                lastDisplayLabel = label
+                lastRenderedRGB = nil
                 return EvaluatedOutput(
                     source: source,
                     now: now,
-                    output: .ambient(frame),
+                    output: .full(keys: keyFrame, ambient: .solid(.black)),
                     labelChanged: previousLabel != label
                 )
             }
+
+            engine.observeIfChanged(sessions: snapshot.sessions, now: now)
+            let rendered = engine.render(at: now, config: snapshot.lighting)
+            switch rendered {
+            case .releaseNative:
+                if snapshot.keyColors.isEmpty {
+                    lastDisplayLabel = rendered.statusLabel
+                    lastRenderedRGB = nil
+                    return EvaluatedOutput(
+                        source: source,
+                        now: now,
+                        output: .releaseNative,
+                        labelChanged: previousLabel != rendered.statusLabel
+                    )
+                }
+                let label = "97 键状态灯 · \(rendered.statusLabel)"
+                lastDisplayLabel = label
+                lastRenderedRGB = nil
+                return EvaluatedOutput(
+                    source: source,
+                    now: now,
+                    output: .full(keys: keyFrame, ambient: .solid(.black)),
+                    labelChanged: previousLabel != label
+                )
+
+            case .frame(_, _, let rgb):
+                let baseLabel = engine.isPreviewActive ? "预览 · \(rendered.statusLabel)" : rendered.statusLabel
+                let label = "\(baseLabel) · 97 键状态灯"
+                lastDisplayLabel = label
+                lastRenderedRGB = rgb
+                let ambientFrame = (try? Made90AmbientFrame(rgbBytes: rgb)) ?? .solid(.black)
+                return EvaluatedOutput(
+                    source: source,
+                    now: now,
+                    output: .full(keys: keyFrame, ambient: ambientFrame),
+                    labelChanged: previousLabel != label
+                )
+            }
+        }
+    }
+
+    private func evaluateDynamic(
+        source: Made90AmbientSource,
+        now: Double,
+        previousLabel: String?,
+        sessions: [DeckSession],
+        config: AmbientLightingConfig
+    ) -> EvaluatedOutput {
+        currentSourceIsOff = false
+        engine.observeIfChanged(sessions: sessions, now: now)
+        let rendered = engine.render(at: now, config: config)
+        switch rendered {
+        case .releaseNative:
+            lastDisplayLabel = rendered.statusLabel
+            lastRenderedRGB = nil
+            return EvaluatedOutput(
+                source: source,
+                now: now,
+                output: .releaseNative,
+                labelChanged: previousLabel != rendered.statusLabel
+            )
+
+        case .frame(_, _, let rgb):
+            let label = engine.isPreviewActive ? "预览 · \(rendered.statusLabel)" : rendered.statusLabel
+            lastDisplayLabel = label
+            lastRenderedRGB = rgb
+            guard let frame = try? Made90AmbientFrame(rgbBytes: rgb) else {
+                return EvaluatedOutput(
+                    source: source,
+                    now: now,
+                    output: .releaseNative,
+                    labelChanged: previousLabel != label
+                )
+            }
+            return EvaluatedOutput(
+                source: source,
+                now: now,
+                output: .ambient(frame),
+                labelChanged: previousLabel != label
+            )
         }
     }
 
@@ -323,7 +484,10 @@ public final class Made90LightingAdapter {
             let targetText = Self.localizedTargetLabel(snap.target) ?? "有线 USB"
             let modeText = lastDisplayLabel ?? "—"
             let ackText = snap.ackFrameCount > 0 ? "固件已应答" : "已交给系统"
-            publishStatus("顶部 201 颗氛围灯已接管（\(targetText) · \(modeText) · \(ackText)）。")
+            let zonePrefix = snap.activeZone == .full
+                ? "顶部 201 颗氛围灯 + 97 键状态灯已接管"
+                : "顶部 201 颗氛围灯已接管"
+            publishStatus("\(zonePrefix)（\(targetText) · \(modeText) · \(ackText)）。")
             publishLive(
                 AmbientLiveSnapshot(rgb: lastRenderedRGB, label: modeText, hardwareActive: true),
                 force: forceLive
@@ -369,6 +533,13 @@ public final class Made90LightingAdapter {
             updateTimer(interval: nil)
         case .dynamic(_, let config):
             if engine.needsAnimation(at: now, config: config) {
+                let interval: TimeInterval = controllerSnapshot.target == .wireless24G ? 0.065 : 0.022
+                updateTimer(interval: interval)
+            } else {
+                updateTimer(interval: nil)
+            }
+        case .surface(let snapshot):
+            if snapshot.ambientEnabled && engine.needsAnimation(at: now, config: snapshot.lighting) {
                 let interval: TimeInterval = controllerSnapshot.target == .wireless24G ? 0.065 : 0.022
                 updateTimer(interval: interval)
             } else {

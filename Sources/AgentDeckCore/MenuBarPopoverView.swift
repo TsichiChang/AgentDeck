@@ -26,7 +26,9 @@ public enum PopoverFilter: String, CaseIterable, Identifiable, Sendable {
 }
 
 @MainActor
-public final class PopoverInteractionModel: ObservableObject {
+public final class PopoverInteractionModel: ObservableObject, DisplaySurface {
+    public let surfaceID: String = "menubar-popover"
+    @Published public private(set) var snapshot: DeckSurfaceSnapshot = .empty
     @Published public var filter: PopoverFilter = .all
     @Published public var selectedProjectID: UUID? = nil
     @Published public var selectedHostKind: DeckHostKind? = nil
@@ -35,7 +37,23 @@ public final class PopoverInteractionModel: ObservableObject {
     @Published public var quickPromptText: String = ""
     @Published public var isPinned: Bool = false
 
+    private var hasRenderedSnapshot = false
+
     public init() {}
+
+    public func render(snapshot: DeckSurfaceSnapshot) {
+        hasRenderedSnapshot = true
+        self.snapshot = snapshot
+        if let focused = focusedSessionID,
+           !snapshot.sessions.contains(where: { $0.id == focused }) {
+            focusedSessionID = nil
+        }
+        if let cmdID = quickCommandSessionID,
+           !snapshot.sessions.contains(where: { $0.id == cmdID }) {
+            quickCommandSessionID = nil
+            quickPromptText = ""
+        }
+    }
 
     public func resetTransientOnClose() {
         quickCommandSessionID = nil
@@ -81,33 +99,49 @@ public final class PopoverInteractionModel: ObservableObject {
     }
 
     public func effectiveHostKind(in store: DeckStore) -> DeckHostKind? {
-        guard let selectedHostKind else { return nil }
-        return store.activeHostKinds.contains(selectedHostKind) ? selectedHostKind : selectedHostKind
+        selectedHostKind
+    }
+
+    public func partitionItems(in store: DeckStore? = nil) -> (attention: [DeckSurfaceSessionItem], secondary: [DeckSurfaceSessionItem]) {
+        let sourceSnapshot: DeckSurfaceSnapshot
+        if hasRenderedSnapshot {
+            sourceSnapshot = snapshot
+        } else if let store {
+            sourceSnapshot = store.surfaceSnapshot
+        } else {
+            sourceSnapshot = snapshot
+        }
+        let activeProjectID = store.map { effectiveProjectID(in: $0) } ?? selectedProjectID
+        let activeHost = selectedHostKind
+        func matches(_ item: DeckSurfaceSessionItem) -> Bool {
+            let projectOK = (activeProjectID == nil || item.session.project.id == activeProjectID)
+            let hostOK = (activeHost == nil || item.session.host.kind == activeHost)
+            return projectOK && hostOK
+        }
+        let attentionItems: [DeckSurfaceSessionItem] = filter == .running
+            ? []
+            : sourceSnapshot.projectedAttentionItems.filter(matches)
+        let secondaryItems: [DeckSurfaceSessionItem]
+        switch filter {
+        case .attention:
+            secondaryItems = []
+        case .running:
+            secondaryItems = sourceSnapshot.projectedItems.filter { $0.state == .working && matches($0) }
+        case .all:
+            let attentionIDs = Set(attentionItems.map(\.id))
+            secondaryItems = sourceSnapshot.projectedItems.filter { !attentionIDs.contains($0.id) && matches($0) }
+        }
+        return (attentionItems, secondaryItems)
     }
 
     public func partitionSessions(in store: DeckStore) -> (attention: [DeckSession], secondary: [DeckSession]) {
-        let activeProjectID = effectiveProjectID(in: store)
-        let activeHost = selectedHostKind
-        func matches(_ session: DeckSession) -> Bool {
-            let projectOK = (activeProjectID == nil || session.project.id == activeProjectID)
-            let hostOK = (activeHost == nil || session.host.kind == activeHost)
-            return projectOK && hostOK
-        }
-        let attention: [DeckSession] = filter == .running ? [] : store.attentionSessions.filter(matches)
-        let secondary: [DeckSession]
-        switch filter {
-        case .attention:
-            secondary = []
-        case .running:
-            secondary = store.sessions.filter { $0.state == .working && matches($0) }
-        case .all:
-            let attentionIDs = Set(attention.map(\.id))
-            let sourcePool: [DeckSession] = (activeHost != nil || activeProjectID != nil)
-                ? store.sessions
-                : store.slots.compactMap { $0 }
-            secondary = sourcePool.filter { !attentionIDs.contains($0.id) && matches($0) }
-        }
-        return (attention, secondary)
+        let parts = partitionItems(in: store)
+        return (parts.attention.map(\.session), parts.secondary.map(\.session))
+    }
+
+    public var visibleItems: [DeckSurfaceSessionItem] {
+        let parts = partitionItems()
+        return parts.attention + parts.secondary
     }
 
     public func visibleSessions(in store: DeckStore) -> [DeckSession] {
@@ -115,8 +149,9 @@ public final class PopoverInteractionModel: ObservableObject {
         return parts.attention + parts.secondary
     }
 
-    public func moveFocus(by delta: Int, store: DeckStore) {
-        let list = visibleSessions(in: store)
+    public func moveFocus(by delta: Int, store: DeckStore? = nil) {
+        let parts = partitionItems(in: store)
+        let list = parts.attention + parts.secondary
         guard !list.isEmpty else {
             focusedSessionID = nil
             return
@@ -130,12 +165,13 @@ public final class PopoverInteractionModel: ObservableObject {
         focusedSessionID = list[nextIndex].id
     }
 
-    public func focusedSession(in store: DeckStore) -> DeckSession? {
-        let list = visibleSessions(in: store)
+    public func focusedSession(in store: DeckStore? = nil) -> DeckSession? {
+        let parts = partitionItems(in: store)
+        let list = parts.attention + parts.secondary
         if let id = focusedSessionID, let found = list.first(where: { $0.id == id }) {
-            return found
+            return found.session
         }
-        return list.first
+        return list.first?.session
     }
 }
 
@@ -169,25 +205,6 @@ struct MenuBarPopoverView: View {
         missingPermissions.count
     }
 
-    private struct BoundEmptySlot: Identifiable {
-        let index: Int
-        let project: DeckProject
-        var id: String { "bound-empty-\(index)" }
-    }
-
-    private func boundEmptySlots(slots: [DeckSession?], activeProjectID: UUID?) -> [BoundEmptySlot] {
-        guard interaction.filter == .all, store.page == 0 else { return [] }
-        var out: [BoundEmptySlot] = []
-        for index in 0..<SessionBoard.size {
-            if slots[index] == nil, let bound = store.preferences.slotProject(at: index) {
-                if activeProjectID == nil || activeProjectID == bound.id {
-                    out.append(BoundEmptySlot(index: index, project: bound))
-                }
-            }
-        }
-        return out
-    }
-
     private var activeProjectName: String {
         guard let id = interaction.effectiveProjectID(in: store),
               let project = store.allProjects.first(where: { $0.id == id }) else {
@@ -197,9 +214,7 @@ struct MenuBarPopoverView: View {
     }
 
     private var currentLightingLabel: String {
-        if store.preferences.followSlot == -1 { return "已关闭" }
-        if store.preferences.followSlot == SessionBoard.followSelected { return "跟随选中" }
-        if store.preferences.followSlot >= 0 { return "固定 A\(store.preferences.followSlot + 1)" }
+        if !store.preferences.ambientEnabled { return "已关闭" }
         let cfg = store.preferences.lighting
         if cfg == .standard { return "默认动效" }
         if cfg == .focus { return "静谧专注" }
@@ -208,12 +223,12 @@ struct MenuBarPopoverView: View {
     }
 
     private var totalAttentionCount: Int {
-        store.attentionSessions.count
+        interaction.snapshot.attentionQueue.count
     }
 
     /// Show segmented filter pills only when there is active activity to slice.
     private var showFilterSegments: Bool {
-        totalAttentionCount > 0 || store.runningCount > 0 || interaction.filter != .all
+        totalAttentionCount > 0 || interaction.snapshot.workingCount > 0 || interaction.filter != .all
     }
 
     private var showToolbarRow: Bool {
@@ -221,11 +236,10 @@ struct MenuBarPopoverView: View {
             || store.activeHostKinds.count > 1
             || interaction.selectedHostKind != nil
             || store.allProjects.count > 1
-            || store.pageCount > 1
     }
 
     private var showAmbientStrip: Bool {
-        store.preferences.followSlot != -1 && !store.sessions.isEmpty
+        interaction.snapshot.ambientEnabled && !interaction.snapshot.sessions.isEmpty
     }
 
     /// Contextual headline answering "what needs attention right now?" instead of static sync noise.
@@ -233,23 +247,23 @@ struct MenuBarPopoverView: View {
         if store.isRefreshing {
             return ("正在同步…", DeckPalette.textSecondary)
         }
-        if !store.errors.isEmpty {
-            return ("同步异常", DeckPalette.signalAmber)
+        if interaction.snapshot.hasMonitorError {
+            return ("观测流异常", DeckPalette.signalAmber)
         }
         var activeParts: [String] = []
         if totalAttentionCount > 0 {
             activeParts.append("\(totalAttentionCount) 项待处理")
         }
-        if store.runningCount > 0 {
-            activeParts.append("\(store.runningCount) 个工作中")
+        if interaction.snapshot.workingCount > 0 {
+            activeParts.append("\(interaction.snapshot.workingCount) 个工作中")
         }
         if !activeParts.isEmpty {
             return (activeParts.joined(separator: " · "), DeckPalette.textSecondary)
         }
-        if store.sessions.isEmpty {
-            return ("等待本地 T3 会话", DeckPalette.textTertiary)
+        if interaction.snapshot.sessions.isEmpty {
+            return ("等待本机 Agent 会话", DeckPalette.textTertiary)
         }
-        return ("全部空闲 · \(store.sessions.count) 个会话", DeckPalette.textTertiary)
+        return ("全部空闲 · \(interaction.snapshot.sessions.count) 个会话", DeckPalette.textTertiary)
     }
 
     private var refreshTooltip: String {
@@ -380,8 +394,8 @@ struct MenuBarPopoverView: View {
                 live: store.ambientLive,
                 lightingConfig: store.preferences.lighting,
                 sessions: store.sessions,
-                followSlot: store.preferences.followSlot,
-                fallbackHex: store.frame.ambient,
+                ambientEnabled: store.preferences.ambientEnabled,
+                fallbackHex: store.surfaceSnapshot.macroColorHex,
                 height: 4,
                 showBezel: false,
                 ambientGlow: true
@@ -530,8 +544,6 @@ struct MenuBarPopoverView: View {
                 .buttonStyle(.plain)
                 .menuIndicator(.hidden)
                 .fixedSize()
-            } else if store.pageCount > 1 {
-                pageControlPill
             }
         }
         .padding(.horizontal, 14)
@@ -571,35 +583,6 @@ struct MenuBarPopoverView: View {
             .shadow(color: selected ? Color.black.opacity(scheme == .dark ? 0.22 : 0.08) : .clear, radius: 1.5, x: 0, y: 0.5)
         }
         .buttonStyle(.plain)
-    }
-
-    private var pageControlPill: some View {
-        HStack(spacing: 2) {
-            Button { store.input(.previousPage) } label: {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 9, weight: .bold))
-                    .frame(width: 18, height: 18)
-            }
-            .buttonStyle(.plain)
-            .disabled(store.page == 0)
-            .opacity(store.page == 0 ? 0.32 : 0.85)
-
-            Text("\(store.page + 1)/\(store.pageCount)")
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                .foregroundStyle(DeckPalette.textSecondary)
-
-            Button { store.input(.nextPage) } label: {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .bold))
-                    .frame(width: 18, height: 18)
-            }
-            .buttonStyle(.plain)
-            .disabled(store.page + 1 >= store.pageCount)
-            .opacity(store.page + 1 >= store.pageCount ? 0.32 : 0.85)
-        }
-        .padding(.horizontal, 4)
-        .padding(.vertical, 2)
-        .background(neutralTrackFill, in: Capsule())
     }
 
     // MARK: - Contextual Actionable Alert Strip
@@ -657,24 +640,17 @@ struct MenuBarPopoverView: View {
 
     private var sessionListSection: some View {
         let activeProjectID = interaction.effectiveProjectID(in: store)
-        let currentSlots = store.slots
-        var slotNumbers: [String: Int] = [:]
-        slotNumbers.reserveCapacity(SessionBoard.size)
-        for (index, slot) in currentSlots.enumerated() {
-            if let id = slot?.id { slotNumbers[id] = index + 1 }
-        }
-        let partitioned = interaction.partitionSessions(in: store)
+        let partitioned = interaction.partitionItems(in: store)
         let attention = partitioned.attention
         let secondary = partitioned.secondary
-        let emptyBound = boundEmptySlots(slots: currentSlots, activeProjectID: activeProjectID)
-        let hasAnyVisible = !attention.isEmpty || !secondary.isEmpty || !emptyBound.isEmpty
+        let hasAnyVisible = !attention.isEmpty || !secondary.isEmpty
         let showContextualBar = interaction.focusedSessionID != nil
             || interaction.filter != .all
             || activeProjectID != nil
             || interaction.selectedHostKind != nil
 
         return VStack(spacing: 0) {
-            if store.sessions.isEmpty && emptyBound.isEmpty {
+            if interaction.snapshot.sessions.isEmpty {
                 emptyPopoverState
             } else if !hasAnyVisible {
                 filteredEmptyState
@@ -685,41 +661,28 @@ struct MenuBarPopoverView: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 sectionCaption(title: "需要处理", count: attention.count)
                                 VStack(spacing: 4) {
-                                    ForEach(attention) { session in
-                                        sessionItemWithDrawer(session: session, slotNumber: slotNumbers[session.id], emphasized: true)
+                                    ForEach(attention) { item in
+                                        sessionItemWithDrawer(item: item, emphasized: true)
                                     }
                                 }
                             }
                         }
 
-                        if !secondary.isEmpty || !emptyBound.isEmpty {
+                        if !secondary.isEmpty {
                             VStack(alignment: .leading, spacing: 3) {
-                                if !attention.isEmpty || store.pageCount > 1 || interaction.filter == .running {
+                                if !attention.isEmpty || interaction.filter == .running {
                                     HStack {
                                         sectionCaption(
                                             title: interaction.filter == .running
                                                 ? "工作中"
                                                 : (attention.isEmpty ? "会话" : "其他"),
-                                            count: secondary.count + emptyBound.count
+                                            count: secondary.count
                                         )
-                                        if store.pageCount > 1 && store.allProjects.count > 1 && interaction.filter == .all {
-                                            pageControlPill
-                                        }
                                     }
                                 }
                                 VStack(spacing: 2) {
-                                    ForEach(secondary) { session in
-                                        sessionItemWithDrawer(session: session, slotNumber: slotNumbers[session.id], emphasized: false)
-                                    }
-                                    ForEach(emptyBound) { slot in
-                                        PopoverBoundEmptySlotRow(
-                                            slotNumber: slot.index + 1,
-                                            project: slot.project,
-                                            onActivate: {
-                                                store.activateSlot(slot.index)
-                                                onDismissIfUnpinned()
-                                            }
-                                        )
+                                    ForEach(secondary) { item in
+                                        sessionItemWithDrawer(item: item, emphasized: false)
                                     }
                                 }
                             }
@@ -765,7 +728,8 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    private func sessionItemWithDrawer(session: DeckSession, slotNumber slotNum: Int?, emphasized: Bool) -> some View {
+    private func sessionItemWithDrawer(item: DeckSurfaceSessionItem, emphasized: Bool) -> some View {
+        let session = item.session
         let isFocused = interaction.focusedSessionID == session.id
         let canSend = store.canSendHostAction(to: session)
         let isExpanded = canSend && interaction.quickCommandSessionID == session.id
@@ -773,14 +737,13 @@ struct MenuBarPopoverView: View {
 
         return VStack(spacing: 0) {
             PopoverSessionRow(
-                session: session,
-                slotNumber: slotNum,
+                item: item,
                 emphasized: emphasized,
                 focused: isFocused,
                 drawerOpen: isExpanded,
                 isFavorite: isPinnedFav,
                 canSendCommand: canSend,
-                onOpenT3: {
+                onOpenSession: {
                     interaction.focusedSessionID = session.id
                     store.openSession(session)
                     if session.host.supportsJump {
@@ -859,14 +822,15 @@ struct MenuBarPopoverView: View {
                 .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(DeckPalette.textPrimary)
 
-            Text("启动任意已接入的 Agent 会话后自动呈现。")
+            Text("启动 Claude Code、Codex、AGY 或 Pi 会话后将实时投射至此。")
                 .font(.system(size: 11))
                 .foregroundStyle(DeckPalette.textSecondary)
+                .multilineTextAlignment(.center)
 
             HStack(spacing: 7) {
                 Button("刷新") { store.input(.refresh) }
                     .buttonStyle(DeckSecondaryButtonStyle(compact: true))
-                Button("配置项目…") { onOpenSettings(.workspaces) }
+                Button("Harness 接入…") { onOpenSettings(.harnesses) }
                     .buttonStyle(DeckProminentButtonStyle(compact: true))
             }
             .padding(.top, 3)
@@ -887,7 +851,7 @@ struct MenuBarPopoverView: View {
                     } label: {
                         HStack {
                             Text("默认动效")
-                            if store.preferences.followSlot == SessionBoard.dynamicAmbient && store.preferences.lighting == .standard {
+                            if store.preferences.ambientEnabled && store.preferences.lighting == .standard {
                                 Image(systemName: "checkmark")
                             }
                         }
@@ -897,7 +861,7 @@ struct MenuBarPopoverView: View {
                     } label: {
                         HStack {
                             Text("静谧专注")
-                            if store.preferences.followSlot == SessionBoard.dynamicAmbient && store.preferences.lighting == .focus {
+                            if store.preferences.ambientEnabled && store.preferences.lighting == .focus {
                                 Image(systemName: "checkmark")
                             }
                         }
@@ -907,18 +871,18 @@ struct MenuBarPopoverView: View {
                     } label: {
                         HStack {
                             Text("极简纯色")
-                            if store.preferences.followSlot == SessionBoard.dynamicAmbient && store.preferences.lighting == .minimal {
+                            if store.preferences.ambientEnabled && store.preferences.lighting == .minimal {
                                 Image(systemName: "checkmark")
                             }
                         }
                     }
                     Divider()
                     Button {
-                        store.edit(.followSlot(-1))
+                        store.edit(.ambientEnabled(false))
                     } label: {
                         HStack {
                             Text("关闭光幕")
-                            if store.preferences.followSlot == -1 { Image(systemName: "checkmark") }
+                            if !store.preferences.ambientEnabled { Image(systemName: "checkmark") }
                         }
                     }
                     Divider()
@@ -928,7 +892,7 @@ struct MenuBarPopoverView: View {
                         icon: "sparkles",
                         title: "氛围灯",
                         value: currentLightingLabel,
-                        active: store.preferences.followSlot != -1,
+                        active: store.preferences.ambientEnabled,
                         hasChevron: true
                     )
                 }
@@ -1163,20 +1127,21 @@ struct MenuBarPopoverView: View {
 
 private struct PopoverSessionRow: View {
     @Environment(\.colorScheme) private var scheme
-    let session: DeckSession
-    let slotNumber: Int?
+    let item: DeckSurfaceSessionItem
     let emphasized: Bool
     let focused: Bool
     let drawerOpen: Bool
     let isFavorite: Bool
     let canSendCommand: Bool
-    let onOpenT3: () -> Void
+    let onOpenSession: () -> Void
     let onToggleQuickCommands: () -> Void
     let onInspect: () -> Void
     let onToggleFavorite: () -> Void
 
     @State private var hovered = false
     @State private var cmdHovered = false
+
+    private var session: DeckSession { item.session }
 
     private var signal: DeckSessionSignal {
         DeckSessionSignal(session: session, mutedTextColor: DeckPalette.textTertiary)
@@ -1187,7 +1152,7 @@ private struct PopoverSessionRow: View {
     }
 
     private var isCompactQuietRow: Bool {
-        !isActiveOrUrgent && !focused && !drawerOpen
+        !isActiveOrUrgent && !focused && !drawerOpen && item.blockingSummary == nil
     }
 
     private var showQuickCommandTrigger: Bool {
@@ -1200,7 +1165,7 @@ private struct PopoverSessionRow: View {
 
     private var subtitleLine: String {
         let rel = DeckTimeFormatter.shortRelative(session.updatedAt)
-        var parts: [String] = [session.harness.shortLabel, session.host.shortLabel, session.project.name]
+        var parts: [String] = [item.harnessLabel, session.host.shortLabel, item.workspaceName]
         if let rel {
             parts.append(rel)
         }
@@ -1209,16 +1174,19 @@ private struct PopoverSessionRow: View {
 
     var body: some View {
         HStack(spacing: 7) {
-            Button(action: onOpenT3) {
+            Button(action: onOpenSession) {
                 HStack(spacing: 8) {
-                    slotIndicator
+                    harnessIndicator
 
                     if isCompactQuietRow {
-                        // Ultra-clean 1-line layout for quiet done/idle sessions
-                        HStack(spacing: 4) {
+                        HStack(spacing: 5) {
                             Text(session.title)
                                 .font(.system(size: 12, weight: .regular))
                                 .foregroundStyle(DeckPalette.textPrimary.opacity(0.92))
+                                .lineLimit(1)
+                            Text("· \(item.workspaceName)")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(DeckPalette.textTertiary)
                                 .lineLimit(1)
                             if isFavorite {
                                 Image(systemName: "pin.fill")
@@ -1243,8 +1211,7 @@ private struct PopoverSessionRow: View {
                             .fixedSize()
                         }
                     } else {
-                        // Rich 2-line layout for urgent, running, or focused sessions
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: 2.5) {
                             HStack(spacing: 4) {
                                 Text(session.title)
                                     .font(.system(size: 12, weight: emphasized ? .semibold : .medium))
@@ -1261,6 +1228,17 @@ private struct PopoverSessionRow: View {
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(DeckPalette.textSecondary)
                                 .lineLimit(1)
+
+                            if let blocking = item.blockingSummary {
+                                Text(blocking)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(
+                                        session.state == .error
+                                            ? DeckPalette.signalRed
+                                            : (session.state == .waitingInput ? DeckPalette.signalAmber : DeckPalette.textTertiary)
+                                    )
+                                    .lineLimit(1)
+                            }
                         }
 
                         Spacer(minLength: 4)
@@ -1273,11 +1251,10 @@ private struct PopoverSessionRow: View {
             .buttonStyle(.plain)
             .help(
                 session.host.supportsJump
-                    ? "\(session.title)（\(session.harness.shortLabel) · \(session.host.displayName) · \(session.project.name)）"
+                    ? "\(session.title)（\(item.harnessLabel) · \(session.host.displayName) · \(item.workspacePath)）"
                     : "\(session.title)（\(session.host.displayName)：\(DeckHost.statusOnlyHint)）"
             )
 
-            // Progressive quick-command trigger: hidden at rest to avoid repetitive stacked boxes
             if showQuickCommandTrigger {
                 Button(action: onToggleQuickCommands) {
                     Image(systemName: drawerOpen ? "chevron.up" : "paperplane")
@@ -1328,7 +1305,7 @@ private struct PopoverSessionRow: View {
         .onHover { hovered = $0 }
         .contextMenu {
             if session.host.supportsJump {
-                Button("在 \(session.host.displayName) 中打开", action: onOpenT3)
+                Button("在 \(session.host.displayName) 中打开", action: onOpenSession)
             } else {
                 Button("仅状态展示（\(session.host.displayName)）", action: {}).disabled(true)
             }
@@ -1345,51 +1322,26 @@ private struct PopoverSessionRow: View {
         }
     }
 
-    @ViewBuilder
-    private var slotIndicator: some View {
-        if let slotNumber {
-            Text("A\(slotNumber)")
-                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                .foregroundStyle(focused ? .white : (emphasized ? DeckPalette.textPrimary : DeckPalette.textTertiary))
-                .frame(width: 25, height: 20)
-                .background(
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-                            .fill(
-                                focused
-                                    ? DeckPalette.accent
-                                    : (emphasized
-                                        ? (scheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.06))
-                                        : (scheme == .dark ? Color.white.opacity(0.045) : Color.black.opacity(0.035)))
-                            )
-                        if emphasized || focused {
-                            RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-                                .fill(
-                                    LinearGradient(
-                                        colors: [Color.white.opacity(focused ? 0.22 : (scheme == .dark ? 0.08 : 0.55)), Color.clear],
-                                        startPoint: .top,
-                                        endPoint: .bottom
-                                    )
-                                )
-                        }
-                    }
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-                        .strokeBorder(
-                            focused
-                                ? Color.white.opacity(0.28)
-                                : (emphasized ? Color.white.opacity(scheme == .dark ? 0.14 : 0.5) : Color.clear),
-                            lineWidth: 0.7
-                        )
-                )
-                .shadow(color: emphasized || focused ? DeckPalette.contactShadow(for: scheme).opacity(0.45) : .clear, radius: 0.5, x: 0, y: 0.8)
-        } else {
+    private var harnessIndicator: some View {
+        HStack(spacing: 3.5) {
             Circle()
                 .fill(signalDotColor)
-                .frame(width: 6.5, height: 6.5)
-                .frame(width: 25)
+                .frame(width: 5.5, height: 5.5)
+            Text(item.harnessLabel)
+                .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                .foregroundStyle(focused ? .white : (emphasized ? DeckPalette.textPrimary : DeckPalette.textSecondary))
+                .lineLimit(1)
         }
+        .padding(.horizontal, 5.5)
+        .frame(height: 19)
+        .background(
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .fill(
+                    focused
+                        ? DeckPalette.accent
+                        : (scheme == .dark ? Color.white.opacity(0.065) : Color.black.opacity(0.045))
+                )
+        )
     }
 
     private var rowBackground: Color {
@@ -1508,45 +1460,6 @@ private struct QuickCommandDrawerView: View {
                 .strokeBorder(DeckPalette.borderStrong, lineWidth: 0.75)
         )
         .padding(.top, 4)
-    }
-}
-
-private struct PopoverBoundEmptySlotRow: View {
-    @Environment(\.colorScheme) private var scheme
-    let slotNumber: Int
-    let project: DeckProject
-    let onActivate: () -> Void
-    @State private var hovered = false
-
-    var body: some View {
-        Button(action: onActivate) {
-            HStack(spacing: 8) {
-                Text("A\(slotNumber)")
-                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(DeckPalette.textTertiary)
-                    .frame(width: 24, height: 19)
-                    .background(
-                        scheme == .dark ? Color.white.opacity(0.045) : Color.black.opacity(0.035),
-                        in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    )
-                Text(project.name)
-                    .font(.system(size: 12, weight: .regular))
-                    .foregroundStyle(DeckPalette.textSecondary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                Text(hovered ? "新建会话" : "已绑定")
-                    .font(.system(size: 10))
-                    .foregroundStyle(hovered ? DeckPalette.accent : DeckPalette.textTertiary)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(
-                hovered ? (scheme == .dark ? Color.white.opacity(0.075) : Color.black.opacity(0.045)) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-            )
-        }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
     }
 }
 

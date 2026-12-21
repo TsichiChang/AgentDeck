@@ -14,7 +14,6 @@ import SwiftUI
         (kVK_ANSI_Q, "Q", .command(0)), (kVK_ANSI_W, "W", .command(1)), (kVK_ANSI_E, "E", .command(2)),
         (kVK_ANSI_R, "R", .command(3)), (kVK_ANSI_T, "T", .command(4)), (kVK_ANSI_Y, "Y", .command(5)),
         (kVK_ANSI_U, "U", .command(6)),
-        (kVK_ANSI_LeftBracket, "[", .previousPage), (kVK_ANSI_RightBracket, "]", .nextPage),
         (kVK_ANSI_0, "0", .refresh)
     ]
     var action: ((DeckInput?) -> Void)?
@@ -84,7 +83,6 @@ import SwiftUI
     private let windowVisibility = DeckWindowVisibility(isVisible: false)
     private let hotkeys = Hotkeys()
     private let ambient = Made90LightingAdapter()
-    private var nativeAmbientEnabled = false
     private var hotkeysEnabled = false
     private var notificationsEnabled = false
     private var notificationAllowed = false
@@ -157,7 +155,7 @@ import SwiftUI
         )
 
         let handleAnyVisibilityChange: (Bool) -> Void = { [weak self] visible in
-            guard let self, visible, self.nativeAmbientEnabled else { return }
+            guard let self, visible else { return }
             self.ambient.syncNow()
         }
         menuBar.onVisibilityChanged = handleAnyVisibilityChange
@@ -172,10 +170,12 @@ import SwiftUI
         store.isWindowVisible = { [weak self] in
             self?.isAnyUIVisible() ?? false
         }
+        ambient.bind(to: store, isWindowVisible: { [weak self] in
+            self?.isAnyUIVisible() ?? false
+        })
         store.didUpdate = { [weak self] in
             guard let self else { return }
             self.menuBar.updateStatusItem()
-            if self.nativeAmbientEnabled { self.ambient.syncNow() }
         }
         store.preferencesChanged = { [weak self] in
             self?.updatePreferences()
@@ -183,7 +183,7 @@ import SwiftUI
         }
         store.didTransition = { [weak self] session in self?.notify(session) }
         store.ambientPreviewRequested = { [weak self] request in
-            guard let self, self.nativeAmbientEnabled else { return }
+            guard let self else { return }
             self.ambient.triggerPreview(request, config: self.store.preferences.lighting)
         }
         hotkeys.action = { [weak self] input in
@@ -272,7 +272,7 @@ import SwiftUI
         let visible = window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible) && !NSApp.isHidden
         let wasVisible = windowVisibility.isVisible
         windowVisibility.update(visible)
-        if visible && !wasVisible && nativeAmbientEnabled {
+        if visible && !wasVisible {
             ambient.syncNow()
         }
     }
@@ -308,16 +308,6 @@ import SwiftUI
     @objc private func quit() { NSApp.terminate(nil) }
 
     private func updatePreferences(requestPermission: Bool = true) {
-        if store.preferences.nativeAmbient != nativeAmbientEnabled {
-            nativeAmbientEnabled = store.preferences.nativeAmbient
-            if nativeAmbientEnabled {
-                ambient.start(store: store, isWindowVisible: { [weak self] in self?.isAnyUIVisible() ?? false })
-            } else {
-                ambient.stop()
-            }
-        } else if nativeAmbientEnabled {
-            ambient.syncNow()
-        }
         if store.preferences.globalHotkeys != hotkeysEnabled {
             hotkeysEnabled = store.preferences.globalHotkeys
             if hotkeysEnabled { store.hotkeyMessage = hotkeys.register() }

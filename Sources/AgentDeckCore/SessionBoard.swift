@@ -1,22 +1,14 @@
 import Foundation
 
 public struct SessionBoard: Equatable, Sendable {
-    public static let size = 6
-    public static let dynamicAmbient = -3
-    public static let followSelected = -2
     public private(set) var sessions: [DeckSession] = []
     public private(set) var filter: UUID?
     public private(set) var hostFilter: DeckHostKind?
-    public private(set) var page = 0
     public private(set) var selectedID: String?
-    public private(set) var slotProjects: [Int: UUID] = [:]
     private var favorites: Set<String> = []
 
     public private(set) var visible: [DeckSession] = []
-    public private(set) var pageCount = 1
-    public private(set) var slots: [DeckSession?] = Array(repeating: nil, count: SessionBoard.size)
     public private(set) var selection: DeckSession?
-    public private(set) var selectedSlotIndex: Int?
     public private(set) var pendingCount = 0
     public private(set) var runningCount = 0
     public private(set) var finishedCount = 0
@@ -28,9 +20,7 @@ public struct SessionBoard: Equatable, Sendable {
         lhs.sessions == rhs.sessions
             && lhs.filter == rhs.filter
             && lhs.hostFilter == rhs.hostFilter
-            && lhs.page == rhs.page
             && lhs.selectedID == rhs.selectedID
-            && lhs.slotProjects == rhs.slotProjects
             && lhs.favorites == rhs.favorites
     }
 
@@ -50,65 +40,53 @@ public struct SessionBoard: Equatable, Sendable {
         rebuildAll()
     }
 
-    public mutating func setSlotProjects(_ bindings: [Int: UUID]) {
-        let filtered = bindings.filter { (0..<Self.size).contains($0.key) }
-        guard slotProjects != filtered else { return }
-        slotProjects = filtered
-        rebuildPageAndSlots()
-    }
-
     public mutating func setFavorites(_ favorites: Set<String>, autoSort: Bool = false) {
         guard self.favorites != favorites else { return }
         self.favorites = favorites
         if autoSort {
             sessions.sort { Self.sidebarEarlier($0, $1, favorites: favorites) }
         }
-        rebuildVisibleAndSlots()
+        rebuildVisibleAndSelection()
     }
 
     public mutating func prioritize(favorites: Set<String>) {
         self.favorites = favorites
         sessions.sort { Self.earlier($0, $1, favorites: favorites) }
-        page = 0
-        rebuildVisibleAndSlots()
+        rebuildVisibleAndSelection()
     }
 
     public mutating func setFilter(_ project: UUID?) {
         filter = project
-        page = 0
-        rebuildVisibleAndSlots()
+        rebuildVisibleAndSelection()
     }
 
     public mutating func setHostFilter(_ host: DeckHostKind?) {
         hostFilter = host
-        page = 0
-        rebuildVisibleAndSlots()
+        rebuildVisibleAndSelection()
     }
 
-    public mutating func movePage(_ amount: Int) {
-        page = min(pageCount - 1, max(0, page + amount))
-        rebuildPageAndSlots()
-    }
-
-    public mutating func selectSlot(_ index: Int) {
-        if slots.indices.contains(index), let session = slots[index] {
-            selectedID = session.id
-            selection = session
-            selectedSlotIndex = index
-        }
+    public mutating func selectVisible(at index: Int) {
+        guard visible.indices.contains(index) else { return }
+        let target = visible[index]
+        selectedID = target.id
+        selection = target
     }
 
     public mutating func selectSession(_ id: String) {
-        if let index = slots.firstIndex(where: { $0?.id == id }), let session = slots[index] {
+        if let match = visible.first(where: { $0.id == id }) {
             selectedID = id
-            selection = session
-            selectedSlotIndex = index
+            selection = match
             return
         }
-        if let position = visible.firstIndex(where: { $0.id == id }) {
-            page = position / Self.size
-            selectedID = id
-            rebuildPageAndSlots()
+        if let match = sessions.first(where: { $0.id == id }) {
+            if let filter, filter != match.project.id {
+                self.filter = nil
+            }
+            if let hostFilter, hostFilter != match.host.kind {
+                self.hostFilter = nil
+            }
+            selectedID = match.id
+            rebuildVisibleAndSelection()
         }
     }
 
@@ -127,34 +105,8 @@ public struct SessionBoard: Equatable, Sendable {
     }
 
     public mutating func removeProject(_ id: UUID) {
-        slotProjects = slotProjects.filter { $0.value != id }
-        if filter == id { filter = nil; page = 0 }
+        if filter == id { filter = nil }
         rebuildAll()
-    }
-
-    public func frame(follow: Int, colors: [String: String]) -> DeckFrame {
-        if follow == Self.dynamicAmbient {
-            var built = DeckFrame.make(slots, follow: -1, colors: colors)
-            if errorCount > 0 {
-                built.ambient = colors[DeckState.error.rawValue] ?? "FF1E28"
-            } else if pendingCount > 0 {
-                built.ambient = colors[DeckState.waitingInput.rawValue] ?? "FFB800"
-            } else if runningCount > 0 {
-                built.ambient = colors[DeckState.working.rawValue] ?? "2484FF"
-            } else if finishedCount > 0 {
-                built.ambient = colors[DeckState.finished.rawValue] ?? "30D158"
-            } else {
-                built.ambient = colors[DeckState.idle.rawValue] ?? "F5F8FF"
-            }
-            return built
-        }
-        let resolved: Int
-        if follow == Self.followSelected {
-            resolved = selectedSlotIndex ?? 0
-        } else {
-            resolved = follow
-        }
-        return .make(slots, follow: resolved, colors: colors)
     }
 
     private mutating func rebuildAll() {
@@ -180,10 +132,10 @@ public struct SessionBoard: Equatable, Sendable {
         runningCount = working
         finishedCount = finished
         errorCount = errors
-        rebuildVisibleAndSlots()
+        rebuildVisibleAndSelection()
     }
 
-    private mutating func rebuildVisibleAndSlots() {
+    private mutating func rebuildVisibleAndSelection() {
         if filter == nil && hostFilter == nil {
             visible = sessions
         } else {
@@ -193,64 +145,15 @@ public struct SessionBoard: Equatable, Sendable {
                 return projectOK && hostOK
             }
         }
-        pageCount = max(1, (visible.count + Self.size - 1) / Self.size)
-        rebuildPageAndSlots()
-    }
 
-    private mutating func rebuildPageAndSlots() {
-        page = min(max(0, page), pageCount - 1)
-        let rows = visible
-        var built: [DeckSession?] = Array(repeating: nil, count: Self.size)
-        if page == 0, !slotProjects.isEmpty {
-            var assignedIDs = Set<String>()
-            assignedIDs.reserveCapacity(Self.size)
-            for index in 0..<Self.size {
-                guard let projectID = slotProjects[index] else { continue }
-                var best: DeckSession?
-                for candidate in rows where candidate.project.id == projectID && !assignedIDs.contains(candidate.id) {
-                    if let current = best {
-                        if Self.earlier(candidate, current, favorites: favorites) {
-                            best = candidate
-                        }
-                    } else {
-                        best = candidate
-                    }
-                }
-                if let match = best {
-                    built[index] = match
-                    assignedIDs.insert(match.id)
-                }
-            }
-            var rowIndex = 0
-            for index in 0..<Self.size where slotProjects[index] == nil {
-                while rowIndex < rows.count && assignedIDs.contains(rows[rowIndex].id) {
-                    rowIndex += 1
-                }
-                if rowIndex < rows.count {
-                    built[index] = rows[rowIndex]
-                    rowIndex += 1
-                }
-            }
-        } else {
-            let start = page * Self.size
-            for offset in 0..<Self.size where start + offset < rows.count {
-                built[offset] = rows[start + offset]
-            }
-        }
-        slots = built
-
-        if let selectedID, let idx = built.firstIndex(where: { $0?.id == selectedID }) {
-            selection = built[idx]
-            selectedSlotIndex = idx
-        } else if let idx = built.firstIndex(where: { $0 != nil }) {
-            let first = built[idx]!
+        if let selectedID, let existing = visible.first(where: { $0.id == selectedID }) {
+            selection = existing
+        } else if let first = visible.first {
             selectedID = first.id
             selection = first
-            selectedSlotIndex = idx
         } else {
             selectedID = nil
             selection = nil
-            selectedSlotIndex = nil
         }
     }
 

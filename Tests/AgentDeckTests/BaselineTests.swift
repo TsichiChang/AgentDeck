@@ -99,52 +99,34 @@ final class BaselineTests: XCTestCase {
         ]
         var board = SessionBoard()
         board.replace(sessions, favorites: [])
-        try check(board.slots.compactMap { $0?.id } == ["claude:a", "claude:b"], "Initial working session ordered first")
+        try check(board.visible.map(\.id) == ["claude:a", "claude:b"], "Initial working session ordered first")
 
         sessions[1] = makeSession("b", state: .waitingInput, project: project, pendingCount: 1)
-        board.selectSlot(1)
+        board.selectVisible(at: 1)
         board.replace(sessions, favorites: [])
-        try check(board.slots.compactMap { $0?.id } == ["claude:a", "claude:b"] && board.selection?.id == "claude:b",
-                  "Snapshot update preserves physical slots and selection")
+        try check(board.visible.map(\.id) == ["claude:a", "claude:b"] && board.selection?.id == "claude:b",
+                  "Snapshot update preserves session ordering and selection")
 
         board.prioritize(favorites: [])
-        try check(board.slots.compactMap { $0?.id } == ["claude:b", "claude:a"], "Explicit priority promotes waiting_input session")
+        try check(board.visible.map(\.id) == ["claude:b", "claude:a"], "Explicit priority promotes waiting_input session")
         board.prioritize(favorites: ["claude:a"])
-        try check(board.slots.compactMap { $0?.id } == ["claude:a", "claude:b"], "Favorite takes priority")
+        try check(board.visible.map(\.id) == ["claude:a", "claude:b"], "Favorite takes priority")
 
         let second = DeckProject(path: "/tmp/b")
         sessions = (0..<8).map { i in makeSession("\(i)", state: .working, project: i < 5 ? project : second) }
         board.replace(sessions, favorites: [])
-        try check(board.slots.compactMap { $0 }.count == 6, "Six visible slots")
-        board.movePage(1)
-        try check(board.slots.compactMap { $0 }.count == 2 && board.selection != nil, "Overflow appears on page two with valid selection")
+        try check(board.visible.count == 8 && board.selection != nil, "All 8 active sessions stay visible without 6-slot pagination")
         board.setFilter(project.id)
-        try check(board.slots.compactMap { $0 }.count == 5 && board.page == 0, "Project filter resets page")
+        try check(board.visible.count == 5, "Project filter scopes unbounded visible sessions")
         board.removeProject(project.id)
-        try check(board.filter == nil, "Removing filtered project clears filter")
+        try check(board.filter == nil && board.visible.count == 8, "Removing filtered project clears filter")
 
         var staleCopy = sessions[0]
         staleCopy.state = .stale
         board.replace([staleCopy, sessions[0]], favorites: [])
         try check(board.sessions.count == 1 && board.selection?.isStale == false, "Stale duplicate cannot shadow fresh session")
         board.replace([staleCopy], favorites: [])
-        try check(board.frame(follow: 0, colors: [:]).slots[0].state == "stale", "Stale session emits stale light")
-
-        let frame = DeckFrame.make([sessions[0], nil], follow: 0, colors: ["working": "010203"])
-        try check(frame.slots[0].color == "010203" && frame.ambient == "010203", "Custom color and ambient follow")
-        try check(DeckFrame.make([sessions[0]], follow: -1, colors: [:]).ambient == nil, "Ambient can be disabled")
-
-        var followBoard = SessionBoard()
-        followBoard.replace([
-            makeSession("run", state: .working, project: project),
-            makeSession("done", state: .finished, reason: "turn_completed", project: project)
-        ], favorites: [])
-        followBoard.selectSlot(0)
-        let followFirst = followBoard.frame(follow: SessionBoard.followSelected, colors: [:]).ambient
-        followBoard.selectSlot(1)
-        let followSecond = followBoard.frame(follow: SessionBoard.followSelected, colors: [:]).ambient
-        try check(followFirst == DeckState.working.hex && followSecond == DeckState.finished.hex,
-                  "Ambient followSelected tracks the currently selected Agent slot")
+        try check(board.sessions.first?.state == .stale, "Stale session retains canonical stale state")
 
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -159,7 +141,7 @@ final class BaselineTests: XCTestCase {
         let commandID = prefs.commands[0].id
         prefs = try prefsStore.apply(.commandTitle(commandID, "My command"), to: prefs)
         prefs = try prefsStore.apply(.color(.working, "#abcdef"), to: prefs)
-        prefs = try prefsStore.apply(.followSlot(3), to: prefs)
+        prefs = try prefsStore.apply(.ambientEnabled(false), to: prefs)
         prefs = try prefsStore.apply(.saveProfile("  Work  "), to: prefs)
         prefs = try prefsStore.apply(.resetCommands, to: prefs)
         do {
@@ -169,26 +151,26 @@ final class BaselineTests: XCTestCase {
             try check(true, "Replaced command IDs reject stale edits")
         }
         prefs = try prefsStore.apply(.applyProfile(prefs.profiles[0].id), to: prefs)
-        try check(prefs.commands[0].title == "My command" && prefs.colors["working"] == "ABCDEF" && prefs.followSlot == 3 && prefs.profiles[0].name == "Work" && prefs.globalHotkeys && prefs.profiles[0].matches(prefs), "Profile restores only saved fields and matches active preferences")
+        try check(prefs.commands[0].title == "My command" && prefs.colors["working"] == "ABCDEF" && prefs.ambientEnabled == false && prefs.profiles[0].name == "Work" && prefs.globalHotkeys && prefs.profiles[0].matches(prefs), "Profile restores only saved fields and matches active preferences")
         prefs = try prefsStore.apply(.applyLightingPreset(.focus), to: prefs)
-        try check(prefs.followSlot == SessionBoard.dynamicAmbient && prefs.lighting == .focus && !prefs.profiles[0].matches(prefs), "applyLightingPreset atomically enables dynamic ambient and updates lighting")
+        try check(prefs.ambientEnabled == true && prefs.lighting == .focus && !prefs.profiles[0].matches(prefs), "applyLightingPreset atomically enables dynamic ambient and updates lighting")
         prefs = try prefsStore.apply(.bindSlotProject(0, prefs.projects[0].id), to: prefs)
         prefs = try prefsStore.apply(.clearSlotBindings, to: prefs)
         try check(prefs.slotProjects.isEmpty, "clearSlotBindings atomically clears all bound slots")
         prefs = try prefsStore.apply(.menuBarStyle(.statusDot), to: prefs)
         prefs = try prefsStore.apply(.openWindowOnLaunch(false), to: prefs)
-        prefs = try prefsStore.apply(.followSlot(SessionBoard.dynamicAmbient), to: prefs)
+        prefs = try prefsStore.apply(.ambientEnabled(true), to: prefs)
         prefs = try prefsStore.apply(.updateProfile(prefs.profiles[0].id), to: prefs)
         let reloadedUX = prefsStore.load(defaultProject: nil).value
-        try check(reloadedUX.menuBarStyle == .statusDot && reloadedUX.openWindowOnLaunch == false && reloadedUX.profiles[0].followSlot == SessionBoard.dynamicAmbient, "Menu bar style, launch behavior, and in-place profile updates persist cleanly")
-        prefs = try prefsStore.apply(.followSlot(3), to: prefs)
-        for invalid: PreferenceEdit in [.refreshInterval(0), .followSlot(6), .color(.working, "bad"), .saveProfile("  ")] {
+        try check(reloadedUX.menuBarStyle == .statusDot && reloadedUX.openWindowOnLaunch == false && reloadedUX.profiles[0].ambientEnabled == true, "Menu bar style, launch behavior, and in-place profile updates persist cleanly")
+        prefs = try prefsStore.apply(.ambientEnabled(false), to: prefs)
+        for invalid: PreferenceEdit in [.refreshInterval(0), .color(.working, "bad"), .saveProfile("  ")] {
             do {
                 _ = try prefsStore.apply(invalid, to: prefs)
                 throw Failure(description: "Invalid setting accepted")
             } catch is PreferenceStore.Rejection {}
         }
-        try check(prefsStore.load(defaultProject: nil).value.followSlot == 3, "Invalid settings cannot modify persisted preferences")
+        try check(prefsStore.load(defaultProject: nil).value.ambientEnabled == false, "Invalid settings cannot modify persisted preferences")
 
         let broken = PreferenceStore(url: dir.appendingPathComponent("broken.json"))
         let malformed = Data("not json".utf8)
@@ -206,7 +188,7 @@ final class BaselineTests: XCTestCase {
         let legacy = PreferenceStore(url: dir.appendingPathComponent("legacy.json"))
         try Data("{\"followSlot\":99,\"refreshSeconds\":0,\"commands\":[],\"colors\":{\"running\":\"#abcDEF\",\"error\":\"bad\"}}".utf8).write(to: legacy.url)
         let migrated = legacy.load(defaultProject: nil)
-        try check(migrated.warning == nil && migrated.value.commands.count == 7 && migrated.value.followSlot == SessionBoard.dynamicAmbient && migrated.value.refreshSeconds == 5 && migrated.value.colors == ["working": "ABCDEF"] && migrated.value.menuBarStyle == .smartCount && migrated.value.openWindowOnLaunch == true, "Legacy settings migrate running color key to working and normalize missing/invalid values")
+        try check(migrated.warning == nil && migrated.value.commands.count == 7 && migrated.value.ambientEnabled == true && migrated.value.refreshSeconds == 5 && migrated.value.colors == ["working": "ABCDEF"] && migrated.value.menuBarStyle == .smartCount && migrated.value.openWindowOnLaunch == true, "Legacy settings migrate running color key to working and normalize missing/invalid values")
 
         var gate = CommandGate()
         let row = makeSession("gate", state: .working, project: project)
@@ -374,9 +356,9 @@ final class BaselineTests: XCTestCase {
             && AmbientStateRule.validHex("ff00ee") == "FF00EE"
             && AmbientStateRule.validHex("#12345") == nil
             && AmbientStateRule.validHex("GGGGGG") == nil
-            && DeckFrame.rgbValue(" #a1b2C3 ") == 0xA1B2C3
-            && DeckFrame.rgbValue("##123456") == nil
-            && DeckFrame.rgbBytes("102030").map({ $0.0 == 0x10 && $0.1 == 0x20 && $0.2 == 0x30 }) == true,
+            && DeckColorHex.rgbValue(" #a1b2C3 ") == 0xA1B2C3
+            && DeckColorHex.rgbValue("##123456") == nil
+            && DeckColorHex.rgbBytes("102030").map({ $0.0 == 0x10 && $0.1 == 0x20 && $0.2 == 0x30 }) == true,
             "Canonical fast ASCII hex parser handles trimming, casing, bytes, and rejects malformed inputs")
 
         let refFrac = ISO8601DateFormatter()
