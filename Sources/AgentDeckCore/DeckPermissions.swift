@@ -129,7 +129,7 @@ public struct DeckPermissionRequirement: Equatable, Sendable {
     }
 
     public static func evaluate(snapshot: DeckPermissionSnapshot, preferences: DeckPreferences) -> [DeckPermissionRequirement] {
-        let hasUnboundSlot = preferences.indexedSlotProjects.count < SessionBoard.size
+        let hasUnboundSlot = preferences.indexedSlotProjects.count < 6
         return [
             DeckPermissionRequirement(
                 kind: .accessibility,

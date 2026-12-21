@@ -501,10 +501,13 @@ struct DeckView: View {
                         onOpenSettings(.permissions)
                     }
                 }
-                if store.preferences.nativeAmbient {
+                if store.preferences.nativeAmbient || store.preferences.lighting.keyMatrixEnabled {
                     let ready = store.isAmbientHardwareActive
+                    let badgeTitle = store.preferences.lighting.keyMatrixEnabled
+                        ? (ready ? "201+97 LED" : "MADE90 未就绪")
+                        : (ready ? "201-LED" : "201-LED 未就绪")
                     statusBadge(
-                        ready ? "201-LED" : "201-LED 未就绪",
+                        badgeTitle,
                         dotColor: ready ? DeckPalette.signalGreen : DeckPalette.signalAmber,
                         prominent: !ready,
                         help: store.ambientMessage

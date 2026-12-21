@@ -3,9 +3,25 @@ import SwiftUI
 struct DashboardView: View {
     @Environment(\.colorScheme) private var scheme
     @ObservedObject var store: DeckStore
+    @ObservedObject var surface: DashboardSurfaceModel
     @ObservedObject var ui: DeckViewState
     let editCommands: () -> Void
     var openWorkspacesSettings: () -> Void = {}
+
+    @MainActor
+    init(
+        store: DeckStore,
+        surface: DashboardSurfaceModel? = nil,
+        ui: DeckViewState,
+        editCommands: @escaping () -> Void,
+        openWorkspacesSettings: @escaping () -> Void = {}
+    ) {
+        self.store = store
+        self.surface = surface ?? store.dashboardSurface
+        self.ui = ui
+        self.editCommands = editCommands
+        self.openWorkspacesSettings = openWorkspacesSettings
+    }
 
     private var prompt: String { ui.prompt }
     private var newMode: Bool {
@@ -17,19 +33,19 @@ struct DashboardView: View {
         nonmutating set { ui.newProject = newValue }
     }
 
-    private let slotColumns = Array(repeating: GridItem(.flexible(), spacing: 11), count: 3)
+    private let sessionColumns = Array(repeating: GridItem(.flexible(), spacing: 11), count: 3)
     private let commandColumns = Array(repeating: GridItem(.flexible(), spacing: 9), count: 4)
     private let commandHotkeyLetters = ["Q", "W", "E", "R", "T", "Y", "U"]
 
     var body: some View {
         HStack(spacing: 0) {
-            // Left Main Command Deck Stage
+            // Left Unbounded Active Session Stage
             ScrollView {
                 VStack(alignment: .leading, spacing: 13) {
                     toolbarRow
                     superdockStage
                     commandDeckSection
-                    if store.sessions.isEmpty && !store.isRefreshing {
+                    if surface.snapshot.sessions.isEmpty && !store.isRefreshing {
                         emptySessionsBanner
                     }
                 }
@@ -52,7 +68,7 @@ struct DashboardView: View {
         }
     }
 
-    // MARK: - Top Filter & Sort Row
+    // MARK: - Top Filter, Attention Queue & Sort Row
 
     private var toolbarRow: some View {
         HStack(spacing: 10) {
@@ -61,7 +77,7 @@ struct DashboardView: View {
                     store.filter = nil
                 } label: {
                     HStack {
-                        Text("全部项目")
+                        Text("全部工作区")
                         if store.filter == nil { Image(systemName: "checkmark") }
                     }
                 }
@@ -87,7 +103,7 @@ struct DashboardView: View {
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(DeckPalette.textPrimary)
                         .lineLimit(1)
-                    Text("\(store.visible.count)")
+                    Text("\(surface.items.count)")
                         .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                         .foregroundStyle(DeckPalette.textSecondary)
                         .padding(.horizontal, 5.5)
@@ -115,42 +131,36 @@ struct DashboardView: View {
             .menuIndicator(.hidden)
             .fixedSize()
 
+            if surface.activeHarnesses.count > 1 {
+                HStack(spacing: 3) {
+                    harnessFilterPill(title: "全部", selected: surface.selectedHarness == nil) {
+                        surface.selectedHarness = nil
+                    }
+                    ForEach(surface.activeHarnesses) { harness in
+                        harnessFilterPill(title: harness.shortLabel, selected: surface.selectedHarness == harness) {
+                            surface.selectedHarness = (surface.selectedHarness == harness) ? nil : harness
+                        }
+                    }
+                }
+                .padding(2.5)
+                .background(DeckPalette.surfaceRecessed, in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+            }
+
             Spacer()
 
-            if store.pageCount > 1 {
-                HStack(spacing: 4) {
-                    Button { store.input(.previousPage) } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 10, weight: .bold))
-                            .frame(width: 24, height: 24)
-                            .background(DeckPalette.surfaceElevated, in: RoundedRectangle(cornerRadius: 6.5, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 6.5, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.75))
+            if !surface.snapshot.attentionQueue.isEmpty {
+                Button {
+                    _ = store.activateNextAttentionSession()
+                } label: {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(surface.snapshot.unseenErrorCount > 0 ? DeckPalette.signalRed : DeckPalette.signalAmber)
+                            .frame(width: 5.5, height: 5.5)
+                        Text("下一待处理 (\(surface.snapshot.attentionQueue.count))")
                     }
-                    .buttonStyle(.plain)
-                    .disabled(store.page == 0)
-                    .opacity(store.page == 0 ? 0.38 : 1)
-                    .keyboardShortcut("[", modifiers: .command)
-                    .help("上一页 (⌘[)")
-
-                    Text("\(store.page + 1) / \(store.pageCount)")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(DeckPalette.textSecondary)
-                        .frame(minWidth: 34)
-                        .multilineTextAlignment(.center)
-
-                    Button { store.input(.nextPage) } label: {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .bold))
-                            .frame(width: 24, height: 24)
-                            .background(DeckPalette.surfaceElevated, in: RoundedRectangle(cornerRadius: 6.5, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 6.5, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.75))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(store.page + 1 >= store.pageCount)
-                    .opacity(store.page + 1 >= store.pageCount ? 0.38 : 1)
-                    .keyboardShortcut("]", modifiers: .command)
-                    .help("下一页 (⌘])")
                 }
+                .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                .help("按 Attention Queue 紧迫度依次跳转并处理下一条会话")
             }
 
             Button {
@@ -167,65 +177,67 @@ struct DashboardView: View {
         }
     }
 
+    private func harnessFilterPill(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 10.5, weight: selected ? .semibold : .medium))
+                .foregroundStyle(selected ? DeckPalette.textPrimary : DeckPalette.textSecondary)
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 4)
+                .background(
+                    selected ? DeckPalette.surfaceElevated : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
     private var activeProjectName: String {
         guard let filter = store.filter,
               let project = store.allProjects.first(where: { $0.id == filter }) else {
-            return "全部项目"
+            return "全部工作区"
         }
         return project.name
     }
 
-    // MARK: - Machined Concentric Console Stage
+    // MARK: - Unbounded Active Session Stage
 
     private var superdockStage: some View {
-        let currentSlots = store.slots
-        let currentFrame = store.frame
+        let snapshot = surface.snapshot
+        let projectedItems = surface.items
         return VStack(alignment: .leading, spacing: 11) {
-            if store.preferences.followSlot != -1 {
+            if snapshot.ambientEnabled {
                 AmbientLightBarView(
                     live: store.ambientLive,
-                    lightingConfig: store.preferences.lighting,
-                    sessions: store.sessions,
-                    followSlot: store.preferences.followSlot,
-                    fallbackHex: currentFrame.ambient,
+                    lightingConfig: snapshot.lighting,
+                    sessions: snapshot.sessions,
+                    ambientEnabled: snapshot.ambientEnabled,
+                    fallbackHex: snapshot.macroColorHex,
                     height: 9,
                     showBezel: true,
                     ambientGlow: true
                 )
             }
 
-            // 3x2 Agent Slot Grid
-            LazyVGrid(columns: slotColumns, spacing: 11) {
-                ForEach(0..<SessionBoard.size, id: \.self) { index in
-                    let session = currentSlots[index]
-                    let lightHex = currentFrame.slots[index].color
-                    let selected = session != nil && session?.id == store.selectedID
-                    let boundProject = store.page == 0 ? store.preferences.slotProject(at: index) : nil
-                    let isFavorite = session.map { store.preferences.favorites.contains($0.id) } ?? false
+            if !projectedItems.isEmpty {
+                LazyVGrid(columns: sessionColumns, spacing: 11) {
+                    ForEach(projectedItems) { item in
+                        let selected = item.id == store.selectedID
+                        let isFavorite = store.preferences.favorites.contains(item.id)
 
-                    SlotPadCard(
-                        index: index,
-                        page: store.page,
-                        session: session,
-                        lightHex: lightHex,
-                        selected: selected,
-                        boundProject: boundProject,
-                        isFavorite: isFavorite,
-                        onSelect: {
-                            newMode = false
-                            if session != nil { store.input(.slot(index)) }
-                            else { store.activateSlot(index) }
-                        },
-                        onOpenT3: {
-                            if store.page == 0 {
-                                store.activateSlot(index)
-                            } else if let session {
-                                store.openSession(session)
-                            } else {
-                                store.activateSlot(index)
+                        SessionDeckCard(
+                            item: item,
+                            selected: selected,
+                            isFavorite: isFavorite,
+                            onSelect: {
+                                newMode = false
+                                store.selectSession(item.id, acknowledge: true)
+                            },
+                            onOpenHost: {
+                                store.openSession(item.session)
                             }
-                        }
-                    )
+                        )
+                    }
                 }
             }
         }
@@ -307,10 +319,10 @@ struct DashboardView: View {
             .frame(width: 36, height: 36)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("当前没有发现 T3 会话")
+                Text("当前没有活跃的 Agent 会话")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(DeckPalette.textPrimary)
-                Text("在「设置」中添加 T3 项目目录，或确认本机 T3 Code 正在运行后刷新。")
+                Text("启动 Claude Code、Codex、Antigravity (AGY) 或 Pi 会话后，状态将实时汇聚至此。")
                     .font(.system(size: 11.5))
                     .foregroundStyle(DeckPalette.textSecondary)
             }
@@ -446,9 +458,7 @@ struct DashboardView: View {
                     .background(DeckPalette.surface, in: Capsule())
                     .overlay(Capsule().strokeBorder(DeckPalette.border, lineWidth: 0.8))
 
-                if let slotNum = store.selectedSlotNumber {
-                    KeycapBadge(text: "A\(slotNum)", fontSize: 10)
-                }
+                KeycapBadge(text: session.harness.shortLabel, fontSize: 10)
 
                 Spacer()
 
@@ -486,6 +496,15 @@ struct DashboardView: View {
                     .foregroundStyle(DeckPalette.textSecondary)
                     .lineLimit(2)
                     .help("最近更新：\(DeckTimeFormatter.compact(session.updatedAt))")
+
+                if let workspacePath = session.workspacePath {
+                    Text(workspacePath)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(DeckPalette.textTertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                }
             }
 
             // Critical-Moment Contextual Banner (hidden when session is calm/running normally)
@@ -512,14 +531,13 @@ struct DashboardView: View {
                 )
             }
 
-            // Primary Open in T3 action
             Button {
                 store.openSelection()
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "arrow.up.right.square.fill")
                         .font(.system(size: 12.5))
-                    Text("在 T3 Code 中打开")
+                    Text("在会话宿主中打开")
                 }
             }
             .buttonStyle(DeckProminentButtonStyle(fullWidth: true, compact: true))
@@ -628,7 +646,7 @@ struct DashboardView: View {
             Text("未选择会话")
                 .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(DeckPalette.textPrimary)
-            Text("点击左侧 A1–A6 槽位或按 ⌘1–6 选择要控制的 T3 会话。")
+            Text("点击左侧任意活跃会话卡片以查看阻塞摘要或执行跳转。")
                 .font(.system(size: 11.5))
                 .foregroundStyle(DeckPalette.textSecondary)
                 .multilineTextAlignment(.center)
@@ -732,83 +750,60 @@ struct DashboardView: View {
     }
 }
 
-// MARK: - Tactile Agent Slot Card (A1–A6)
+// MARK: - Unbounded Active Session Card
 
-private struct SlotPadCard: View {
+private struct SessionDeckCard: View {
     @Environment(\.colorScheme) private var scheme
-    let index: Int
-    let page: Int
-    let session: DeckSession?
-    let lightHex: String
+    let item: DeckSurfaceSessionItem
     let selected: Bool
-    let boundProject: DeckProject?
     let isFavorite: Bool
     let onSelect: () -> Void
-    let onOpenT3: () -> Void
+    let onOpenHost: () -> Void
 
     @State private var isHovered = false
     @State private var openHovered = false
 
-    private var ledColor: Color { Color(deckHex: lightHex) }
+    private var session: DeckSession { item.session }
+    private var ledColor: Color { Color(deckHex: item.stateColorHex) }
     private var isNearWhiteLED: Bool {
-        let (r, g, b) = Color.deckRGBComponents(lightHex)
+        let (r, g, b) = Color.deckRGBComponents(item.stateColorHex)
         return (0.2126 * r + 0.7152 * g + 0.0722 * b) > 0.82
     }
 
-    private var signal: DeckSessionSignal? {
-        session.map { DeckSessionSignal(session: $0) }
-    }
-
-    private var statusText: String {
-        signal?.compactLabel ?? (boundProject != nil ? "待新建" : "空闲槽位")
-    }
-
-    private var hasActiveSignal: Bool {
-        signal?.hasActiveSignal ?? false
+    private var signal: DeckSessionSignal {
+        DeckSessionSignal(session: session)
     }
 
     private var statusBarFill: Color {
-        guard session != nil else { return DeckPalette.borderStrong }
         if isNearWhiteLED && scheme == .light {
             return Color(red: 0.72, green: 0.77, blue: 0.85)
         }
         return ledColor
     }
 
-    private var quietDotColor: Color {
-        signal?.dotColor ?? DeckPalette.textTertiary.opacity(0.45)
-    }
-
-    private var quietStatusColor: Color {
-        signal?.textColor ?? DeckPalette.textTertiary
-    }
-
     var body: some View {
         Button(action: onSelect) {
             VStack(alignment: .leading, spacing: 8) {
-                // Top Row: Keycap + Metadata + Pin
+                // Top Row: Harness Badge + Attention Rank + Relative Time + Pin
                 HStack(spacing: 6) {
                     KeycapBadge(
-                        text: "A\(index + 1)",
+                        text: item.harnessLabel,
                         highlighted: selected,
                         accent: DeckPalette.accent,
-                        fontSize: 10.5
+                        fontSize: 10
                     )
 
-                    if let boundProject, session != nil {
-                        Text(boundProject.name)
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(DeckPalette.textSecondary)
-                            .lineLimit(1)
-                            .padding(.horizontal, 5.5)
-                            .padding(.vertical, 2)
+                    if let rank = item.attentionRank {
+                        Text("#\(rank)")
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(session.state == .error ? DeckPalette.signalRed : DeckPalette.signalAmber)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
                             .background(DeckPalette.surfaceRecessed, in: Capsule())
-                    } else if let rel = DeckTimeFormatter.shortRelative(session?.updatedAt) {
+                    }
+
+                    if let rel = DeckTimeFormatter.shortRelative(session.updatedAt) {
                         Text(rel)
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
-                            .foregroundStyle(DeckPalette.textTertiary)
-                    } else if page == 0 {
-                        Text("⌘\(index + 1)")
                             .font(.system(size: 10, weight: .medium, design: .monospaced))
                             .foregroundStyle(DeckPalette.textTertiary)
                     }
@@ -822,56 +817,49 @@ private struct SlotPadCard: View {
                     }
                 }
 
-                // Title & Project
-                if let session {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(session.title)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(DeckPalette.textPrimary)
-                            .lineLimit(2)
-                            .lineSpacing(1.5)
-                            .frame(height: 34, alignment: .topLeading)
+                // Title, Workspace & Optional Blocking Summary
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(session.title)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(DeckPalette.textPrimary)
+                        .lineLimit(2)
+                        .lineSpacing(1.5)
 
-                        Text("\(session.harness.shortLabel) · \(session.project.name)")
-                            .font(.system(size: 11))
-                            .foregroundStyle(DeckPalette.textSecondary)
+                    Text(item.workspaceName)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(DeckPalette.textSecondary)
+                        .lineLimit(1)
+                        .help(item.workspacePath)
+
+                    if let blocking = item.blockingSummary {
+                        Text(blocking)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(
+                                session.state == .error
+                                    ? DeckPalette.signalRed
+                                    : (session.state == .waitingInput ? DeckPalette.signalAmber : DeckPalette.textTertiary)
+                            )
                             .lineLimit(1)
                     }
-                } else {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(boundProject?.name ?? (isHovered ? "点击切到 T3" : "空闲槽位"))
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(boundProject != nil ? DeckPalette.textPrimary : DeckPalette.textTertiary)
-                            .lineLimit(1)
-                        if boundProject != nil {
-                            Text(isHovered ? "点击在 T3 新建会话" : "已绑定工程")
-                                .font(.system(size: 11))
-                                .foregroundStyle(DeckPalette.textTertiary)
-                                .lineLimit(1)
-                        }
-                    }
-                    .frame(height: 50, alignment: .topLeading)
                 }
+                .frame(minHeight: 46, alignment: .topLeading)
 
                 Spacer(minLength: 0)
 
-                // Bottom Quiet Status Row + Progressive Open Button (revealed on hover or selection)
+                // Bottom Quiet Status Row + Progressive Open Button
                 HStack(spacing: 6) {
-                    if hasActiveSignal {
-                        QuietStatusLabel(title: statusText, dotColor: quietDotColor, textColor: quietStatusColor)
-                    } else if session != nil {
-                        Text(statusText)
+                    if signal.hasActiveSignal {
+                        QuietStatusLabel(title: signal.compactLabel, dotColor: signal.dotColor, textColor: signal.textColor)
+                    } else {
+                        Text(signal.compactLabel)
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(DeckPalette.textTertiary)
-                    } else {
-                        Text("")
-                            .font(.system(size: 10.5))
                     }
 
                     Spacer(minLength: 2)
 
                     if isHovered || selected {
-                        Button(action: onOpenT3) {
+                        Button(action: onOpenHost) {
                             Image(systemName: "arrow.up.right")
                                 .font(.system(size: 10, weight: .semibold))
                                 .foregroundStyle(openHovered ? DeckPalette.accent : DeckPalette.textSecondary)
@@ -887,77 +875,56 @@ private struct SlotPadCard: View {
                         }
                         .buttonStyle(.plain)
                         .onHover { openHovered = $0 }
-                        .help(boundProject != nil ? "在 T3 打开该工程" : (page == 0 ? "切到 T3 并触发 ⌘\(index + 1)" : "在 T3 打开该会话"))
+                        .help("在会话宿主中打开（\(item.workspacePath)）")
                         .transition(.opacity)
                     } else {
                         Color.clear.frame(width: 22, height: 22)
                     }
                 }
 
-                // Bottom Recessed Hardware LED Bar (sole hardware keycap color line with subtle optical glow)
                 Capsule()
                     .fill(statusBarFill)
                     .frame(height: 2.5)
-                    .opacity(session != nil ? 0.92 : 0.25)
+                    .opacity(0.92)
                     .shadow(
-                        color: session != nil ? statusBarFill.opacity(scheme == .dark ? 0.50 : 0.30) : .clear,
+                        color: statusBarFill.opacity(scheme == .dark ? 0.50 : 0.30),
                         radius: 3.5,
                         x: 0,
                         y: -1
                     )
             }
             .padding(11.5)
-            .frame(maxWidth: .infinity, minHeight: 126, alignment: .leading)
-            .background(cardBackground)
-            .clipShape(RoundedRectangle(cornerRadius: 11.5, style: .continuous))
-            .overlay(cardBorder)
-            .shadow(
-                color: session != nil ? DeckPalette.contactShadow(for: scheme).opacity(0.65) : .clear,
-                radius: 1.2,
-                x: 0,
-                y: 0.8
+            .frame(maxWidth: .infinity, minHeight: 132, alignment: .leading)
+            .background(
+                ZStack {
+                    selected ? DeckPalette.surfaceElevated : DeckPalette.surface
+                    DeckPalette.surfaceSheen(for: scheme, elevated: selected || isHovered)
+                }
             )
+            .clipShape(RoundedRectangle(cornerRadius: 11.5, style: .continuous))
+            .overlay(
+                Group {
+                    if selected {
+                        RoundedRectangle(cornerRadius: 11.5, style: .continuous)
+                            .strokeBorder(DeckPalette.accent, lineWidth: 1.5)
+                    } else {
+                        SpecularRimBorder(cornerRadius: 11.5, lineWidth: 0.9, emphasis: isHovered ? 1.35 : 1.0)
+                    }
+                }
+            )
+            .shadow(color: DeckPalette.contactShadow(for: scheme).opacity(0.65), radius: 1.2, x: 0, y: 0.8)
             .shadow(
                 color: selected
                     ? DeckPalette.accent.opacity(scheme == .dark ? 0.22 : 0.16)
-                    : (session != nil ? DeckPalette.cardShadow(for: scheme) : .clear),
+                    : DeckPalette.cardShadow(for: scheme),
                 radius: selected ? 9 : (isHovered ? 6 : 3),
                 x: 0,
                 y: selected ? 2.5 : 1.5
             )
         }
         .buttonStyle(TactilePadStyle())
-        .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: .command)
         .onHover { isHovered = $0 }
-        .accessibilityLabel("槽位 \(index + 1)：\(session?.title ?? boundProject?.name ?? "未分配")")
-    }
-
-    @ViewBuilder
-    private var cardBackground: some View {
-        if session != nil {
-            ZStack {
-                selected ? DeckPalette.surfaceElevated : DeckPalette.surface
-                DeckPalette.surfaceSheen(for: scheme, elevated: selected || isHovered)
-            }
-        } else {
-            DeckPalette.surface.opacity(scheme == .dark ? 0.42 : 0.58)
-        }
-    }
-
-    @ViewBuilder
-    private var cardBorder: some View {
-        if session == nil && !selected {
-            RoundedRectangle(cornerRadius: 11.5, style: .continuous)
-                .strokeBorder(
-                    isHovered ? DeckPalette.borderStrong : DeckPalette.border,
-                    style: StrokeStyle(lineWidth: 0.9, dash: [4, 3])
-                )
-        } else if selected {
-            RoundedRectangle(cornerRadius: 11.5, style: .continuous)
-                .strokeBorder(DeckPalette.accent, lineWidth: 1.5)
-        } else {
-            SpecularRimBorder(cornerRadius: 11.5, lineWidth: 0.9, emphasis: isHovered ? 1.35 : 1.0)
-        }
+        .accessibilityLabel("\(item.harnessLabel) · \(session.title) · \(item.workspaceName)")
     }
 }
 

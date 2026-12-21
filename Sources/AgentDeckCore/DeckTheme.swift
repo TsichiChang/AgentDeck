@@ -89,7 +89,7 @@ extension Color {
     }
 
     static func deckRGBComponents(_ hex: String) -> (Double, Double, Double) {
-        let value = DeckFrame.rgbValue(hex) ?? 0x51565F
+        let value = DeckColorHex.rgbValue(hex) ?? 0x51565F
         return (
             Double((value >> 16) & 255) / 255.0,
             Double((value >> 8) & 255) / 255.0,

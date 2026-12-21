@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Made90Lighting
 
 public enum AmbientStateKey: String, Codable, CaseIterable, Identifiable, Sendable {
     case error = "error"
@@ -182,12 +183,13 @@ public struct AmbientStateRule: Codable, Equatable, Sendable {
     }
 
     public static func validHex(_ raw: String) -> String? {
-        DeckFrame.normalizedHex(raw)
+        DeckColorHex.normalizedHex(raw)
     }
 }
 
 public struct AmbientLightingConfig: Codable, Equatable, Sendable {
     public static let defaultPriorityOrder: [AmbientStateKey] = [.error, .waitingInput, .working, .finished, .idle]
+    public static let defaultKeyMatrixBackgroundColor = "0E1117"
 
     public var brightness: Double = 1.0
     public var priorityOrder: [AmbientStateKey] = Self.defaultPriorityOrder
@@ -196,6 +198,15 @@ public struct AmbientLightingConfig: Codable, Equatable, Sendable {
     public var urgentTransitionSeconds: Double = 0.18
     public var transitionCurve: TransitionCurve = .smootherstep
     public var syncKeyColors: Bool = true
+    public var keyMatrixEnabled: Bool = false
+    public var keyMatrixBackgroundColor: String = Self.defaultKeyMatrixBackgroundColor
+
+    public var resolvedKeyMatrixBackgroundColor: Made90Color {
+        DeckColorHex.made90Color(
+            keyMatrixBackgroundColor,
+            fallback: Made90Color(r: 0x0E, g: 0x11, b: 0x17)
+        )
+    }
 
     public static let defaultRules: [String: AmbientStateRule] = [
         AmbientStateKey.error.rawValue: AmbientStateRule(
@@ -260,7 +271,9 @@ public struct AmbientLightingConfig: Codable, Equatable, Sendable {
         transitionSeconds: Double = 0.85,
         urgentTransitionSeconds: Double = 0.18,
         transitionCurve: TransitionCurve = .smootherstep,
-        syncKeyColors: Bool = true
+        syncKeyColors: Bool = true,
+        keyMatrixEnabled: Bool = false,
+        keyMatrixBackgroundColor: String = AmbientLightingConfig.defaultKeyMatrixBackgroundColor
     ) {
         self.brightness = brightness
         self.priorityOrder = priorityOrder
@@ -269,6 +282,8 @@ public struct AmbientLightingConfig: Codable, Equatable, Sendable {
         self.urgentTransitionSeconds = urgentTransitionSeconds
         self.transitionCurve = transitionCurve
         self.syncKeyColors = syncKeyColors
+        self.keyMatrixEnabled = keyMatrixEnabled
+        self.keyMatrixBackgroundColor = keyMatrixBackgroundColor
     }
 
     public init(from decoder: Decoder) throws {
@@ -294,6 +309,9 @@ public struct AmbientLightingConfig: Codable, Equatable, Sendable {
         urgentTransitionSeconds = try values.decodeIfPresent(Double.self, forKey: .urgentTransitionSeconds) ?? 0.18
         transitionCurve = try values.decodeIfPresent(TransitionCurve.self, forKey: .transitionCurve) ?? .smootherstep
         syncKeyColors = try values.decodeIfPresent(Bool.self, forKey: .syncKeyColors) ?? true
+        keyMatrixEnabled = try values.decodeIfPresent(Bool.self, forKey: .keyMatrixEnabled) ?? false
+        keyMatrixBackgroundColor = try values.decodeIfPresent(String.self, forKey: .keyMatrixBackgroundColor)
+            ?? Self.defaultKeyMatrixBackgroundColor
     }
 
     public func rule(for key: AmbientStateKey) -> AmbientStateRule {
@@ -327,6 +345,8 @@ public struct AmbientLightingConfig: Codable, Equatable, Sendable {
         next.rules = cleanRules
         next.transitionSeconds = min(2.0, max(0.0, transitionSeconds.isFinite ? transitionSeconds : 0.85))
         next.urgentTransitionSeconds = min(0.5, max(0.0, urgentTransitionSeconds.isFinite ? urgentTransitionSeconds : 0.18))
+        next.keyMatrixBackgroundColor = DeckColorHex.normalizedHex(keyMatrixBackgroundColor)
+            ?? Self.defaultKeyMatrixBackgroundColor
         return next
     }
 

@@ -205,16 +205,18 @@ public struct Made90AmbientEngine: Sendable {
             guard elapsed < duration else { return nil }
             return (key, elapsed)
         case .transitionDemo(let errorDuration):
-            let t1 = 1.4
-            let t2 = t1 + 1.8
-            let t3 = t2 + 1.8
-            let t4 = t3 + errorDuration
-            let t5 = t4 + 1.2
+            let t1 = 1.2
+            let t2 = t1 + 1.6
+            let t3 = t2 + 1.6
+            let t4 = t3 + 1.6
+            let t5 = t4 + errorDuration
+            let t6 = t5 + 1.2
             if elapsed < t1 { return (.idle, elapsed) }
             if elapsed < t2 { return (.working, elapsed - t1) }
             if elapsed < t3 { return (.waitingInput, elapsed - t2) }
-            if elapsed < t4 { return (.error, elapsed - t3) }
-            if elapsed < t5 { return (.idle, elapsed - t4) }
+            if elapsed < t4 { return (.finished, elapsed - t3) }
+            if elapsed < t5 { return (.error, elapsed - t4) }
+            if elapsed < t6 { return (.idle, elapsed - t5) }
             return nil
         }
     }
@@ -507,6 +509,6 @@ public struct Made90AmbientEngine: Sendable {
     }
 
     private static func rgbBytes(_ hex: String) -> (UInt8, UInt8, UInt8) {
-        DeckFrame.rgbBytes(hex) ?? (255, 255, 255)
+        DeckColorHex.rgbBytes(hex) ?? (255, 255, 255)
     }
 }

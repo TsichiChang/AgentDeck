@@ -65,7 +65,7 @@ final class Ticket2SeamsTests: XCTestCase {
 
         var prefs = DeckPreferences.initial(project: "/tmp/repo")
         let projectID = prefs.projects[0].id
-        for slot in 1...SessionBoard.size {
+        for slot in 1...6 {
             prefs.slotProjects[String(slot)] = projectID
         }
         prefs.nativeAmbient = true
@@ -286,7 +286,7 @@ final class Ticket2SeamsTests: XCTestCase {
         XCTAssertEqual(DeckTab.allCases, [.dashboard, .commands, .lighting])
         XCTAssertEqual(DeckTab.allCases.map(\.title), ["控制台", "命令", "灯光"])
 
-        XCTAssertEqual(SettingsSearchIndex.search("made90").map(\.id), ["made90-ambient"])
+        XCTAssertEqual(SettingsSearchIndex.search("made90").map(\.id), ["made90-ambient", "made90-key-matrix"])
         let allEntryIDs = Set(SettingsSearchIndex.all.map(\.id))
         XCTAssertTrue(allEntryIDs.contains("made90-ambient"))
         XCTAssertFalse(allEntryIDs.contains("made90-hid"))

@@ -57,10 +57,11 @@ struct LightingView: View {
             VStack(alignment: .leading, spacing: 16) {
                 opticalPreviewStage
                 masterSection
-                if store.preferences.followSlot == SessionBoard.dynamicAmbient {
+                if store.preferences.ambientEnabled {
                     stateRulesSection
                     transitionSection
                 }
+                keyMatrixSection
                 keypadColorsSection
             }
             .padding(20)
@@ -85,7 +86,7 @@ struct LightingView: View {
             VStack(alignment: .leading, spacing: 12) {
                 AmbientLivePreviewHeader(
                     live: store.ambientLive,
-                    localActive: store.preferences.followSlot == SessionBoard.dynamicAmbient,
+                    localActive: store.preferences.ambientEnabled,
                     onDemo: { triggerPreview(.transitionDemo()) },
                     onReset: {
                         lightingSaveTask?.cancel()
@@ -93,15 +94,15 @@ struct LightingView: View {
                         draftLighting = nil
                         store.edit(.resetLighting)
                     },
-                    canDemo: store.preferences.followSlot == SessionBoard.dynamicAmbient
+                    canDemo: store.preferences.ambientEnabled
                 )
 
                 AmbientLightBarView(
                     live: store.ambientLive,
                     lightingConfig: lighting,
                     sessions: store.sessions,
-                    followSlot: store.preferences.followSlot,
-                    fallbackHex: store.frame.ambient,
+                    ambientEnabled: store.preferences.ambientEnabled,
+                    fallbackHex: store.surfaceSnapshot.macroColorHex,
                     localPreview: localPreview,
                     height: 36,
                     showFallbackLabel: true,
@@ -149,21 +150,21 @@ struct LightingView: View {
             HStack(spacing: 10) {
                 scenarioPresetCard(
                     title: "默认动效",
-                    subtitle: "红闪 · 黄快呼 · 蓝往返 · 白柔呼",
-                    dots: ["FF1E28", "FFB800", "2484FF", "F5F8FF"],
+                    subtitle: "红闪 · 黄快呼 · 蓝往返 · 绿柔呼 · 白柔呼",
+                    dots: ["FF1E28", "FFB800", "2484FF", "30D158", "F5F8FF"],
                     preset: .standard
                 )
                 scenarioPresetCard(
                     title: "静谧专注",
                     subtitle: "空闲归还原厂灯效 · 80% 柔亮",
-                    dots: ["FF1E28", "FFB800", "2484FF"],
+                    dots: ["FF1E28", "FFB800", "2484FF", "30D158"],
                     preset: .focus,
                     nativeIdle: true
                 )
                 scenarioPresetCard(
                     title: "极简纯色",
                     subtitle: "稳态常亮 · 0.45s 柔和渐变",
-                    dots: ["FF1E28", "FFB800", "2484FF", "F5F8FF"],
+                    dots: ["FF1E28", "FFB800", "2484FF", "30D158", "F5F8FF"],
                     preset: .minimal
                 )
             }
@@ -177,7 +178,7 @@ struct LightingView: View {
         preset: AmbientLightingConfig,
         nativeIdle: Bool = false
     ) -> some View {
-        let isActive = store.preferences.followSlot == SessionBoard.dynamicAmbient && lighting == preset
+        let isActive = store.preferences.ambientEnabled && lighting == preset
         return Button {
             applyPreset(preset)
         } label: {
@@ -284,23 +285,21 @@ struct LightingView: View {
 
                 HStack(spacing: 18) {
                     HStack(spacing: 8) {
-                        Text("工作模式")
+                        Text("灯箱模式")
                             .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(DeckPalette.textSecondary)
                         Picker("", selection: Binding(
-                            get: { store.preferences.followSlot },
-                            set: { store.edit(.followSlot($0)) }
+                            get: { store.preferences.ambientEnabled },
+                            set: { store.edit(.ambientEnabled($0)) }
                         )) {
-                            Text("全局状态动效（推荐）").tag(SessionBoard.dynamicAmbient)
-                            Text("跟随当前选中槽位").tag(SessionBoard.followSelected)
-                            ForEach(0..<SessionBoard.size, id: \.self) { i in Text("固定跟随 A\(i + 1)").tag(i) }
-                            Text("关闭（还原原厂）").tag(-1)
+                            Text("单一全局最高优状态动效（推荐）").tag(true)
+                            Text("关闭（还原原厂）").tag(false)
                         }
                         .labelsHidden()
-                        .frame(width: 210)
+                        .frame(width: 240)
                     }
 
-                    if store.preferences.followSlot == SessionBoard.dynamicAmbient {
+                    if store.preferences.ambientEnabled {
                         HStack(spacing: 8) {
                             Image(systemName: "sun.min")
                                 .font(.system(size: 11.5))
@@ -498,6 +497,95 @@ struct LightingView: View {
         }
     }
 
+    // MARK: - Optional MADE90 97-Key Matrix Status Light Mode
+
+    private static let keyMatrixBackgroundPresets: [(title: String, hex: String)] = [
+        ("纯黑静默", "000000"),
+        ("微光石板", "0E1117"),
+        ("深海暗蓝", "0B1320"),
+        ("暖炭暗底", "171412")
+    ]
+
+    private var keyMatrixSection: some View {
+        let boundCount = store.surfaceSnapshot.keyColors.count
+        let bgHex = lighting.keyMatrixBackgroundColor
+        return StudioSectionCard(
+            "MADE90 97 键矩阵状态灯（可选）",
+            subtitle: "默认关闭以保留键盘原厂按键背光；开启后按实时状态色点亮已绑定的功能指示键，其余按键铺设静默底色，关闭或退出时自动恢复原厂灯效。",
+            icon: "keyboard.fill",
+            trailing: {
+                QuietStatusLabel(
+                    title: lighting.keyMatrixEnabled ? "已开启 · \(boundCount) 键绑定" : "默认关闭（原厂背光）",
+                    dotColor: lighting.keyMatrixEnabled ? DeckPalette.signalGreen : DeckPalette.textTertiary.opacity(0.45),
+                    textColor: DeckPalette.textSecondary
+                )
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(DeckPalette.surfaceRecessed, in: Capsule())
+                .overlay(Capsule().strokeBorder(DeckPalette.border, lineWidth: 0.75))
+            }
+        ) {
+            VStack(alignment: .leading, spacing: 12) {
+                StudioToggleRow(
+                    title: "启用 MADE90 97 键矩阵状态灯模式（0xFF60 全帧）",
+                    subtitle: "需要有线 USB 或 2.4G 无线接收器连接；仅点亮已绑定的指示键，未绑定按键填充下方静默底色。",
+                    isOn: Binding(
+                        get: { lighting.keyMatrixEnabled },
+                        set: { value in mutateLighting { $0.keyMatrixEnabled = value } }
+                    )
+                )
+
+                StudioDivider()
+
+                HStack(spacing: 10) {
+                    Text("未绑定按键静默底色")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(DeckPalette.textSecondary)
+
+                    ForEach(Self.keyMatrixBackgroundPresets, id: \.hex) { preset in
+                        let active = bgHex.caseInsensitiveCompare(preset.hex) == .orderedSame
+                        Button {
+                            mutateLighting { $0.keyMatrixBackgroundColor = preset.hex }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(Color(deckHex: preset.hex))
+                                    .frame(width: 8, height: 8)
+                                    .overlay(Circle().strokeBorder(DeckPalette.borderStrong, lineWidth: 0.75))
+                                Text(preset.title)
+                                    .font(.system(size: 11, weight: active ? .semibold : .medium))
+                                    .foregroundStyle(active ? DeckPalette.textPrimary : DeckPalette.textSecondary)
+                            }
+                            .padding(.horizontal, 8.5)
+                            .padding(.vertical, 5)
+                            .background(
+                                active ? DeckPalette.surfaceElevated : DeckPalette.surfaceRecessed.opacity(0.65),
+                                in: RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                    .strokeBorder(active ? DeckPalette.accent : DeckPalette.border, lineWidth: active ? 1.2 : 0.75)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Spacer()
+
+                    ColorPicker("", selection: Binding(
+                        get: { Color(deckHex: bgHex) },
+                        set: { value in stageLighting { $0.keyMatrixBackgroundColor = value.deckHex } }
+                    ), supportsOpacity: false)
+                    .labelsHidden()
+
+                    Text("#\(bgHex)")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(DeckPalette.textSecondary)
+                }
+            }
+        }
+    }
+
     // MARK: - Slot State Colors
 
     private var keypadColorsSection: some View {
@@ -523,8 +611,8 @@ struct LightingView: View {
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 StudioToggleRow(
-                    title: "自动同步顶部光幕的四态配色（推荐）",
-                    subtitle: "失败、等待、工作中、空闲四态自动沿用上方光幕配置颜色。",
+                    title: "自动同步顶部灯箱的五态配色（推荐）",
+                    subtitle: "异常、等待输入、工作中、已完成、空闲五态自动沿用上方灯箱配置颜色。",
                     isOn: Binding(
                         get: { lighting.syncKeyColors },
                         set: { value in mutateLighting { $0.syncKeyColors = value } }
@@ -652,8 +740,8 @@ struct LightingView: View {
 
     private func triggerPreview(_ request: AmbientPreviewRequest) {
         flushLightingDraft()
-        if store.preferences.followSlot != SessionBoard.dynamicAmbient {
-            store.edit(.followSlot(SessionBoard.dynamicAmbient))
+        if !store.preferences.ambientEnabled {
+            store.edit(.ambientEnabled(true))
         }
         // Always animate immediately on the local optical preview stage
         localPreview.trigger(request, config: lighting)
@@ -1114,7 +1202,7 @@ struct AmbientLightBarView: View {
     @ObservedObject var live: AmbientLiveState
     var lightingConfig: AmbientLightingConfig? = nil
     var sessions: [DeckSession] = []
-    var followSlot: Int = SessionBoard.dynamicAmbient
+    var ambientEnabled: Bool = true
     var fallbackHex: String? = nil
     var localPreview: LocalAmbientPreviewModel? = nil
     var height: CGFloat = 22
@@ -1140,9 +1228,9 @@ struct AmbientLightBarView: View {
         Group {
             if let rgb = live.snapshot.rgb, rgb.count == Made90Geometry.ambientLampCount * 3 {
                 opticalBar(rgb: rgb, overlayLabel: nil)
-            } else if !windowVisible, followSlot != -1, let fallbackHex {
+            } else if !windowVisible, ambientEnabled, let fallbackHex {
                 opticalBar(rgb: Self.solidRGB(fallbackHex), overlayLabel: nil)
-            } else if followSlot == SessionBoard.dynamicAmbient, let config = lightingConfig {
+            } else if ambientEnabled, let config = lightingConfig {
                 let paused = !windowVisible || !(activeSimulator.isAnimating || activeSimulator.shouldAnimate(sessions: sessions, config: config))
                 TimelineView(.animation(minimumInterval: frameInterval, paused: paused)) { context in
                     let output = activeSimulator.renderFrame(at: context.date, sessions: sessions, config: config)
@@ -1157,7 +1245,7 @@ struct AmbientLightBarView: View {
                         nativeFallbackBar(label: output.statusLabel)
                     }
                 }
-            } else if followSlot == -1 {
+            } else if !ambientEnabled {
                 nativeFallbackBar(label: "已关闭 · 交还键盘原生灯效")
             } else if let fallbackHex {
                 opticalBar(rgb: Self.solidRGB(fallbackHex), overlayLabel: nil)
