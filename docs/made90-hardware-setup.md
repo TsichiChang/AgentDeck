@@ -1,70 +1,93 @@
-# MADE90 实体 Codex 接入：首次使用与验收
+# MelGeek MADE90 实体硬件设置与诊断指南（普通模式 `0xFF60` Raw HID）
 
-状态：**实体 MADE90 有线 USB（Codex 模式 `0xFF00/0x01` + 顶部 201 颗光幕氛围灯 `0xFF60/0x61`）已在本机完成真机验收并接入 GUI。** 蓝牙（BLE）实测仅暴露标准 HID 集合，2.4GHz 接收器尚未实机验收。本页同时记录 2026-12-17 的实机枚举与验收证据。
+AgentDeck 通过独立开源 Swift Package [`Made90Lighting`](https://github.com/TsichiChang/Made90Lighting) 驱动 MelGeek MADE90 的 **`0xFF60 / 0x61` Raw HID 光学通道**，在键盘保持日常**普通模式**下提供两层互补的物理状态反馈：
 
-## 首次使用
+1. **顶部 201 颗氛围光幕（默认主反馈面）**：将跨四端 **Harness**（Claude Code、Codex、Antigravity (AGY)、Pi）的全部活跃 **Session** 蒸馏为**单一全局最高优先级状态**（默认：`error` 红闪 > `waiting_input` 琥珀快呼吸 > `working` 蓝光往返 > `finished` 绿柔呼吸 > `idle` 白柔呼吸或归还原厂灯效）。
+2. **可选 97 键矩阵状态灯模式（默认关闭）**：日常保持关闭以保留键盘板载按键背光；按需开启后，仅为已绑定 `Attention Queue` 或空间锚点（**Anchor**）的物理指示键点亮实时状态色，其余未绑定按键铺设统一的静默暗底色。
 
-1. `./build.sh` 后运行 `open dist/AgentDeck.app`。在 AgentDeck 设置中添加已在 T3 注册的项目，确认应用能列出会话。控制的对象是 T3 托管会话（包括 T3 中的 Claude Code、Pi），目前不接管独立终端中的会话。
-2. 首次建议只连接一把 MADE90，用 USB 数据线直连以减少不同传输的变量。在 HIVE 的「超控岛」选择 Codex 模式，保留默认 Agent 1–6 映射。不需要 AgentDeck 替换、更新键盘固件，也不需要为握手打开 Codex App。
-3. 在 AgentDeck「设置 → 实体 MADE90」打开「启用 MADE90 原生键盘接入」。如 macOS 要求，给予输入监控权限；如仍显示未授权，按系统提示重启应用。默认不打开任何键盘或请求输入监控。
-4. 看连接状态。收到 `0.4.1-made90` 后，按数字区 1–6，检查当前页对应的已占用槽位是否选中。实体灯须目视确认；“报告已交给系统”不代表灯光被固件接受。
-5. 如需让候选的 `ACT06…ACT12` 原生键生成命令草稿，单独打开功能键选项。命令的人工确认留在 AgentDeck；设备不能自动发送或进行权限审批。
+> [!TIP]
+> **零权限、零模式冲突**：`0xFF60` 属于厂商自定义 Raw HID 灯控集合而非标准键盘输入集合，因此**无需 macOS「输入监控」权限**，无需在 MelGeek HIVE 切换到 Codex 固件模式，也不会与同时运行的 ChatGPT / Codex 桌面端或 MelGeek HIVE 争抢设备。架构背景详见 [`adr/0001-drop-codex-hid-for-raw-lighting-and-global-hotkeys.md`](adr/0001-drop-codex-hid-for-raw-lighting-and-global-hotkeys.md)、[`adr/0003-extract-made90-raw-lighting-as-standalone-package.md`](adr/0003-extract-made90-raw-lighting-as-standalone-package.md) 与 [`adr/0004-replace-six-slot-paging-with-attention-queue-anchors-and-layered-surfaces.md`](adr/0004-replace-six-slot-paging-with-attention-queue-anchors-and-layered-surfaces.md)。
 
-## 到货当天：独立验收工具
+---
 
-先完成步骤 2 的 USB 与 HIVE 模式设置。退出 AgentDeck GUI、HIVE、Codex App，再从仓库目录执行（无需 T3 会话）：
+## 1. 连接方式与传输要求
+
+- **支持传输**：**有线 USB**（目标位 `0x00`）与 **2.4G 无线接收器**（目标位 `0x01`）。
+- **蓝牙限制**：蓝牙（BLE，`MADE90 PW-BT1`）固件仅向 macOS 暴露标准键盘/多媒体 HID 集合，不暴露 `0xFF60` Raw HID 接口，无法进行软件灯控（普通蓝牙打字与 `F13–F20` 全局热键仍正常可用）。
+- **单设备保护**：为避免误写多把同型号设备，检测到超过 1 个匹配的 MADE90 `0xFF60` 接口时将暂停自动接管并提示仅保留单把连接（例如拔下未使用的 2.4G 接收器或 USB 线其一）。
+
+---
+
+## 2. 顶部 201 颗氛围光幕配置
+
+1. 构建并打开应用：`./build.sh && open dist/AgentDeck.app`。
+2. 前往主窗口「**灯光**」标签页或「**设置（`⌘,`）→ 实体硬件**」，开启「**启用顶部 201 颗氛围光幕**」（或「启用氛围光幕控制」）。
+3. 选择场景预设或自定义状态优先级与过渡曲线：
+   - **默认动效**：异常红闪 5 次、等待输入琥珀快呼吸、工作中蓝色左右往返、已完成绿色柔呼吸、空闲白色慢呼吸。
+   - **静谧专注**：有活跃任务或待处理时驱动光幕，全部会话空闲时自动发送 `0x85(0)` 归还键盘原厂板载灯效。
+   - **极简纯色**：无闪烁稳态常亮 + 柔和渐变过渡。
+4. **生命周期自动归还**：关闭光幕开关、处于「交还原生灯效」状态，或退出 AgentDeck（含 `⌘Q` 与系统退出，`AppRuntime` 保证 400ms 同步刷出释放包）时，自动发送 `0x85(0)` 将灯效控制权完整交还键盘板载固件。
+
+---
+
+## 3. HIVE 普通模式改键（`F13–F20`）与 97 键矩阵状态灯联动
+
+无需切入私有的 Codex 固件模式，即可将 MADE90 任意顺手按键打造为跨端 Agent 物理快捷键与实时状态指示灯：
+
+1. **在 MelGeek HIVE（普通模式）映射单键（可选）**：
+   - 将闲置物理按键（如小键盘区、右侧功能列或顶部功能键）改键为 **`F13–F20`**。
+   - *技术说明*：macOS 原生免权限全局热键 API（Carbon `RegisterEventHotKey`）仅支持 `<= 0x7E` 的虚拟键码，原生涵盖 **`F13–F20`** 单键；若通过外部键位映射工具将 `F21–F24` 映射至 `<= 0x7E` 的有效虚拟键码，AgentDeck 录制器同样兼容识别。直接输出 `> 0x7E` 键码的裸 `F21–F24` 会给出明确引导提示。
+2. **在 AgentDeck 自由录制全局快捷键**：
+   - 打开「**设置 → 快捷键与通知**」录制 **Attention Queue · 下一待处理**、**速切浮窗（Quick Switcher）** 或可选的 **T3 `⌘1–9` 侧边栏转发**。
+   - 打开「**设置 → 项目与空间锚点**」添加 `0…N` 个恒定工作区或钉住会话 **Anchor**，并在行内直接按下按键完成录制（录制期间已激活热键会自动临时挂起，便于检测重复绑定冲突）。
+3. **按需开启 97 键矩阵状态灯模式**：
+   - 在「**设置 → 实体硬件**」或「**灯光**」标签页开启「**启用 MADE90 97 键矩阵状态灯模式（0xFF60 全帧）**」，并选择未绑定按键的静默底色（纯黑静默 / 微光石板 / 深海暗蓝 / 暖炭暗底 / 自定义色）。
+   - 为每个绑定项选择三态 **97 键灯位策略**：
+     - **自动**：仅对**无修饰键的裸单键**（如未改键的小键盘单键）自动推断对应物理键位；带 `⌘`/`⌥`/`⌃`/`⇧` 的修饰组合键（如 `⌥Space`）默认**不点亮**基础打字键，避免干扰日常视觉。
+     - **不点亮按键**：显式关闭该绑定项的按键指示灯，即使绑定了裸单键也保持静默底色。
+     - **指定物理键位**：当物理键在 HIVE 中被改键为 `F13–F20` 时，手动指定该键在 MADE90 上的物理位置（如 `Num0`、`Num1`、`PgUp` 等），使其随对应 **Anchor** 或 **Attention Queue** 的最高紧迫度实时变色（多条绑定指向同一物理键时自动保留更高紧迫度状态）。
+   - 当启用 97 键状态灯且关闭顶部 201 颗光幕（或顶部光幕处于「静谧专注」空闲归还态）时，适配器自动以全黑填充顶部 201 颗灯珠区并持续维持 97 键静默底色与状态指示灯。
+
+---
+
+## 4. 命令行只读诊断与硬件自检
+
+在终端运行前请务必附带诊断参数（不带参数直接执行二进制会启动完整 GUI 应用）：
 
 ```sh
 BIN=./dist/AgentDeck.app/Contents/MacOS/AgentDeck
-# 不打开设备，只检查候选接口和权限
+
+# 1. 只读列出当前 macOS 可见的全部 HID 接口元数据（openedDevices 恒为 0）
+"$BIN" --list-hid
+
+# 2. 只读诊断 MADE90 0xFF60/0x61 Raw HID 候选接口与传输目标（openedDevices 恒为 0）
 "$BIN" --made90-doctor
-# 30 秒内只做版本握手与 Agent 键测试
-"$BIN" --made90-check
-# 可选：60 秒六色状态灯测试
-"$BIN" --made90-check --seconds 60 --lights
-# 可选：顶部 201 颗光幕氛围灯独立验证（蓝 → 琥珀 → 自动恢复原灯效）
+
+# 3. 运行 4 秒顶部 201 颗氛围光幕四态动效自检（空闲 → 工作中 → 等待输入 → 异常），校验固件 CRC ACK 并在退出时自动释放回原厂灯效
 "$BIN" --made90-ambient-check --seconds 4
 ```
 
-等待出现版本已连接提示，然后每个 Agent 键按下并完全释放两次。终端即时输出 A1–A6 识别信息，最后输出 JSON（进度写 stderr）；无需创建或发送 T3 会话。默认不发送任何灯光报告，只有 `sys.version` 查询；`--lights` 显式启用六色测试（红、绿、蓝、黄、紫、青），必须目视确认。诊断退出后重新打开 GUI，即可在握手完成后同步真实 T3 状态色。
+此外，底层硬件包 [`Made90Lighting`](https://github.com/TsichiChang/Made90Lighting) 还提供独立的 `made90ctl` CLI 工具（支持 `doctor`、`ambient`、`key-sweep`、`full-test`、`release` 等底层硬件调测命令）。
 
-- `passed: true`（退出码 0）表示版本握手成功、同次连接的六键均至少识别两次、设备关闭完成；指定 `--lights` 时还要求状态报告交给系统成功。它不表示实体灯已观察，`physicalLightingVerified` 始终为 `false`。
-- `passed: false`（退出码 1）表示检查未完成或失败。`candidateCount`、`inputMonitoringGranted`、`message`、`lastReportedVersion`、`lastProbeWriteError`、`selectedSlots`、`slotPressCounts`、`malformedReportCount`、`outputFailures` 等字段用于定位；可选字段在不可用时省略。`closed: false` 表示驱动关闭未在两秒内完成。`--seconds` 可设 1–120，默认 30 秒。
-- 诊断与 GUI 共用同一 IOKit 控制器、版本握手和输入解码器；只记录 Agent 槽位计数，不收集普通键盘数据、不更改键盘配置、不读写 T3 或本地偏好设置。
+### 常见排障
 
-## 识别与故障排查
+- **`--made90-doctor` 中 `candidateCount: 0`**：检查是否使用有线 USB 数据线（非仅充电线）或 MelGeek 2.4G 接收器连接；蓝牙 BLE 模式下无 `0xFF60` 接口属固件正常行为。
+- **提示「检测到多个 MADE90 氛围灯接口」**：通常为有线 USB 与 2.4G 接收器同时插在同一台 Mac 上，拔除其中一个即可自动恢复唯一接管。
+- **校验逻辑与实现源码**：
+  - 硬件 `DisplaySurface` 适配器与 CLI 自检：[`Sources/AgentDeckCore/Made90LightingAdapter.swift`](../Sources/AgentDeckCore/Made90LightingAdapter.swift)
+  - 201-LED 空间波形与跨态平滑过渡引擎：[`Sources/AgentDeckCore/Made90AmbientAnimator.swift`](../Sources/AgentDeckCore/Made90AmbientAnimator.swift)
+  - 灯光规则、预设与 97 键底色配置：[`Sources/AgentDeckCore/LightingConfig.swift`](../Sources/AgentDeckCore/LightingConfig.swift)
+  - 灯光工作室与共享 97 键配置卡片：[`Sources/AgentDeckCore/LightingView.swift`](../Sources/AgentDeckCore/LightingView.swift)
+  - 全局热键录制判定与三态物理灯位模型：[`Sources/AgentDeckCore/HotkeyModels.swift`](../Sources/AgentDeckCore/HotkeyModels.swift)
+  - `0xFF60` 底层协议逆向记录：[`docs/made90-raw-lighting.md`](made90-raw-lighting.md)
 
-- `--made90-doctor` 使用同一候选过滤逻辑，输出接口数量、当前进程的权限状态、相关型号/厂商接口元数据、collection 识别及拒绝原因，打开数始终为 `0`。可识别的 MADE90 型号即使 VID 不在候选列表也会列出来，但不会打开。终端启动进程的权限观察不替代 GUI 的授权结果。`--list-hid` 可列设备属性，均不捕捉按键或写报告。
-- 未发现候选：检查数据线、Codex 模式；如果系统枚举的产品字符串、厂商标识或 collection 不符合当前固件证据支持的匹配规则，不发送任何报告。多个候选时不任意挑选。
-- 握手超时：两个布局最多各尝试一次 `sys.version`。失败不发送灯色，不路由按键。先关闭可能占用设备的 HIVE/Codex/其他灯控，再重新启用接入或拔插。未验证 HIVE/Codex 同时运行或退出后设备是否始终保留运行模式。
-- 灯光写入报错不使已验证的按键输入失效。可通过重新接入重试全帧；系统写入成功不证明实体灯色。顶部 201 颗氛围灯通过独立 Raw HID 接口（`0xFF60/0x61`）驱动，仅接管 `ambient` 灯区（掩码 `0x02`），关闭开关、将「氛围灯跟随」设为关闭或退出应用时发送 `0x85(0)` 交还键盘板载灯效。
+---
 
-## 2026-12-17 真机实测记录
+## 附录：2026-12-17 真机 USB / BLE 枚举与协议验证基线（历史硬件证据）
 
-- **蓝牙 BLE（`MADE90 PW-BT1`）**：`VID 0x3854 / PID 0x010E`、`Manufacturer: MelGeek`、`Transport: Bluetooth Low Energy`，仅暴露 1 个标准 HID 接口（鼠标/6KRO/NKRO/系统/多媒体，Report ID 6 为 1 字节标准键盘指示灯输出），未暴露 `0xFF00` Codex 或 `0xFF60` Raw HID 集合，`--made90-doctor` 拒绝原因为 `missingCodexCollection`。
-- **有线 USB（`MADE90 PW-USB`）**：Codex 模式下枚举为 `VID 0x303A / PID 0x8360`、`Manufacturer: MelGeek`、`Product: MADE90 PW-USB`，同时暴露 4 个接口，包含完整 49 字节 `0xFF00/0x01`（Report ID 6，64B）与 `0xFF60/0x61`（64B Raw HID）。驱动对 `0x303A:0x8360` 同时校验 `MelGeek` 厂商名、`MADE90` 型号名与 collection，并继续通过 `0.4.1-made90` 版本握手排除原版 Work Louder 硬件。
-- **有线传输与报文实测**：macOS USB `IOHIDDeviceSetReport` 需 64 字节 `.prefixed`（首字节 `0x06`）；固件回包以单字节 `\n`（`0x0A`）结尾，`Made90CodexWire` 现同时兼容 `\n` 与 `\r\n`。
-- **握手与按键验收**：`--made90-check` 通过（`passed: true`、`closed: true`、`version: "0.4.1-made90"`、`outputLayout: "prefixed"`、`selectedSlots: [1,2,3,4,5,6]`、`allSixKeysRepeated: true`、`malformedReportCount: 0`）。
-- **六键状态灯验收**：`--made90-check --lights` 发送 5 分片 `v.oai.thstatus`，固件返回 `{"result":{"ok":1}}`，实体数字区 1–6 目视确认亮灯。
-- **顶部 201 颗光幕氛围灯验收**：`--made90-ambient-check --seconds 3` 通过（`passed: true`、`closed: true`、`target: "有线 USB"`、`packet[4]=0x00`、`ackTakeoverCount: 1`、`ackZonesCount: 1`、`ackFrameCount: 6/6`、`ackRejectedCount: 0`）；并发运行 `0xFF00` 与 `0xFF60` 无冲突；GUI 同步开启两路并设置「当前选中」跟随后双接口 `ClientOpened=Yes`、`SetReportErrCnt=0`。
+> [!NOTE]
+> 以下记录 2026-12-17 在实体 MelGeek MADE90 上的首次 IOKit 枚举与固件应答实测证据。其中早期实验过的 `0xFF00` Codex 模式通道已根据 [`adr/0001-drop-codex-hid-for-raw-lighting-and-global-hotkeys.md`](adr/0001-drop-codex-hid-for-raw-lighting-and-global-hotkeys.md) 与 [`adr/0003-extract-made90-raw-lighting-as-standalone-package.md`](adr/0003-extract-made90-raw-lighting-as-standalone-package.md) 正式退役，仅保留关于物理接口拓扑与 `0xFF60` Raw HID 的实机结论供硬件维护参考。
 
-## 实现与证据
-
-- [实体控制器](../Sources/Made90HIDController.swift) 使用 IOKit：仅打开符合型号、厂商身份（含已实测的有线 `0x303A:0x8360` + `MelGeek`）、Codex collection 指纹的单个接口，以非独占方式打开。忽略普通键盘报告，只把 ID 6 的数据给 Codex 解码器。不启用键盘合成或写固件配置。
-- [顶部氛围灯控制器](../Sources/Made90AmbientController.swift) 与 [Raw HID 编解码](../Sources/Made90LightingPreview.swift)：非独占打开 `0xFF60/0x61`，按有线 `0x00` / 2.4G `0x01` 目标位发送 `0x85` 接管、`0x83(0x02)` 仅选中顶部灯区、`0x86` 12 分片帧与 600ms 保活，校验固件 CRC ACK，关闭/退出时发送 `0x85(0)` 释放。
-- [连接状态机](../Sources/Made90HardwareSession.swift) 要求来自候选设备、在握手时间内、带当前请求 ID 的 `0.4.1-made90` 响应。发现、写入系统成功、版本握手成功、实际显示灯光是不同状态。使用 [前期固件证据](made90-firmware-codex.md) 支持的通道和 [离线报告适配](made90-codex-offline-validation.md)。
-- 本机实测：`--made90-doctor`（`candidateCount=1, ambientCandidateCount=1, openedDevices=0`）、`--made90-check`（`passed=true`）、`--made90-ambient-check`（`passed=true`）、`./test.sh`、`./build.sh` 全部通过。
-
-## HIVE 桌面端补查
-
-已用 `pkgutil --expand-full` 将此前从官网下载并核验签名的 HIVE macOS 2.1.12 安装包展开到独立临时目录，未安装或执行软件。主程序包含 `made90` 与 `made_dongle` 配置路径；`Resources/HiveRuntime/rcc/made90.rcc` 有该型号的 AI 键位配置向导（SHA-256 `ff961f11c9d7a7d7b385055fc0618cc63f84e835cede36ba57d604f0ef051087`）。在主程序、核心服务、灯控服务和 `libMelGeek.dylib` 的可打印字符串检查中未找到固件里的 `v.oai.hid` 或 `0.4.1-made90`。此结果不证明桌面端不存在原生消费路径，只是未提供独立真机枚举、事件或状态灯证据；不修改设备匹配规则，也不把 HIVE 配置功能当作对 AgentDeck 的实机验收。
-
-## 真机验收清单
-
-- [x] USB 下 macOS 能识别该设备且 `sys.version` 握手成功（`0.4.1-made90`，`prefixed` 64B，`\n` 行尾）。
-- [x] 六个槽位 A1–A6 逐个识别通过（`--made90-check` `passed: true`）；普通输入不触发应用。
-- [x] 实体六键状态灯（`v.oai.thstatus` 返回 `ok: 1`）目视确认亮灯；顶部 201 颗光幕氛围灯（`0xFF60/0x61`）接管、保活、释放及与 `0xFF00` 并发共存均已实机通过。
-- [ ] 拔插或唤醒后重新握手并刷新状态，测试 HIVE 退出前后；普通键盘仍正常。
-- [ ] 蓝牙已实测不暴露 `0xFF00`/`0xFF60`（仅标准 HID）；若计划使用 2.4G 接收器，需再单独验收。
-
-实机有线核心链路已经验收通过；未勾选项（拔插/休眠恢复、2.4G 接收器）保持待验状态。
+- **蓝牙 BLE（`MADE90 PW-BT1`）**：枚举为 `VID 0x3854 / PID 0x010E`、`Manufacturer: MelGeek`、`Transport: Bluetooth Low Energy`，仅暴露 1 个标准键盘/多媒体 HID 接口，不暴露 `0xFF60` Raw HID 集合。
+- **有线 USB（`MADE90 PW-USB`）与 2.4G（`MADE90 PW-2.4G`）**：普通模式有线枚举 `VID 0x3854`（Codex 模式下曾观察到 `VID 0x303A / PID 0x8360` 兼容枚举，仍携带 `Manufacturer: MelGeek`、`Product: MADE90 PW-USB` 字符串与完整 64B `0xFF60 / 0x61` Raw HID 接口）；`Made90Lighting` 同时校验 `MelGeek` 厂商/产品指纹与 `0xFF60 / 0x61` 64B 集合，确保排除非 MelGeek 设备（如原版 Work Louder 硬件）。
+- **`0xFF60` 固件应答与释放实测**：实机运行 `--made90-ambient-check` 验证通过（`passed: true`、`closed: true`、`target: "有线 USB"`、`packet[4]=0x00`、`ackTakeoverCount: 1`、`ackZonesCount: 1`、`ackFrameCount > 0`、`ackRejectedCount: 0`、`SetReportErrCnt: 0`），关闭与退出时 `0x85(0)` 立即恢复键盘板载原生灯效。

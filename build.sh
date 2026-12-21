@@ -27,6 +27,67 @@ chmod 0755 \
   dist/AgentDeck.app/Contents/Resources/agent-monitor/bin/agent-monitor.js \
   dist/AgentDeck.app/Contents/Resources/agent-monitor/agentdeck-monitor-host.mjs
 
+# Embed standalone Node.js (>= 22.5) binary so AgentDeck runs out-of-the-box on clean macOS machines.
+resolve_embed_node() {
+  local cand real_cand
+  local -a candidates=()
+  if [ -n "${AGENTDECK_EMBED_NODE:-}" ]; then
+    candidates+=("$AGENTDECK_EMBED_NODE")
+  fi
+  if command -v node >/dev/null 2>&1; then
+    candidates+=("$(command -v node)")
+  fi
+  for base in \
+    "$HOME/.local/share/fnm/node-versions" \
+    "$HOME/Library/Application Support/fnm/node-versions" \
+    "$HOME/.fnm/node-versions"; do
+    if [ -d "$base" ]; then
+      while IFS= read -r p; do candidates+=("$p"); done < <(ls -1d "$base"/*/installation/bin/node 2>/dev/null | sort -r)
+    fi
+  done
+  for base in \
+    "$HOME/.nvm/versions/node" \
+    "$HOME/.local/share/mise/installs/node" \
+    "$HOME/.volta/tools/image/node"; do
+    if [ -d "$base" ]; then
+      while IFS= read -r p; do candidates+=("$p"); done < <(ls -1d "$base"/*/bin/node 2>/dev/null | sort -r)
+    fi
+  done
+  candidates+=(
+    "/opt/homebrew/opt/node@24/bin/node"
+    "/opt/homebrew/opt/node/bin/node"
+    "/opt/homebrew/bin/node"
+    "/opt/homebrew/opt/node@22/bin/node"
+    "/usr/local/opt/node@24/bin/node"
+    "/usr/local/bin/node"
+  )
+
+  for cand in "${candidates[@]}"; do
+    [ -x "$cand" ] || continue
+    real_cand="$(/usr/bin/realpath "$cand" 2>/dev/null || printf '%s' "$cand")"
+    [ -x "$real_cand" ] || continue
+    if "$real_cand" -e 'const [maj,min]=process.versions.node.split(".").map(Number); process.exit(maj>22||(maj===22&&min>=5)?0:1)' >/dev/null 2>&1; then
+      printf '%s\n' "$real_cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+embed_node_path="$(resolve_embed_node || true)"
+if [ -z "$embed_node_path" ]; then
+  echo "Missing local Node.js (>= 22.5) binary required to bundle standalone agent-monitor runtime" >&2
+  exit 1
+fi
+if /usr/bin/otool -L "$embed_node_path" | /usr/bin/tail -n +2 | /usr/bin/awk '{print $1}' | /usr/bin/grep -qvE '^(/System/Library/|/usr/lib/)'; then
+  echo "Warning: Embedded Node binary ($embed_node_path) links non-system dylibs:" >&2
+  /usr/bin/otool -L "$embed_node_path" >&2
+  exit 1
+fi
+mkdir -p dist/AgentDeck.app/Contents/Resources/agent-monitor/runtime/bin
+cp "$embed_node_path" dist/AgentDeck.app/Contents/Resources/agent-monitor/runtime/bin/node
+chmod 0755 dist/AgentDeck.app/Contents/Resources/agent-monitor/runtime/bin/node
+
 sign_identity="${AGENTDECK_CODESIGN_IDENTITY:-}"
 sign_label=""
 if [ -z "$sign_identity" ]; then
@@ -106,5 +167,6 @@ else
   sign_label="$sign_identity"
 fi
 
-/usr/bin/codesign --force --sign "$sign_identity" dist/AgentDeck.app
-printf '\nBuilt: %s (signed: %s)\n' "$PWD/dist/AgentDeck.app" "$sign_label"
+/usr/bin/codesign --force --sign "$sign_identity" dist/AgentDeck.app/Contents/Resources/agent-monitor/runtime/bin/node
+/usr/bin/codesign --force --deep --sign "$sign_identity" dist/AgentDeck.app
+printf '\nBuilt: %s (signed: %s, bundled node: %s)\n' "$PWD/dist/AgentDeck.app" "$sign_label" "$embed_node_path"

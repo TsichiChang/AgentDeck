@@ -6,8 +6,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/TsichiChang/Made90Lighting.git",
       "state" : {
-        "revision" : "fdbfe23bbf9ea083ac9296c419510f3f85aec72c",
-        "version" : "0.1.0"
+        "revision" : "3e4075a5252e431025c93e53dec10d3ae4c4f355",
+        "version" : "0.1.1"
       }
     }
   ],

@@ -115,16 +115,16 @@ public struct SessionBoard: Equatable, Sendable {
         var finished = 0
         var errors = 0
         for session in sessions where !session.isStale {
-            switch session.state {
+            switch session.effectiveAttentionState {
             case .waitingInput:
                 pending += 1
             case .working:
                 working += 1
-            case .finished where session.hasUnseenFinished:
+            case .finished:
                 finished += 1
-            case .error where session.hasUnseenError:
+            case .error:
                 errors += 1
-            default:
+            case .idle, .stale:
                 break
             }
         }
@@ -165,7 +165,8 @@ public struct SessionBoard: Equatable, Sendable {
         let lActive = lhs.state == .waitingInput ? 0 : (lhs.state == .working ? 1 : 2)
         let rActive = rhs.state == .waitingInput ? 0 : (rhs.state == .working ? 1 : 2)
         if lActive != rActive { return lActive < rActive }
-        if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+        let cmp = DeckSession.compareUpdatedAtDescending(lhs, rhs)
+        if cmp != .orderedSame { return cmp == .orderedAscending }
         return lhs.id < rhs.id
     }
 
@@ -175,7 +176,8 @@ public struct SessionBoard: Equatable, Sendable {
         if l != r { return l }
         if lhs.isStale != rhs.isStale { return !lhs.isStale }
         if lhs.state.priority != rhs.state.priority { return lhs.state.priority < rhs.state.priority }
-        if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+        let cmp = DeckSession.compareUpdatedAtDescending(lhs, rhs)
+        if cmp != .orderedSame { return cmp == .orderedAscending }
         return lhs.id < rhs.id
     }
 }

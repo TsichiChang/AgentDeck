@@ -325,27 +325,14 @@ struct DeckView: View {
             Button {
                 store.input(.refresh)
             } label: {
-                Group {
-                    if store.isRefreshing && visibility.isVisible {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .scaleEffect(0.72)
-                            .frame(width: 28, height: 28)
-                            .background(toolbarButtonBackground)
-                            .overlay(SpecularRimBorder(cornerRadius: 8, lineWidth: 0.85, emphasis: 1.1))
-                            .shadow(color: DeckPalette.contactShadow(for: scheme).opacity(0.5), radius: 1, x: 0, y: 0.8)
-                    } else {
-                        toolbarSquareIcon(
-                            systemName: "arrow.clockwise",
-                            foreground: store.isRefreshing ? DeckPalette.accent : DeckPalette.textPrimary,
-                            weight: .semibold
-                        )
-                    }
-                }
+                toolbarSquareIcon(
+                    systemName: "arrow.clockwise",
+                    foreground: DeckPalette.textPrimary,
+                    weight: .semibold
+                )
             }
             .buttonStyle(TactilePadStyle(scale: 0.94))
-            .disabled(store.isRefreshing)
-            .help("刷新工作区目录 (⌘R)")
+            .help("刷新观测与工作区目录 (⌘R)")
 
             // Dedicated Settings Window button (⌘,)
             Button {
@@ -482,15 +469,7 @@ struct DeckView: View {
     private var statusBar: some View {
         HStack(spacing: 12) {
             HStack(spacing: 6) {
-                if store.isRefreshing {
-                    if visibility.isVisible {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .scaleEffect(0.72)
-                    }
-                    Text("正在同步…")
-                        .foregroundStyle(DeckPalette.textSecondary)
-                } else if !store.errors.isEmpty {
+                if !store.errors.isEmpty {
                     Button {
                         store.input(.refresh)
                     } label: {
@@ -507,7 +486,7 @@ struct DeckView: View {
                     Text(store.lastRefresh != nil ? "已同步 · \(store.sessions.count) 个会话" : "等待首次同步")
                         .foregroundStyle(DeckPalette.textTertiary)
                         .monospacedDigit()
-                        .help(store.lastRefresh.map { "上次同步 \($0.formatted(date: .omitted, time: .standard))" } ?? "等待连接 T3 Code")
+                        .help(store.lastRefresh.map { "上次同步 \($0.formatted(date: .omitted, time: .standard))" } ?? "等待内置 agent-monitor 观测流连接")
                 }
             }
 
@@ -581,7 +560,7 @@ struct ConfirmationSheet: View {
         }
     }
 
-    private var targetThreadTitle: String? {
+    private var targetSessionTitle: String? {
         switch intent.target {
         case .existing(_, let title, _): return title
         case .new: return nil
@@ -621,7 +600,7 @@ struct ConfirmationSheet: View {
                 Text(targetProjectName)
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(DeckPalette.textPrimary)
-                if let title = targetThreadTitle {
+                if let title = targetSessionTitle {
                     Text("/")
                         .foregroundStyle(DeckPalette.textTertiary)
                     Text(title)

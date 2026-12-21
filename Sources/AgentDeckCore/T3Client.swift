@@ -22,27 +22,27 @@ public struct T3ActionReceipt: Equatable, Sendable {
     }
 }
 
-/// Optional T3 Host Action & workspace discovery surface retained for Ticket #5.
+/// Optional T3 Host Action & workspace discovery service retained for Ticket #5.
 /// Never polls or derives canonical Session states (`agent-monitor` is the sole truth source).
 public protocol T3Serving: Sendable {
     func listProjects() async -> [DeckProject]
     @discardableResult
     func perform(_ intent: ActionIntent) async throws -> T3ActionReceipt
-    func openProject(_ project: DeckProject) async throws
 }
 
 public extension T3Serving {
     func listProjects() async -> [DeckProject] { [] }
 }
 
-public struct NoopT3Client: T3Serving {
+public struct NoopT3HostActionService: T3Serving {
     public init() {}
     @discardableResult
     public func perform(_ intent: ActionIntent) async throws -> T3ActionReceipt { T3ActionReceipt() }
-    public func openProject(_ project: DeckProject) async throws {}
 }
 
-public struct T3Client: T3Serving, Sendable {
+public typealias NoopT3Client = NoopT3HostActionService
+
+public struct T3HostActionService: T3Serving, Sendable {
     public let executable: String
     private let stateDatabasePath: String?
 
@@ -51,30 +51,32 @@ public struct T3Client: T3Serving, Sendable {
         self.stateDatabasePath = stateDatabasePath
     }
 
-    public static func discover() -> Self {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let envCLI = ProcessInfo.processInfo.environment["AGENTDECK_T3"]
-        let paths = [envCLI, "\(home)/.local/bin/t3", "\(home)/.t3/bin/t3", "/opt/homebrew/bin/t3", "/usr/local/bin/t3"].compactMap { $0 }
-        let chosen = paths.first { FileManager.default.isExecutableFile(atPath: $0) } ?? paths[0]
-        let dbPath: String? = envCLI == nil ? Self.defaultDatabasePath() : nil
+    public static func discover(
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Self {
+        let candidates = T3Paths.cliCandidates(homeDirectory: homeDirectory, environment: environment)
+        let chosen = T3Paths.resolveCLIExecutable(
+            homeDirectory: homeDirectory,
+            environment: environment,
+            explicitCandidates: candidates
+        ) ?? candidates.first ?? "/usr/local/bin/t3"
+        let hasExplicitOverride = environment["AGENTDECK_T3"]?.nonEmptyTrimmed != nil
+        let dbPath: String? = hasExplicitOverride
+            ? nil
+            : T3Paths.stateDatabasePath(homeDirectory: homeDirectory, environment: environment)
         return Self(executable: chosen, stateDatabasePath: dbPath)
     }
 
-    private static func defaultDatabasePath() -> String {
-        let base = ProcessInfo.processInfo.environment["T3CODE_HOME"]
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".t3").path
-        return URL(fileURLWithPath: base).appendingPathComponent("userdata/statev2.sqlite").path
-    }
-
     public func listProjects() async -> [DeckProject] {
-        let dbPath = stateDatabasePath ?? Self.defaultDatabasePath()
+        let dbPath = stateDatabasePath ?? T3Paths.stateDatabasePath()
         return await Task.detached(priority: .utility) {
             Self.readProjects(databasePath: dbPath)
         }.value
     }
 
     public static func normalizePath(_ raw: String) -> String {
-        URL(fileURLWithPath: (raw as NSString).expandingTildeInPath).standardizedFileURL.path
+        T3Paths.normalizePath(raw)
     }
 
     /// Stable RFC 4122-shaped deterministic UUID for non-UUID SQLite `project_id` or workspace paths.
@@ -140,9 +142,9 @@ public struct T3Client: T3Serving, Sendable {
         let args: [String]
         let fallbackThreadId: String?
         switch intent.target {
-        case .existing(let threadID, _, _):
-            args = ["thread", "send", "--json", threadID, "-"]
-            fallbackThreadId = threadID
+        case .existing(let sessionID, _, _):
+            args = ["thread", "send", "--json", sessionID, "-"]
+            fallbackThreadId = sessionID
         case .new(let project):
             args = ["thread", "start", "--json", project.path, "-"]
             fallbackThreadId = nil
@@ -159,122 +161,34 @@ public struct T3Client: T3Serving, Sendable {
         return T3ActionReceipt(threadId: singleToken ?? fallbackThreadId, delivery: nil)
     }
 
-    public func openProject(_ project: DeckProject) async throws {
-        _ = try await invoke(["app", project.path])
-    }
-
-    /// Coordinates event-driven subprocess waiting and prompt cancellation without busy-sleep polling.
-    private final class SubprocessController: @unchecked Sendable {
-        private let lock = NSLock()
-        private var process: Process?
-        private var cancelled = false
-        private let wakeup = DispatchSemaphore(value: 0)
-        private let terminated = DispatchSemaphore(value: 0)
-
-        func attach(_ process: Process) -> Bool {
-            lock.withLock {
-                if cancelled { return false }
-                self.process = process
-                return true
-            }
-        }
-
-        func markTerminated() {
-            terminated.signal()
-            wakeup.signal()
-        }
-
-        func cancel() {
-            let target: Process? = lock.withLock {
-                cancelled = true
-                return process
-            }
-            if let target, target.isRunning {
-                target.terminate()
-            }
-            wakeup.signal()
-        }
-
-        var isCancelled: Bool { lock.withLock { cancelled } }
-
-        func waitForExitOrCancel(timeout: TimeInterval) {
-            _ = wakeup.wait(timeout: .now() + timeout)
-        }
-
-        func waitForGracefulExit(timeout: TimeInterval) {
-            _ = terminated.wait(timeout: .now() + timeout)
-        }
-    }
-
     func invokeCommand(_ args: [String], input: String? = nil, timeout: TimeInterval = 10) async throws -> Data {
         try await invoke(args, input: input, timeout: timeout)
     }
 
     private func invoke(_ args: [String], input: String? = nil, timeout: TimeInterval = 10) async throws -> Data {
-        let controller = SubprocessController()
-        let worker = Task.detached(priority: .userInitiated) {
-            try Self.run(executable: executable, args: args, input: input, timeout: timeout, controller: controller)
+        guard FileManager.default.isExecutableFile(atPath: executable) else {
+            throw T3Failure(message: "找不到 T3 CLI：\(executable)")
         }
-        return try await withTaskCancellationHandler(
-            operation: { try await worker.value },
-            onCancel: {
-                controller.cancel()
-                worker.cancel()
-            }
+        let output = try await SubprocessRunner.runAsync(
+            executable: executable,
+            arguments: args,
+            stdinData: Data((input ?? "").utf8),
+            timeout: timeout,
+            gracePeriod: 0.25
         )
-    }
-
-    private static func run(executable: String, args: [String], input: String?, timeout: TimeInterval,
-                            controller: SubprocessController) throws -> Data {
-        try Task.checkCancellation()
-        let fm = FileManager.default
-        guard fm.isExecutableFile(atPath: executable) else { throw T3Failure(message: "找不到 T3 CLI：\(executable)") }
-        let temp = fm.temporaryDirectory.appendingPathComponent("agentdeck-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: temp, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        defer { try? fm.removeItem(at: temp) }
-        let stdout = temp.appendingPathComponent("stdout"), stderr = temp.appendingPathComponent("stderr"), stdin = temp.appendingPathComponent("stdin")
-        try Data().write(to: stdout); try Data().write(to: stderr); try Data((input ?? "").utf8).write(to: stdin)
-        let out = try FileHandle(forWritingTo: stdout), err = try FileHandle(forWritingTo: stderr), inp = try FileHandle(forReadingFrom: stdin)
-        defer { try? out.close(); try? err.close(); try? inp.close() }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = args
-        var env = ProcessInfo.processInfo.environment
-        let home = fm.homeDirectoryForCurrentUser.path
-        let defaultPATH = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-        if let existing = env["PATH"], !existing.isEmpty {
-            env["PATH"] = "\(defaultPATH):\(existing)"
-        } else {
-            env["PATH"] = defaultPATH
-        }
-        process.environment = env
-        process.standardInput = inp; process.standardOutput = out; process.standardError = err
-        process.terminationHandler = { _ in controller.markTerminated() }
-        guard controller.attach(process) else { throw CancellationError() }
-        try process.run()
-        if process.isRunning && !controller.isCancelled {
-            controller.waitForExitOrCancel(timeout: timeout)
-        }
-        if process.isRunning {
-            process.terminate()
-            controller.waitForGracefulExit(timeout: 0.25)
-            if process.isRunning {
-                let pid = process.processIdentifier
-                if pid > 0 {
-                    _ = Darwin.kill(pid, SIGKILL)
-                    controller.waitForGracefulExit(timeout: 0.15)
-                }
-            }
-            if controller.isCancelled || Task.isCancelled { throw CancellationError() }
+        if output.timedOut {
             throw T3Failure(message: "T3 请求超时。若操作已被接受，请到 T3 查看，不要直接重试。")
         }
-        if controller.isCancelled || Task.isCancelled { throw CancellationError() }
-        let data = try Data(contentsOf: stdout)
-        if process.terminationStatus != 0 {
-            let diagnostic = String(decoding: (try? Data(contentsOf: stderr)) ?? Data(), as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            throw T3Failure(message: diagnostic.isEmpty ? "T3 CLI 退出码 \(process.terminationStatus)" : String(diagnostic.prefix(1000)))
+        if output.exitCode != 0 {
+            let diagnostic = output.stderrString.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw T3Failure(
+                message: diagnostic.isEmpty
+                    ? "T3 CLI 退出码 \(output.exitCode)"
+                    : String(diagnostic.prefix(1000))
+            )
         }
-        return data
+        return output.stdout
     }
 }
+
+public typealias T3Client = T3HostActionService

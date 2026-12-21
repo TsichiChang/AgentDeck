@@ -117,7 +117,6 @@ public struct DeckPreferences: Codable, Sendable {
     public var commands: [DeckCommand] = DeckCommand.defaults
     public var favorites: Set<String> = []
     public var ambientEnabled: Bool = true
-    public var refreshSeconds: Double = 5
     public var globalHotkeys: Bool = false
     public var hotkeyBindings: DeckHotkeyBindings = .init()
     public var anchors: [DeckAnchor] = []
@@ -128,7 +127,6 @@ public struct DeckPreferences: Codable, Sendable {
     public var colors: [String: String] = [:]
     public var lighting: AmbientLightingConfig = .standard
     public var profiles: [DeckProfile] = []
-    public static let refreshIntervals: [Double] = [3, 5, 10, 30]
     public static func initial(project: String?) -> Self { .init(projects: project.map { [DeckProject(path: $0)] } ?? []) }
 
     public init(projects: [DeckProject]) {
@@ -137,6 +135,43 @@ public struct DeckPreferences: Codable, Sendable {
 
     public func isT3Enabled(detectedAvailable: Bool) -> Bool {
         t3IntegrationEnabled ?? detectedAvailable
+    }
+
+    public func shortcut(for target: DeckHotkeyTarget) -> HotkeyShortcut? {
+        switch target {
+        case .attentionQueue: hotkeyBindings.attentionQueue
+        case .quickSwitcher: hotkeyBindings.quickSwitcher
+        case .toggleDashboard: hotkeyBindings.toggleDashboard
+        case .anchor(let id): anchors.first(where: { $0.id == id })?.shortcut
+        case .t3Sidebar(digit: let digit): hotkeyBindings.t3Sidebar[digit]
+        case .t3HostCommand(let id): hotkeyBindings.t3Commands[id]
+        }
+    }
+
+    public func configuredShortcuts(includeT3: Bool) -> [(DeckHotkeyTarget, HotkeyShortcut)] {
+        var list: [(DeckHotkeyTarget, HotkeyShortcut)] = []
+        if let s = hotkeyBindings.attentionQueue { list.append((.attentionQueue, s)) }
+        if let s = hotkeyBindings.quickSwitcher { list.append((.quickSwitcher, s)) }
+        if let s = hotkeyBindings.toggleDashboard { list.append((.toggleDashboard, s)) }
+        for anchor in anchors {
+            if let s = anchor.shortcut {
+                list.append((.anchor(anchor.id), s))
+            }
+        }
+        if includeT3 {
+            for digit in 1...9 {
+                if let s = hotkeyBindings.t3Sidebar[digit] {
+                    list.append((.t3Sidebar(digit: digit), s))
+                }
+            }
+            let validCommandIDs = Set(commands.map(\.id))
+            for cmd in commands where validCommandIDs.contains(cmd.id) {
+                if let s = hotkeyBindings.t3Commands[cmd.id] {
+                    list.append((.t3HostCommand(cmd.id), s))
+                }
+            }
+        }
+        return list
     }
 }
 
@@ -149,7 +184,6 @@ extension DeckPreferences {
         case commands
         case favorites
         case ambientEnabled
-        case refreshSeconds
         case globalHotkeys
         case hotkeyBindings
         case anchors
@@ -183,7 +217,6 @@ extension DeckPreferences {
                 ambientEnabled = true
             }
         }
-        refreshSeconds = try values.decodeIfPresent(Double.self, forKey: .refreshSeconds) ?? 5
         globalHotkeys = try values.decodeIfPresent(Bool.self, forKey: .globalHotkeys) ?? false
         hotkeyBindings = try values.decodeIfPresent(DeckHotkeyBindings.self, forKey: .hotkeyBindings) ?? .init()
         anchors = try values.decodeIfPresent([DeckAnchor].self, forKey: .anchors) ?? []
@@ -204,7 +237,6 @@ extension DeckPreferences {
         try container.encode(commands, forKey: .commands)
         try container.encode(favorites, forKey: .favorites)
         try container.encode(ambientEnabled, forKey: .ambientEnabled)
-        try container.encode(refreshSeconds, forKey: .refreshSeconds)
         try container.encode(globalHotkeys, forKey: .globalHotkeys)
         try container.encode(hotkeyBindings, forKey: .hotkeyBindings)
         try container.encode(anchors, forKey: .anchors)
@@ -223,9 +255,10 @@ public enum PreferenceEdit {
     case t3IntegrationEnabled(Bool?)
     case watchAllT3Projects(Bool)
     case commandTitle(UUID, String), commandPrompt(UUID, String), resetCommands
-    case refreshInterval(Double), hotkeys(Bool), notifications(Bool), nativeAmbient(Bool)
+    case hotkeys(Bool), notifications(Bool), nativeAmbient(Bool)
     case setHotkey(DeckHotkeyTarget, HotkeyShortcut?)
     case setAttentionIndicatorKey(Made90Key?)
+    case setAttentionIndicatorMode(Made90KeyIndicatorMode)
     case upsertAnchor(DeckAnchor), removeAnchor(UUID), clearAnchors
     case clearAllHotkeys
     case menuBarStyle(MenuBarDisplayStyle), openWindowOnLaunch(Bool)
@@ -288,8 +321,6 @@ public struct PreferenceStore {
         case .resetCommands:
             next.commands = Self.freshCommands(DeckCommand.defaults)
             next.hotkeyBindings.t3Commands.removeAll()
-        case .refreshInterval(let value):
-            guard DeckPreferences.refreshIntervals.contains(value) else { throw Rejection(message: "不支持该刷新间隔。") }; next.refreshSeconds = value
         case .hotkeys(let value): next.globalHotkeys = value
         case .setHotkey(let target, let shortcut):
             switch target {
@@ -299,23 +330,21 @@ public struct PreferenceStore {
                 next.hotkeyBindings.quickSwitcher = shortcut
             case .toggleDashboard:
                 next.hotkeyBindings.toggleDashboard = shortcut
-            case .refreshWorkspaces:
-                next.hotkeyBindings.refreshWorkspaces = shortcut
             case .anchor(let id):
                 guard let idx = next.anchors.firstIndex(where: { $0.id == id }) else {
                     throw Rejection(message: "目标 Anchor 不存在。")
                 }
                 next.anchors[idx].shortcut = shortcut
-            case .t3Sidebar(let slot):
-                guard (1...9).contains(slot) else { throw Rejection(message: "T3 侧边栏快切编号需在 1–9 之间。") }
+            case .t3Sidebar(digit: let digit):
+                guard (1...9).contains(digit) else { throw Rejection(message: "T3 侧边栏快切编号需在 1–9 之间。") }
                 if let shortcut {
-                    next.hotkeyBindings.t3Sidebar[slot] = shortcut
+                    next.hotkeyBindings.t3Sidebar[digit] = shortcut
                 } else {
-                    next.hotkeyBindings.t3Sidebar.removeValue(forKey: slot)
+                    next.hotkeyBindings.t3Sidebar.removeValue(forKey: digit)
                 }
             case .t3HostCommand(let id):
                 guard next.commands.contains(where: { $0.id == id }) else {
-                    throw Rejection(message: "目标 T3 预设命令不存在。")
+                    throw Rejection(message: "目标 T3 预设动作不存在。")
                 }
                 if let shortcut {
                     next.hotkeyBindings.t3Commands[id] = shortcut
@@ -324,7 +353,9 @@ public struct PreferenceStore {
                 }
             }
         case .setAttentionIndicatorKey(let key):
-            next.hotkeyBindings.attentionQueueIndicatorKey = key
+            next.hotkeyBindings.attentionQueueIndicatorMode = key.map(Made90KeyIndicatorMode.explicit) ?? .automatic
+        case .setAttentionIndicatorMode(let mode):
+            next.hotkeyBindings.attentionQueueIndicatorMode = mode
         case .upsertAnchor(let anchor):
             var normalizedAnchor = anchor
             if case .workspace(let rawPath, let preferredHost) = anchor.target {
@@ -347,7 +378,6 @@ public struct PreferenceStore {
             next.hotkeyBindings.attentionQueue = nil
             next.hotkeyBindings.quickSwitcher = nil
             next.hotkeyBindings.toggleDashboard = nil
-            next.hotkeyBindings.refreshWorkspaces = nil
             next.hotkeyBindings.t3Sidebar.removeAll()
             next.hotkeyBindings.t3Commands.removeAll()
             for idx in next.anchors.indices {
@@ -449,7 +479,6 @@ public struct PreferenceStore {
         next.commands = normalizedCommands(value.commands)
         next.colors = normalizedColors(value.colors)
         next.lighting = value.lighting.normalized()
-        if !DeckPreferences.refreshIntervals.contains(value.refreshSeconds) { next.refreshSeconds = 5 }
         let validCommandIDs = Set(next.commands.map(\.id))
         next.hotkeyBindings.t3Commands = next.hotkeyBindings.t3Commands.filter { validCommandIDs.contains($0.key) }
         next.hotkeyBindings.t3Sidebar = next.hotkeyBindings.t3Sidebar.filter { (1...9).contains($0.key) }

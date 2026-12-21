@@ -792,6 +792,7 @@ struct DeckSessionSignal {
     let hasActiveSignal: Bool
 
     init(session: DeckSession, mutedTextColor: Color = DeckPalette.textSecondary) {
+        let attentionState = session.effectiveAttentionState
         switch session.state {
         case .stale:
             dotColor = DeckPalette.textTertiary
@@ -800,11 +801,12 @@ struct DeckSessionSignal {
             detailLabel = "观测信号丢失"
             hasActiveSignal = false
         case .error:
+            let unseen = (attentionState == .error)
             dotColor = DeckPalette.signalRed
-            textColor = session.hasUnseenError ? DeckPalette.signalRed : mutedTextColor
-            compactLabel = session.hasUnseenError ? "异常" : "异常（已读）"
+            textColor = unseen ? DeckPalette.signalRed : mutedTextColor
+            compactLabel = unseen ? "异常" : "异常（已读）"
             detailLabel = session.summary ?? session.state.title
-            hasActiveSignal = session.hasUnseenError
+            hasActiveSignal = unseen
         case .waitingInput:
             dotColor = DeckPalette.signalAmber
             textColor = DeckPalette.signalAmber
@@ -819,7 +821,7 @@ struct DeckSessionSignal {
             detailLabel = session.state.title
             hasActiveSignal = true
         case .finished:
-            if session.hasUnseenFinished {
+            if attentionState == .finished {
                 dotColor = DeckPalette.signalGreen
                 textColor = DeckPalette.signalGreen
                 compactLabel = "待验收"

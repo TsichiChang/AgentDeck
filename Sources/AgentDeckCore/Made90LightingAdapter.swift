@@ -45,16 +45,18 @@ public final class Made90LightingAdapter: DisplaySurface {
     private var lastLiveMirrorAt: ContinuousClock.Instant?
     private var statusMessage = "顶部氛围灯接入未启用。"
 
+    private struct SurfaceCallbacks {
+        var statusSink: ((String) -> Void)?
+        var liveSink: ((AmbientLiveSnapshot) -> Void)?
+        var windowVisibleProvider: (() -> Bool)?
+    }
+
     private var sourceProvider: (() -> Made90AmbientSource)?
-    private var statusSink: ((String) -> Void)?
-    private var liveSink: ((AmbientLiveSnapshot) -> Void)?
-    private var windowVisibleProvider: (() -> Bool)?
+    private var activeCallbacks = SurfaceCallbacks()
 
     private var boundSurfaceMode = false
     private var latestSurfaceSnapshot: DeckSurfaceSnapshot?
-    private var boundStatusSink: ((String) -> Void)?
-    private var boundLiveSink: ((AmbientLiveSnapshot) -> Void)?
-    private var boundWindowVisibleProvider: (() -> Bool)?
+    private var boundCallbacks = SurfaceCallbacks()
 
     public init(
         transport: any Made90HIDTransport = IOKitMade90HIDTransport(),
@@ -95,9 +97,11 @@ public final class Made90LightingAdapter: DisplaySurface {
     /// Registers this adapter as a `DisplaySurface` on `DeckStore` and reacts automatically to `DeckSurfaceSnapshot` broadcasts.
     public func bind(to store: DeckStore, isWindowVisible: @escaping () -> Bool = { true }) {
         boundSurfaceMode = true
-        boundStatusSink = { [weak store] in store?.ambientMessage = $0 }
-        boundLiveSink = { [weak store] snap in store?.ambientLive.update(snap) }
-        boundWindowVisibleProvider = isWindowVisible
+        boundCallbacks = SurfaceCallbacks(
+            statusSink: { [weak store] in store?.ambientMessage = $0 },
+            liveSink: { [weak store] snap in store?.ambientLive.update(snap) },
+            windowVisibleProvider: isWindowVisible
+        )
         store.registerSurface(self)
     }
 
@@ -125,25 +129,34 @@ public final class Made90LightingAdapter: DisplaySurface {
                 guard let snap = self?.latestSurfaceSnapshot else { return .off }
                 return .surface(snap)
             },
-            status: { [weak self] msg in self?.boundStatusSink?(msg) },
-            live: { [weak self] live in self?.boundLiveSink?(live) },
-            isWindowVisible: { [weak self] in self?.boundWindowVisibleProvider?() ?? true }
+            status: { [weak self] msg in self?.boundCallbacks.statusSink?(msg) },
+            live: { [weak self] live in self?.boundCallbacks.liveSink?(live) },
+            isWindowVisible: { [weak self] in self?.boundCallbacks.windowVisibleProvider?() ?? true }
         )
     }
 
-    private func stopHardwareKeepingBinding() {
+    private func resetRuntimeState(clearBinding: Bool) {
         running = false
         updateTimer(interval: nil)
-        controller.stop()
         engine.reset()
         lastDisplayLabel = nil
         lastRenderedRGB = nil
         lastLiveMirrorAt = nil
         currentSourceIsOff = false
         hadActiveHardwareBeforeOff = false
+        if clearBinding {
+            boundSurfaceMode = false
+            boundCallbacks = SurfaceCallbacks()
+            latestSurfaceSnapshot = nil
+        }
+    }
+
+    private func stopHardwareKeepingBinding() {
+        resetRuntimeState(clearBinding: false)
+        controller.stop()
         statusMessage = "顶部氛围灯接入未启用。"
-        boundStatusSink?(statusMessage)
-        boundLiveSink?(.inactive)
+        boundCallbacks.statusSink?(statusMessage)
+        boundCallbacks.liveSink?(.inactive)
     }
 
     func start(store: DeckStore, isWindowVisible: @escaping () -> Bool = { true }) {
@@ -157,12 +170,21 @@ public final class Made90LightingAdapter: DisplaySurface {
         isWindowVisible: (() -> Bool)? = nil
     ) {
         if running {
+            // Preserve boundSurfaceMode when startBoundSurfaceSession calls start(...)
+            let wasBound = boundSurfaceMode
+            let savedBound = boundCallbacks
+            let savedLatest = latestSurfaceSnapshot
             stop()
+            boundSurfaceMode = wasBound
+            boundCallbacks = savedBound
+            latestSurfaceSnapshot = savedLatest
         }
         sourceProvider = source
-        statusSink = status
-        liveSink = live
-        windowVisibleProvider = isWindowVisible
+        activeCallbacks = SurfaceCallbacks(
+            statusSink: status,
+            liveSink: live,
+            windowVisibleProvider: isWindowVisible
+        )
         engine.reset()
         animationOrigin = nowProvider()
         lastLiveMirrorAt = nil
@@ -204,71 +226,31 @@ public final class Made90LightingAdapter: DisplaySurface {
     }
 
     public func stop() {
-        boundSurfaceMode = false
-        boundStatusSink = nil
-        boundLiveSink = nil
-        boundWindowVisibleProvider = nil
-        latestSurfaceSnapshot = nil
-        running = false
-        updateTimer(interval: nil)
+        let callbacks = activeCallbacks
+        resetRuntimeState(clearBinding: true)
         controller.stop()
-        engine.reset()
-        lastDisplayLabel = nil
-        lastRenderedRGB = nil
-        lastLiveMirrorAt = nil
-        currentSourceIsOff = false
-        hadActiveHardwareBeforeOff = false
         publishStatus("顶部氛围灯接入未启用。")
-        liveSink?(.inactive)
+        callbacks.liveSink?(.inactive)
         sourceProvider = nil
-        statusSink = nil
-        liveSink = nil
-        windowVisibleProvider = nil
+        activeCallbacks = SurfaceCallbacks()
     }
 
     /// Synchronously flushes `0x85(0)` release and `IOHIDDeviceClose` within `timeoutMilliseconds` (`400ms` default).
     public func stopSynchronously(timeoutMilliseconds: Int = 400) {
-        boundSurfaceMode = false
-        boundStatusSink = nil
-        boundLiveSink = nil
-        boundWindowVisibleProvider = nil
-        latestSurfaceSnapshot = nil
-        running = false
-        updateTimer(interval: nil)
+        resetRuntimeState(clearBinding: true)
         controller.stopSynchronously(timeoutMilliseconds: timeoutMilliseconds)
-        engine.reset()
-        lastDisplayLabel = nil
-        lastRenderedRGB = nil
-        lastLiveMirrorAt = nil
-        currentSourceIsOff = false
-        hadActiveHardwareBeforeOff = false
         sourceProvider = nil
-        statusSink = nil
-        liveSink = nil
-        windowVisibleProvider = nil
+        activeCallbacks = SurfaceCallbacks()
     }
 
     public func stopAndWait(timeout: Duration = .seconds(2)) async -> Bool {
-        boundSurfaceMode = false
-        boundStatusSink = nil
-        boundLiveSink = nil
-        boundWindowVisibleProvider = nil
-        latestSurfaceSnapshot = nil
-        running = false
-        updateTimer(interval: nil)
+        let callbacks = activeCallbacks
+        resetRuntimeState(clearBinding: true)
         let closed = await controller.stopAndWait(timeout: timeout)
-        engine.reset()
-        lastDisplayLabel = nil
-        lastRenderedRGB = nil
-        lastLiveMirrorAt = nil
-        currentSourceIsOff = false
-        hadActiveHardwareBeforeOff = false
         publishStatus("顶部氛围灯接入未启用。")
-        liveSink?(.inactive)
+        callbacks.liveSink?(.inactive)
         sourceProvider = nil
-        statusSink = nil
-        liveSink = nil
-        windowVisibleProvider = nil
+        activeCallbacks = SurfaceCallbacks()
         return closed
     }
 
@@ -334,8 +316,9 @@ public final class Made90LightingAdapter: DisplaySurface {
             )
 
         case .surface(let snapshot):
+            let shouldDriveAmbientLightbox = snapshot.nativeAmbientEnabled && snapshot.ambientEnabled
             if !snapshot.keyMatrixEnabled {
-                guard snapshot.ambientEnabled else {
+                guard shouldDriveAmbientLightbox else {
                     if !currentSourceIsOff {
                         hadActiveHardwareBeforeOff = controller.snapshot().active || controller.snapshot().connected
                     }
@@ -363,7 +346,7 @@ public final class Made90LightingAdapter: DisplaySurface {
                 background: snapshot.keyMatrixBackgroundColor,
                 keyColors: snapshot.keyColors
             )
-            guard snapshot.ambientEnabled else {
+            guard shouldDriveAmbientLightbox else {
                 let label = "97 键状态灯 · 灯箱已关闭"
                 lastDisplayLabel = label
                 lastRenderedRGB = nil
@@ -379,16 +362,6 @@ public final class Made90LightingAdapter: DisplaySurface {
             let rendered = engine.render(at: now, config: snapshot.lighting)
             switch rendered {
             case .releaseNative:
-                if snapshot.keyColors.isEmpty {
-                    lastDisplayLabel = rendered.statusLabel
-                    lastRenderedRGB = nil
-                    return EvaluatedOutput(
-                        source: source,
-                        now: now,
-                        output: .releaseNative,
-                        labelChanged: previousLabel != rendered.statusLabel
-                    )
-                }
                 let label = "97 键状态灯 · \(rendered.statusLabel)"
                 lastDisplayLabel = label
                 lastRenderedRGB = nil
@@ -539,7 +512,7 @@ public final class Made90LightingAdapter: DisplaySurface {
                 updateTimer(interval: nil)
             }
         case .surface(let snapshot):
-            if snapshot.ambientEnabled && engine.needsAnimation(at: now, config: snapshot.lighting) {
+            if snapshot.nativeAmbientEnabled && snapshot.ambientEnabled && engine.needsAnimation(at: now, config: snapshot.lighting) {
                 let interval: TimeInterval = controllerSnapshot.target == .wireless24G ? 0.065 : 0.022
                 updateTimer(interval: interval)
             } else {
@@ -567,12 +540,12 @@ public final class Made90LightingAdapter: DisplaySurface {
     private func publishStatus(_ next: String) {
         guard statusMessage != next else { return }
         statusMessage = next
-        statusSink?(next)
+        activeCallbacks.statusSink?(next)
     }
 
     private func publishLive(_ snapshot: AmbientLiveSnapshot, force: Bool) {
-        guard let liveSink else { return }
-        let visible = windowVisibleProvider?() ?? true
+        guard let liveSink = activeCallbacks.liveSink else { return }
+        let visible = activeCallbacks.windowVisibleProvider?() ?? true
         if !visible {
             liveSink(AmbientLiveSnapshot(rgb: nil, label: snapshot.label, hardwareActive: snapshot.hardwareActive))
             return
@@ -719,24 +692,12 @@ public enum Made90AmbientCheck {
     }
 }
 
-/// Read-only HID diagnostics delegated completely to `Made90HIDDiagnostics` (`openedDevices == 0`).
-public enum AgentDeckDiagnostics {
-    public static func made90DoctorJSON(interfaces: [Made90HIDInterfaceInfo]? = nil) throws -> Data {
-        try Made90HIDDiagnostics.diagnoseJSON(interfaces: interfaces)
-    }
-
-    public static func listHIDJSON() throws -> Data {
-        try Made90HIDDiagnostics.listInterfacesJSON()
-    }
-}
-
 public enum AgentDeckCLI {
     public enum Action: Equatable, Sendable {
         case launchApp
         case ambientCheck(Made90AmbientCheck.Options)
         case made90Doctor
         case listHID
-        case probe(projectPath: String)
         case invalidUsage(String)
     }
 
@@ -761,13 +722,6 @@ public enum AgentDeckCLI {
             return .listHID
         }
 
-        if let probeIndex = userArgs.firstIndex(of: "--probe") {
-            guard userArgs.count == 2, probeIndex == 0 else {
-                return .invalidUsage("Usage: AgentDeck --probe <project-path>")
-            }
-            return .probe(projectPath: userArgs[1])
-        }
-
         // Allow GUI launch flags (--project <path> and macOS Finder/AppKit single-dash system flags),
         // while rejecting any unknown or retired `--*` CLI flags so headless invocations never enter NSApplication.run().
         var index = 0
@@ -780,7 +734,7 @@ public enum AgentDeckCLI {
                 index += 2
             } else if arg.hasPrefix("--") {
                 return .invalidUsage(
-                    "Unknown or retired option: \(arg)\nSupported CLI flags: --made90-doctor | --list-hid | --made90-ambient-check [--seconds 1...20] | --probe <path> | --project <path>"
+                    "Unknown or retired option: \(arg)\nSupported CLI flags: --made90-doctor | --list-hid | --made90-ambient-check [--seconds 1...20] | --project <path>"
                 )
             } else {
                 index += 1

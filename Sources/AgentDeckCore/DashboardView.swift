@@ -42,11 +42,11 @@ struct DashboardView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 13) {
                     toolbarRow
-                    superdockStage
+                    activeSessionStage
                     if !newMode && store.canUseQuickCommandsOnSelection {
                         commandDeckSection
                     }
-                    if surface.snapshot.sessions.isEmpty && !store.isRefreshing {
+                    if surface.snapshot.sessions.isEmpty {
                         emptySessionsBanner
                     }
                 }
@@ -256,7 +256,7 @@ struct DashboardView: View {
 
     // MARK: - Unbounded Active Session Stage
 
-    private var superdockStage: some View {
+    private var activeSessionStage: some View {
         let snapshot = surface.snapshot
         let projectedItems = surface.items
         return VStack(alignment: .leading, spacing: 11) {
@@ -332,12 +332,12 @@ struct DashboardView: View {
         )
     }
 
-    // MARK: - Symmetric 4x2 Command Macro Deck
+    // MARK: - Symmetric 4x2 Host Action Deck
 
     private var commandDeckSection: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .firstTextBaseline) {
-                Text("快捷命令")
+                Text("快捷预设动作")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(DeckPalette.textSecondary)
                 Spacer()
@@ -346,7 +346,7 @@ struct DashboardView: View {
             let commandsDisabled = store.selection == nil || store.selection?.isStale == true || store.isSending
             LazyVGrid(columns: commandColumns, spacing: 9) {
                 ForEach(Array(store.preferences.commands.enumerated()), id: \.element.id) { index, command in
-                    CommandMacroPad(
+                    HostActionPad(
                         index: index,
                         hotkeyDisplay: store.preferences.hotkeyBindings.t3Commands[command.id]?.displayString,
                         showHotkey: store.preferences.globalHotkeys,
@@ -357,7 +357,7 @@ struct DashboardView: View {
                     )
                 }
 
-                // 8th slot: symmetric Edit Commands utility keycap
+                // 8th pad: symmetric Edit Host Actions utility keycap
                 EditCommandsPad(action: editCommands)
             }
         }
@@ -1038,9 +1038,9 @@ private struct SessionDeckCard: View {
     }
 }
 
-// MARK: - Command Macro Pad (C1–C7) & Utility Edit Keycap
+// MARK: - Host Action Pad (C1–C7) & Utility Edit Keycap
 
-private struct CommandMacroPad: View {
+private struct HostActionPad: View {
     @Environment(\.colorScheme) private var scheme
     let index: Int
     let hotkeyDisplay: String?

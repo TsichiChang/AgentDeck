@@ -101,7 +101,7 @@ public enum SettingsSearchIndex {
         SettingsSearchEntry(id: "made90-key-matrix", pane: .hardware, title: "MADE90 97 键矩阵状态灯（可选）", subtitle: "按需点亮已绑定的功能指示键并为其余按键铺设可配置的静默底色，默认关闭以保留原厂按键背光", keywords: ["made90", "97", "key", "matrix", "backlight", "background", "0xff60", "按键灯", "矩阵", "底色", "背光", "指示灯"]),
 
         // Automation
-        SettingsSearchEntry(id: "global-hotkeys", pane: .automation, title: "自由录制全局快捷键（兼容 F13–F20 单键）", subtitle: "录制 Attention Queue 下一待处理、速切浮窗、Anchor 与 T3 ⌘1–9 全局热键", keywords: ["hotkey", "shortcut", "global", "f13", "f14", "f15", "f16", "f17", "f18", "f19", "f20", "attention", "quick switcher", "快捷键", "热键", "录制", "待处理", "速切"]),
+        SettingsSearchEntry(id: "global-hotkeys", pane: .automation, title: "自由录制全局快捷键（兼容 F13–F20 单键）", subtitle: "录制 Attention Queue 下一待处理、速切浮窗、Anchor 与 T3 ⌘1–9 全局热键", keywords: ["hotkey", "shortcut", "global", "f13", "f14", "f15", "f16", "f17", "f18", "f19", "f20", "f21", "f22", "f23", "f24", "attention", "quick switcher", "快捷键", "热键", "录制", "待处理", "速切"]),
         SettingsSearchEntry(id: "quick-switcher", pane: .automation, title: "速切浮窗（Quick Switcher）快捷键", subtitle: "一键呼出键盘检索浮窗，回车静默秒跳任意活跃会话", keywords: ["quick", "switcher", "panel", "search", "jump", "速切", "浮窗", "检索", "跳转"]),
         SettingsSearchEntry(id: "t3-sidebar-hotkeys", pane: .automation, title: "T3 侧边栏 ⌘1–9 全局快切与预设 Host Action", subtitle: "启用 T3 集成时将全局快捷键转发至 T3 ⌘1–9 或预设指令", keywords: ["t3", "cmd", "1", "9", "sidebar", "host action", "侧边栏", "转发"]),
         SettingsSearchEntry(id: "notifications", pane: .automation, title: "系统隐私通知", subtitle: "任务完成、等待处理或失败时推送安全横幅", keywords: ["notification", "alert", "banner", "privacy", "通知", "提醒", "推送"]),

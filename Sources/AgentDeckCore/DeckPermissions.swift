@@ -50,10 +50,6 @@ public enum DeckPermissionKind: String, CaseIterable, Identifiable, Sendable {
         case .notifications: "系统设置 → 通知 → AgentDeck"
         }
     }
-
-    public var requiresRestartAfterGrant: Bool {
-        false
-    }
 }
 
 public enum DeckPermissionStatus: Equatable, Sendable {

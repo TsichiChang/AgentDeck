@@ -35,7 +35,6 @@ final class Ticket2SeamsTests: XCTestCase {
         XCTAssertEqual(loaded.value.favorites, ["sess-42"])
         XCTAssertEqual(loaded.value.menuBarStyle, .statusDot)
         XCTAssertFalse(loaded.value.openWindowOnLaunch)
-        XCTAssertEqual(loaded.value.refreshSeconds, 10)
         XCTAssertFalse(loaded.value.nativeAmbient)
 
         let updated = try store.apply(.nativeAmbient(true), to: loaded.value)
@@ -46,6 +45,7 @@ final class Ticket2SeamsTests: XCTestCase {
             JSONSerialization.jsonObject(with: rawSaved) as? [String: Any]
         )
         XCTAssertEqual(savedObject["nativeAmbient"] as? Bool, true)
+        XCTAssertNil(savedObject["refreshSeconds"], "Retired refreshSeconds key must be stripped on save")
         XCTAssertNil(savedObject["nativeKeyboard"], "Retired nativeKeyboard key must be stripped on save")
         XCTAssertNil(savedObject["nativeCommands"], "Retired nativeCommands key must be stripped on save")
     }
@@ -54,7 +54,6 @@ final class Ticket2SeamsTests: XCTestCase {
 
     func testPermissionsExposeOnlyAccessibilityAndNotifications() {
         XCTAssertEqual(DeckPermissionKind.allCases, [.accessibility, .notifications])
-        XCTAssertTrue(DeckPermissionKind.allCases.allSatisfy { !$0.requiresRestartAfterGrant })
         XCTAssertTrue(
             DeckPermissionKind.allCases.allSatisfy { $0.systemSettingsURL?.scheme == "x-apple.systempreferences" }
         )
@@ -246,7 +245,7 @@ final class Ticket2SeamsTests: XCTestCase {
                 maxFeatureReportSize: 0
             )
         ]
-        let doctorData = try AgentDeckDiagnostics.made90DoctorJSON(interfaces: interfaces)
+        let doctorData = try Made90HIDDiagnostics.diagnoseJSON(interfaces: interfaces)
         let report = try JSONDecoder().decode(Made90DiagnosticReport.self, from: doctorData)
         XCTAssertEqual(report.openedDevices, 0)
         XCTAssertEqual(report.candidateCount, 1)

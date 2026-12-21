@@ -17,7 +17,6 @@ public final class DeckStore: ObservableObject {
     @Published public private(set) var surfaceSnapshot: DeckSurfaceSnapshot = .empty
     public let dashboardSurface = DashboardSurfaceModel()
     public private(set) var keyIndicators: [Made90Key: DeckKeyIndicator] = [:]
-    public var keyIndicatorProvider: (([DeckSession], [DeckSession]) -> [Made90Key: DeckKeyIndicator])?
 
     public var filter: UUID? {
         get { board.filter }
@@ -41,7 +40,6 @@ public final class DeckStore: ObservableObject {
     }
     public var selectedID: String? { board.selectedID }
     public var sessions: [DeckSession] { board.sessions }
-    @Published public private(set) var isRefreshing = false
     @Published public private(set) var isMonitorConnected = false
     @Published private var commands = CommandGate()
     public var isSending: Bool { commands.isSending }
@@ -61,11 +59,11 @@ public final class DeckStore: ObservableObject {
     private let t3AvailabilityDetector: any T3AvailabilityDetecting
     private let persistence: PreferenceStore
     private var monitorTask: Task<Void, Never>?
+    private var monitorTaskGeneration: UInt64 = 0
+    private var monitoringRequested = false
     private var ambientHardwareCancellable: AnyCancellable?
     private var latestSnapshot: MonitorSnapshot?
     private var acknowledgedWatermarks: [String: SessionStateWatermark] = [:]
-    private var manualPersistentHostSessionIDs: Set<String> = []
-    private var manualExternalLinksBySessionID: [String: String] = [:]
     private var transitions = SessionTransitions()
     private var lastDesktopWarning: String?
     private var surfaces: [RegisteredDisplaySurface] = []
@@ -100,9 +98,6 @@ public final class DeckStore: ObservableObject {
         preferences = loaded.value
         message = loaded.warning
         board.setFavorites(preferences.favorites)
-        keyIndicatorProvider = { [weak self] sessions, attention in
-            self?.computeBoundKeyIndicators(sessions: sessions, attentionQueue: attention) ?? [:]
-        }
         surfaceSnapshot = buildSurfaceSnapshot(ambientHardwareActive: false)
         registerSurface(dashboardSurface)
 
@@ -157,27 +152,26 @@ public final class DeckStore: ObservableObject {
     ) -> [Made90Key: DeckKeyIndicator] {
         var indicators: [Made90Key: DeckKeyIndicator] = [:]
 
+        func mergeState(_ candidate: DeckState, for key: Made90Key) {
+            if case .state(let existing)? = indicators[key],
+               existing.priority <= candidate.priority {
+                return
+            }
+            indicators[key] = .state(candidate)
+        }
+
         for anchor in preferences.anchors {
             guard let physicalKey = anchor.resolvedMade90Key else { continue }
             let matches = Self.sortForAnchorPriority(
                 sessions.filter { !$0.isStale && anchor.matches($0) }
             )
             guard let top = matches.first else { continue }
-            let effectiveState: DeckState
-            switch top.state {
-            case .error:
-                effectiveState = top.hasUnseenError ? .error : .idle
-            case .finished:
-                effectiveState = top.hasUnseenFinished ? .finished : .idle
-            case .waitingInput, .working, .idle, .stale:
-                effectiveState = top.state
-            }
-            indicators[physicalKey] = .state(effectiveState)
+            mergeState(top.effectiveAttentionState, for: physicalKey)
         }
 
         if let attentionKey = preferences.hotkeyBindings.resolvedAttentionIndicatorKey,
            let topPending = attentionQueue.first {
-            indicators[attentionKey] = .state(topPending.state)
+            mergeState(topPending.effectiveAttentionState, for: attentionKey)
         }
 
         return indicators
@@ -186,7 +180,7 @@ public final class DeckStore: ObservableObject {
     private func buildSurfaceSnapshot(ambientHardwareActive: Bool? = nil) -> DeckSurfaceSnapshot {
         let currentSessions = board.sessions
         let currentAttention = attentionQueue
-        var effectiveIndicators = keyIndicatorProvider?(currentSessions, currentAttention) ?? [:]
+        var effectiveIndicators = computeBoundKeyIndicators(sessions: currentSessions, attentionQueue: currentAttention)
         for (key, indicator) in keyIndicators {
             effectiveIndicators[key] = indicator
         }
@@ -248,14 +242,26 @@ public final class DeckStore: ObservableObject {
     }
 
     public func refreshT3Availability() {
+        let previousEnabled = isT3Enabled
         let next = t3AvailabilityDetector.detect()
-        if t3Availability != next {
-            t3Availability = next
-            if let latestSnapshot {
-                ingestSnapshot(latestSnapshot)
+        guard t3Availability != next else { return }
+        t3Availability = next
+        let currentEnabled = isT3Enabled
+        if !currentEnabled {
+            if board.hostFilter == .t3 {
+                board.setHostFilter(nil)
+                dashboardSurface.selectedHostKind = nil
             }
-            publishBoardUpdate()
+            commands.cancel()
         }
+        if let latestSnapshot {
+            ingestSnapshot(latestSnapshot)
+        }
+        publishBoardUpdate()
+        if previousEnabled != currentEnabled || (currentEnabled && preferences.watchAllT3Projects) {
+            Task { await refreshDiscoveredProjects() }
+        }
+        preferencesChanged?()
     }
 
     private func publishBoardUpdate() {
@@ -297,19 +303,7 @@ public final class DeckStore: ObservableObject {
     /// Ordered Attention Queue (`waiting_input` > unseen `error` > unseen `finished`).
     public var attentionQueue: [DeckSession] {
         sessions
-            .filter { session in
-                guard !session.isStale else { return false }
-                switch session.state {
-                case .waitingInput:
-                    return true
-                case .error:
-                    return session.hasUnseenError
-                case .finished:
-                    return session.hasUnseenFinished
-                case .idle, .working, .stale:
-                    return false
-                }
-            }
+            .filter(\.requiresAttention)
             .sorted { lhs, rhs in
                 let lTier = Self.attentionTier(for: lhs)
                 let rTier = Self.attentionTier(for: rhs)
@@ -317,15 +311,16 @@ public final class DeckStore: ObservableObject {
                 if lTier == 0 && lhs.pendingBlockers.count != rhs.pendingBlockers.count {
                     return lhs.pendingBlockers.count > rhs.pendingBlockers.count
                 }
-                if lhs.updatedAt != rhs.updatedAt {
-                    return lhs.updatedAt > rhs.updatedAt
+                let cmp = DeckSession.compareUpdatedAtDescending(lhs, rhs)
+                if cmp != .orderedSame {
+                    return cmp == .orderedAscending
                 }
                 return lhs.id < rhs.id
             }
     }
 
     private static func attentionTier(for session: DeckSession) -> Int {
-        switch session.state {
+        switch session.effectiveAttentionState {
         case .waitingInput: 0
         case .error: 1
         case .finished: 2
@@ -333,22 +328,11 @@ public final class DeckStore: ObservableObject {
         }
     }
 
-    public var attentionSessions: [DeckSession] { attentionQueue }
-
-    public func setPersistentHostEntries(
-        sessionIDs: Set<String>,
-        externalLinks: [String: String] = [:]
-    ) {
-        guard manualPersistentHostSessionIDs != sessionIDs || manualExternalLinksBySessionID != externalLinks else { return }
-        manualPersistentHostSessionIDs = sessionIDs
-        manualExternalLinksBySessionID = externalLinks
-        if let latestSnapshot {
-            ingestSnapshot(latestSnapshot)
-        }
-    }
-
     public func startMonitoring() {
+        monitoringRequested = true
         guard monitorTask == nil else { return }
+        monitorTaskGeneration &+= 1
+        let generation = monitorTaskGeneration
         Task { await refreshDiscoveredProjects() }
         let stream = monitor.events()
         monitorTask = Task { [weak self] in
@@ -356,10 +340,23 @@ public final class DeckStore: ObservableObject {
                 guard !Task.isCancelled, let self else { break }
                 self.handleStreamEvent(event)
             }
+            guard let self, self.monitorTaskGeneration == generation else { return }
+            self.monitorTask = nil
         }
     }
 
+    public func restartMonitoring() {
+        stopMonitoring(synchronously: false)
+        if !errors.isEmpty {
+            errors = []
+            publishBoardUpdate()
+        }
+        startMonitoring()
+    }
+
     public func stopMonitoring(synchronously: Bool = false) {
+        monitoringRequested = false
+        monitorTaskGeneration &+= 1
         monitorTask?.cancel()
         monitorTask = nil
         if synchronously {
@@ -430,7 +427,7 @@ public final class DeckStore: ObservableObject {
         }
 
         let resolvedHosts = hostResolver.resolveHosts(for: snapshot, t3Enabled: isT3Enabled)
-        let effectivePersistentIDs = manualPersistentHostSessionIDs.union(resolvedHosts.persistentHostSessionIDs)
+        let effectivePersistentIDs = resolvedHosts.persistentHostSessionIDs
 
         let activeAggregates = MonitorSessionProjector.filterActiveAggregates(
             from: snapshot,
@@ -446,8 +443,6 @@ public final class DeckStore: ObservableObject {
             let resolvedHost = resolvedHosts.hostsBySessionID[aggregate.sessionId]
                 ?? .statusOnly(kind: .unknownTerminal)
             let link = resolvedHosts.externalLinksBySessionID[aggregate.sessionId]
-                ?? manualExternalLinksBySessionID[aggregate.sessionId]
-                ?? manualExternalLinksBySessionID[nativeID]
                 ?? resolvedHost.deepLink
             return DeckSession(
                 aggregate: aggregate,
@@ -539,7 +534,12 @@ public final class DeckStore: ObservableObject {
                 prepareSend(preferences.commands[index].prompt)
             }
         case .refresh:
-            Task { await refreshDiscoveredProjects() }
+            refreshT3Availability()
+            if !errors.isEmpty || (monitoringRequested && (!isMonitorConnected || monitorTask == nil)) {
+                restartMonitoring()
+            } else {
+                Task { await refreshDiscoveredProjects() }
+            }
         }
     }
 
@@ -691,8 +691,8 @@ public final class DeckStore: ObservableObject {
                     let targetThreadId: String?
                     let fallbackWorkspace: String
                     switch confirmed.target {
-                    case .existing(let threadID, _, let project):
-                        targetThreadId = receipt.threadId ?? threadID
+                    case .existing(let sessionID, _, let project):
+                        targetThreadId = receipt.threadId ?? sessionID
                         fallbackWorkspace = project.path
                     case .new(let project):
                         targetThreadId = receipt.threadId
@@ -723,14 +723,13 @@ public final class DeckStore: ObservableObject {
     }
 
     public static func anchorUrgencyTier(for session: DeckSession) -> Int {
-        guard !session.isStale else { return 5 }
-        switch session.state {
+        switch session.effectiveAttentionState {
         case .waitingInput:
             return 0
         case .error:
-            return session.hasUnseenError ? 1 : 4
+            return 1
         case .finished:
-            return session.hasUnseenFinished ? 2 : 4
+            return 2
         case .working:
             return 3
         case .idle:
@@ -751,8 +750,9 @@ public final class DeckStore: ObservableObject {
             if lhs.pendingBlockers.count != rhs.pendingBlockers.count {
                 return lhs.pendingBlockers.count > rhs.pendingBlockers.count
             }
-            if lhs.updatedAt != rhs.updatedAt {
-                return lhs.updatedAt > rhs.updatedAt
+            let cmp = DeckSession.compareUpdatedAtDescending(lhs, rhs)
+            if cmp != .orderedSame {
+                return cmp == .orderedAscending
             }
             return lhs.id < rhs.id
         }
@@ -793,10 +793,10 @@ public final class DeckStore: ObservableObject {
         }
     }
 
-    public func triggerT3SidebarShortcut(_ slot: Int) {
-        guard isT3Enabled, (1...9).contains(slot) else { return }
+    public func triggerT3SidebarShortcut(_ digit: Int) {
+        guard isT3Enabled, (1...9).contains(digit) else { return }
         Task {
-            if let warning = await desktop.activateAndSelectShortcut(slot) {
+            if let warning = await desktop.activateAndSelectShortcut(digit) {
                 lastDesktopWarning = warning
                 message = warning
             } else if let lastDesktopWarning, message == lastDesktopWarning {
@@ -812,6 +812,10 @@ public final class DeckStore: ObservableObject {
               let command = preferences.commands.first(where: { $0.id == id }) else {
             return false
         }
+        if intent != nil || isSending {
+            message = "请先完成或取消当前指令。"
+            return false
+        }
         let targetSession: DeckSession?
         if let current = selection, canSendHostAction(to: current) {
             targetSession = current
@@ -820,14 +824,18 @@ public final class DeckStore: ObservableObject {
                 ?? sessions.first(where: { canSendHostAction(to: $0) })
         }
         guard let targetSession else {
-            message = "当前没有可接收 T3 指令的活跃 T3 会话。"
+            message = "当前没有可接收 T3 预设动作的活跃 T3 会话。"
             return false
         }
         if selectedID != targetSession.id {
             selectSession(targetSession.id, acknowledge: false)
         }
+        let previousIntentID = intent?.id
         prepareSend(command.prompt)
-        return intent != nil
+        guard let activeIntent = intent, activeIntent.id != previousIntentID else {
+            return false
+        }
+        return true
     }
 
     /// Confirmation-free workspace opener for empty-workspace new-session launch (Ticket #5 & Ticket #6 Anchors).

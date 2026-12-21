@@ -208,8 +208,9 @@ public final class QuickSwitcherModel: ObservableObject, DisplaySurface {
             if lhs.session.host.supportsJump != rhs.session.host.supportsJump {
                 return lhs.session.host.supportsJump && !rhs.session.host.supportsJump
             }
-            if lhs.session.updatedAt != rhs.session.updatedAt {
-                return lhs.session.updatedAt > rhs.session.updatedAt
+            let cmp = DeckSession.compareUpdatedAtDescending(lhs.session, rhs.session)
+            if cmp != .orderedSame {
+                return cmp == .orderedAscending
             }
             return lhs.id < rhs.id
         }
@@ -858,13 +859,17 @@ struct QuickSwitcherView: View {
 // MARK: - Lightweight Floating Confirmation Panel for Background Global Hotkey Host Actions
 
 @MainActor
-final class CommandConfirmationPanelController: NSObject {
+public final class CommandConfirmationPanelController: NSObject {
     private let store: DeckStore
     private var panel: QuickSwitcherPanel?
     private var hostingController: NSHostingController<AnyView>?
     private var intentCancellable: AnyCancellable?
+    private var activeIntent: ActionIntent?
+    private var localKeyMonitor: Any?
+    private var globalMouseMonitor: Any?
+    private var localMouseMonitor: Any?
 
-    init(store: DeckStore) {
+    public init(store: DeckStore) {
         self.store = store
         super.init()
         intentCancellable = store.objectWillChange.sink { [weak self] _ in
@@ -875,23 +880,22 @@ final class CommandConfirmationPanelController: NSObject {
         }
     }
 
-    var isVisible: Bool {
+    public var isVisible: Bool {
         panel?.isVisible ?? false
     }
 
-    func present(intent: ActionIntent) {
+    public func present(intent: ActionIntent) {
         ensurePanel()
         guard let panel else { return }
+        activeIntent = intent
 
         let sheet = ConfirmationSheet(
             intent: intent,
             onCancel: { [weak self] in
-                self?.store.cancelIntent()
-                self?.close()
+                self?.cancelPending()
             },
             onConfirm: { [weak self] in
-                self?.store.confirm(intent)
-                self?.close()
+                self?.confirmAndSend()
             }
         )
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -921,9 +925,52 @@ final class CommandConfirmationPanelController: NSObject {
         }
         panel.orderFrontRegardless()
         panel.makeKey()
+        installMonitors()
     }
 
-    func close() {
+    public func cancelPending() {
+        activeIntent = nil
+        store.cancelIntent()
+        close()
+    }
+
+    public func confirmAndSend() {
+        guard let target = store.intent ?? activeIntent else {
+            close()
+            return
+        }
+        activeIntent = nil
+        store.confirm(target)
+        close()
+    }
+
+    @discardableResult
+    public func handleKeyEquivalent(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
+        let cleanMods = modifiers.intersection(.deviceIndependentFlagsMask)
+        if keyCode == 53 { // Escape
+            cancelPending()
+            return true
+        }
+        if (keyCode == 36 || keyCode == 76) && cleanMods.contains(.command) { // ⌘↩ / ⌘KeypadEnter
+            confirmAndSend()
+            return true
+        }
+        return false
+    }
+
+    @discardableResult
+    public func handleOutsideClick(atScreenPoint point: NSPoint, panelFrame: NSRect? = nil) -> Bool {
+        let targetFrame = panelFrame ?? panel?.frame
+        guard let targetFrame, !targetFrame.contains(point) else {
+            return false
+        }
+        cancelPending()
+        return true
+    }
+
+    public func close() {
+        removeMonitors()
+        activeIntent = nil
         guard let panel, panel.isVisible else { return }
         panel.orderOut(nil)
     }
@@ -935,6 +982,54 @@ final class CommandConfirmationPanelController: NSObject {
         created.contentViewController = controller
         self.hostingController = controller
         self.panel = created
+    }
+
+    private func installMonitors() {
+        removeMonitors()
+
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+            guard let self, self.isVisible, let panel = self.panel, event.window === panel else {
+                return event
+            }
+            if self.handleKeyEquivalent(keyCode: event.keyCode, modifiers: event.modifierFlags) {
+                return nil
+            }
+            return event
+        }
+
+        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isVisible else { return }
+                _ = self.handleOutsideClick(atScreenPoint: NSEvent.mouseLocation)
+            }
+        }
+
+        localMouseMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] event in
+            guard let self, self.isVisible, let panel = self.panel else { return event }
+            if event.window !== panel {
+                _ = self.handleOutsideClick(atScreenPoint: NSEvent.mouseLocation)
+            }
+            return event
+        }
+    }
+
+    private func removeMonitors() {
+        if let localKeyMonitor {
+            NSEvent.removeMonitor(localKeyMonitor)
+            self.localKeyMonitor = nil
+        }
+        if let globalMouseMonitor {
+            NSEvent.removeMonitor(globalMouseMonitor)
+            self.globalMouseMonitor = nil
+        }
+        if let localMouseMonitor {
+            NSEvent.removeMonitor(localMouseMonitor)
+            self.localMouseMonitor = nil
+        }
     }
 }
 

@@ -667,10 +667,10 @@ final class Ticket5SeamsTests: XCTestCase {
         XCTAssertTrue(SettingsSearchIndex.search("t3 宿主").contains { $0.id == "t3-host-integration" })
     }
 
-    // MARK: - Seam 5: Optional Host Action Convergence, Auto-Jump on Start/Send & Write-Entry Gating
+    // MARK: - Seam 5: Optional Host Action Convergence, Auto-Jump on Start/Send & Host-Action Gating
 
     @MainActor
-    func testHostActionConvergenceAutoJumpsOnConfirmedT3StartAndSendAndGatesWriteEntriesForNonT3OrDisabledT3() async throws {
+    func testHostActionConvergenceAutoJumpsOnConfirmedT3StartAndSendAndGatesHostActionsForNonT3OrDisabledT3() async throws {
         let sandbox = FileManager.default.temporaryDirectory
             .appendingPathComponent("agentdeck-t5-seam5-\(UUID().uuidString)", isDirectory: true)
         let userdataDir = sandbox.appendingPathComponent("userdata", isDirectory: true)
@@ -792,7 +792,7 @@ final class Ticket5SeamsTests: XCTestCase {
         XCTAssertTrue(invocationLog.contains("thread send --json t3-top-claude -|Review latest commit"))
         XCTAssertTrue(invocationLog.contains("thread start --json \(T3Client.normalizePath(alphaProject.path)) -|Implement new spec"))
 
-        // 5. Viewing a non-T3 session hides/blocks write actions (`canUseQuickCommandsOnSelection == false`, `prepareSend` rejected)
+        // 5. Viewing a non-T3 session hides/blocks Host Actions (`canUseQuickCommandsOnSelection == false`, `prepareSend` rejected)
         store.selectSession(tmuxSession.id)
         XCTAssertFalse(store.canUseQuickCommandsOnSelection)
         store.prepareSend("Must not send to tmux")

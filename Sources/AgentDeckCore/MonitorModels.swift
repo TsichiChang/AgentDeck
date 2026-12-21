@@ -355,6 +355,38 @@ public struct MonitorSessionAggregate: Codable, Equatable, Hashable, Sendable {
         instances.contains { $0.lifecycle == .alive }
     }
 
+    public var rootInstance: MonitorInstanceState? {
+        rootInstanceId.flatMap { rootID in
+            instances.first { $0.instanceId == rootID }
+        } ?? instances.first
+    }
+
+    public var preferredWorkspacePath: String? {
+        let root = rootInstance
+        let raw = root?.metadata.workspaceRoot?.nonEmptyTrimmed
+            ?? instances.lazy.compactMap { $0.metadata.workspaceRoot?.nonEmptyTrimmed }.first
+            ?? root?.metadata.cwd?.nonEmptyTrimmed
+            ?? instances.lazy.compactMap { $0.metadata.cwd?.nonEmptyTrimmed }.first
+        return raw.map(T3Paths.normalizePath)
+    }
+
+    public var activeProcessFingerprint: MonitorProcessFingerprint? {
+        let root = rootInstance
+        if let rootProc = root?.process, root?.lifecycle == .alive {
+            return rootProc
+        }
+        if let aliveProc = instances.lazy.filter({ $0.lifecycle == .alive }).compactMap(\.process).first {
+            return aliveProc
+        }
+        return root?.process
+    }
+
+    public var aliveBlockers: [MonitorPendingBlocker] {
+        instances
+            .filter { $0.lifecycle == .alive }
+            .flatMap(\.pendingBlockers)
+    }
+
     enum CodingKeys: String, CodingKey {
         case sessionId = "session_id"
         case harness
