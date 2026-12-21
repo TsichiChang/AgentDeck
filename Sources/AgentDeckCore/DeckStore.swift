@@ -2,45 +2,59 @@ import AppKit
 import Combine
 import Foundation
 
-@MainActor final class DeckStore: ObservableObject {
-    @Published private(set) var preferences: DeckPreferences
-    @Published private(set) var discoveredProjects: [DeckProject] = []
+@MainActor
+public final class DeckStore: ObservableObject {
+    @Published public private(set) var preferences: DeckPreferences
+    @Published public private(set) var discoveredProjects: [DeckProject] = []
     @Published private var board = SessionBoard()
-    var filter: UUID? { get { board.filter } set { board.setFilter(newValue); publishBoardUpdate() } }
-    var page: Int { board.page }
-    var selectedID: String? { board.selectedID }
-    var sessions: [DeckSession] { board.sessions }
-    @Published private(set) var isRefreshing = false
+    public var filter: UUID? {
+        get { board.filter }
+        set { board.setFilter(newValue); publishBoardUpdate() }
+    }
+    public var page: Int { board.page }
+    public var selectedID: String? { board.selectedID }
+    public var sessions: [DeckSession] { board.sessions }
+    @Published public private(set) var isRefreshing = false
+    @Published public private(set) var isMonitorConnected = false
     @Published private var commands = CommandGate()
-    var isSending: Bool { commands.isSending }
-    var intent: ActionIntent? { commands.intent }
-    @Published private(set) var errors: [String] = []
-    @Published private(set) var lastRefresh: Date?
-    @Published var message: String?
-    @Published var hotkeyMessage: String?
-    @Published var ambientMessage = "顶部氛围灯接入未启用。"
-    let ambientLive = AmbientLiveState()
+    public var isSending: Bool { commands.isSending }
+    public var intent: ActionIntent? { commands.intent }
+    @Published public private(set) var errors: [String] = []
+    @Published public private(set) var lastRefresh: Date?
+    @Published public var message: String?
+    @Published public var hotkeyMessage: String?
+    @Published public var ambientMessage = "顶部氛围灯接入未启用。"
+    public let ambientLive = AmbientLiveState()
+
+    private let monitor: any AgentMonitorStreaming
     private let client: any T3Serving
     private let desktop: any T3DesktopControlling
-    private let synchronizer: SessionSynchronizer
     private let persistence: PreferenceStore
-    private var polling: Task<Void, Never>?
-    private var refreshInFlight = false
-    private var refreshRequested = false
-    private var refreshForcePending = false
-    private var hasPublishedInitialBoard = false
+    private var monitorTask: Task<Void, Never>?
+    private var latestSnapshot: MonitorSnapshot?
+    private var acknowledgedWatermarks: [String: SessionStateWatermark] = [:]
+    private var persistentHostSessionIDs: Set<String> = []
+    private var externalLinksBySessionID: [String: String] = [:]
     private var transitions = SessionTransitions()
     private var lastDesktopWarning: String?
-    var isWindowVisible: () -> Bool = { true }
-    var didUpdate: (() -> Void)?
-    var didTransition: ((DeckSession) -> Void)?
-    var preferencesChanged: (() -> Void)?
-    var ambientPreviewRequested: ((AmbientPreviewRequest) -> Void)?
 
-    init(client: any T3Serving, persistence: PreferenceStore, defaultProject: String?,
-         desktop: any T3DesktopControlling = NoopT3DesktopController()) {
-        self.client = client; self.persistence = persistence; self.desktop = desktop
-        synchronizer = SessionSynchronizer(client: client)
+    public var isWindowVisible: () -> Bool = { true }
+    public var didUpdate: (() -> Void)?
+    public var didTransition: ((DeckSession) -> Void)?
+    public var preferencesChanged: (() -> Void)?
+    public var ambientPreviewRequested: ((AmbientPreviewRequest) -> Void)?
+
+    public init(
+        monitor: any AgentMonitorStreaming = NoopAgentMonitorStream(),
+        client: any T3Serving = NoopT3Client(),
+        persistence: PreferenceStore,
+        defaultProject: String?,
+        desktop: any T3DesktopControlling = NoopT3DesktopController()
+    ) {
+        self.monitor = monitor
+        self.client = client
+        self.persistence = persistence
+        self.desktop = desktop
         let loaded = persistence.load(defaultProject: defaultProject)
         preferences = loaded.value
         message = loaded.warning
@@ -51,155 +65,278 @@ import Foundation
     private func publishBoardUpdate() {
         didUpdate?()
     }
-    var allProjects: [DeckProject] {
+
+    public var allProjects: [DeckProject] {
         var result = preferences.projects
-        guard preferences.watchAllT3Projects else { return result }
         var seen = Set(result.map(\.path))
-        for project in discoveredProjects where seen.insert(project.path).inserted {
-            result.append(project)
+        if preferences.watchAllT3Projects {
+            for project in discoveredProjects where seen.insert(project.path).inserted {
+                result.append(project)
+            }
+        }
+        for session in sessions where seen.insert(session.project.path).inserted {
+            result.append(session.project)
         }
         return result
     }
-    var visible: [DeckSession] { board.visible }
-    var pageCount: Int { board.pageCount }
-    var slots: [DeckSession?] { board.slots }
-    var selection: DeckSession? { board.selection }
-    var selectedSlotNumber: Int? {
+
+    public var visible: [DeckSession] { board.visible }
+    public var pageCount: Int { board.pageCount }
+    public var slots: [DeckSession?] { board.slots }
+    public var selection: DeckSession? { board.selection }
+    public var selectedSlotNumber: Int? {
         board.selectedSlotIndex.map { $0 + 1 }
     }
-    var frame: DeckFrame {
+    public var frame: DeckFrame {
         let effectiveColors = preferences.lighting.effectiveKeyColors(overrides: preferences.colors)
         return board.frame(follow: preferences.followSlot, colors: effectiveColors)
     }
-    func previewAmbient(_ request: AmbientPreviewRequest) {
+    public func previewAmbient(_ request: AmbientPreviewRequest) {
         ambientPreviewRequested?(request)
     }
-    var pendingCount: Int { board.pendingCount }
-    var runningCount: Int { board.runningCount }
-    var errorCount: Int { board.errorCount }
-    var isAmbientHardwareActive: Bool {
+    public var pendingCount: Int { board.pendingCount }
+    public var runningCount: Int { board.runningCount }
+    public var finishedCount: Int { board.finishedCount }
+    public var errorCount: Int { board.errorCount }
+    public var isAmbientHardwareActive: Bool {
         preferences.nativeAmbient && ambientLive.snapshot.hardwareActive
     }
-    var attentionSessions: [DeckSession] {
-        sessions.filter { !$0.stale && ($0.hasUnseenError || $0.state == .waiting) }
+
+    /// Ordered Attention Queue (`waiting_input` > unseen `error` > unseen `finished`).
+    public var attentionQueue: [DeckSession] {
+        sessions
+            .filter { session in
+                guard !session.isStale else { return false }
+                switch session.state {
+                case .waitingInput:
+                    return true
+                case .error:
+                    return session.hasUnseenError
+                case .finished:
+                    return session.hasUnseenFinished
+                case .idle, .working, .stale:
+                    return false
+                }
+            }
             .sorted { lhs, rhs in
-                if lhs.hasUnseenError != rhs.hasUnseenError { return lhs.hasUnseenError }
-                let lPending = lhs.thread.pendingRequestCount ?? 0
-                let rPending = rhs.thread.pendingRequestCount ?? 0
-                if lPending != rPending { return lPending > rPending }
-                return (lhs.thread.updatedAt ?? "") > (rhs.thread.updatedAt ?? "")
+                let lTier = Self.attentionTier(for: lhs)
+                let rTier = Self.attentionTier(for: rhs)
+                if lTier != rTier { return lTier < rTier }
+                if lTier == 0 && lhs.pendingBlockers.count != rhs.pendingBlockers.count {
+                    return lhs.pendingBlockers.count > rhs.pendingBlockers.count
+                }
+                if lhs.updatedAt != rhs.updatedAt {
+                    return lhs.updatedAt > rhs.updatedAt
+                }
+                return lhs.id < rhs.id
             }
     }
 
-    func startPolling() {
-        guard polling == nil else { return }
-        launchPollingLoop(delayFirstTick: false)
+    private static func attentionTier(for session: DeckSession) -> Int {
+        switch session.state {
+        case .waitingInput: 0
+        case .error: 1
+        case .finished: 2
+        default: 3
+        }
     }
-    private func reschedulePolling() {
-        guard polling != nil else { return }
-        polling?.cancel()
-        launchPollingLoop(delayFirstTick: true)
+
+    public var attentionSessions: [DeckSession] { attentionQueue }
+
+    public func setPersistentHostEntries(
+        sessionIDs: Set<String>,
+        externalLinks: [String: String] = [:]
+    ) {
+        guard persistentHostSessionIDs != sessionIDs || externalLinksBySessionID != externalLinks else { return }
+        persistentHostSessionIDs = sessionIDs
+        externalLinksBySessionID = externalLinks
+        if let latestSnapshot {
+            ingestSnapshot(latestSnapshot)
+        }
     }
-    private func launchPollingLoop(delayFirstTick: Bool) {
-        polling = Task { [weak self] in
-            var waitFirst = delayFirstTick
-            while !Task.isCancelled {
-                guard let interval = self?.preferences.refreshSeconds else { return }
-                if waitFirst {
-                    waitFirst = false
-                    do { try await Task.sleep(for: .seconds(interval)) }
-                    catch { return }
-                    guard !Task.isCancelled else { return }
-                }
-                await self?.refresh(force: false)
-                guard let nextInterval = self?.preferences.refreshSeconds else { return }
-                do { try await Task.sleep(for: .seconds(nextInterval)) }
-                catch { return }
+
+    public func startMonitoring() {
+        guard monitorTask == nil else { return }
+        Task { await refreshDiscoveredProjects() }
+        let stream = monitor.events()
+        monitorTask = Task { [weak self] in
+            for await event in stream {
+                guard !Task.isCancelled, let self else { break }
+                self.handleStreamEvent(event)
             }
         }
     }
-    func stopPolling() { polling?.cancel(); polling = nil; refreshRequested = false; refreshForcePending = false }
-    func refresh(force: Bool = false) async {
-        guard !refreshInFlight else {
-            refreshRequested = true
-            if force { refreshForcePending = true }
-            return
-        }
-        refreshInFlight = true
-        var spinnerTask: Task<Void, Never>?
-        if force || lastRefresh == nil {
-            isRefreshing = true
+
+    public func stopMonitoring(synchronously: Bool = false) {
+        monitorTask?.cancel()
+        monitorTask = nil
+        if synchronously {
+            monitor.stopSynchronously(timeoutMilliseconds: 300)
         } else {
-            // Avoid UI spinner flicker and redundant view redraws on instant (<180ms) cache-hit polls.
-            spinnerTask = Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(180))
-                guard !Task.isCancelled, let self, self.refreshInFlight else { return }
-                self.isRefreshing = true
-            }
+            monitor.stop()
         }
-        var boardChanged = false
-        defer {
-            spinnerTask?.cancel()
-            refreshInFlight = false
-            if isRefreshing { isRefreshing = false }
-            if boardChanged || force || !hasPublishedInitialBoard {
-                hasPublishedInitialBoard = true
-                publishBoardUpdate()
-            }
-            let shouldRefresh = refreshRequested && !Task.isCancelled
-            let nextForce = refreshForcePending
-            refreshRequested = false
-            refreshForcePending = false
-            if shouldRefresh { Task { await refresh(force: nextForce) } }
-        }
-        await client.prepareRefresh(force: force)
-        guard !Task.isCancelled else { return }
+        isMonitorConnected = false
+    }
+
+    public func refreshDiscoveredProjects() async {
         if preferences.watchAllT3Projects {
             let found = await client.listProjects()
             guard !Task.isCancelled else { return }
-            if discoveredProjects != found { discoveredProjects = found }
+            if discoveredProjects != found {
+                discoveredProjects = found
+                if let latestSnapshot {
+                    ingestSnapshot(latestSnapshot)
+                }
+            }
         } else if !discoveredProjects.isEmpty {
             discoveredProjects = []
-        }
-        let projects = allProjects
-        do {
-            let result = try await synchronizer.refresh(projects: projects, previous: board, favorites: preferences.favorites, autoSort: preferences.liveSlotOrder)
-            guard !Task.isCancelled else { return }
-            // Preserve user selection/page changes made while the I/O was in flight.
-            let stillConfigured = Set(allProjects.map(\.id))
-            let next = result.sessions.filter { stillConfigured.contains($0.project.id) }
-            var nextBoard = board
-            nextBoard.replace(next, favorites: preferences.favorites, autoSort: preferences.liveSlotOrder)
-            if nextBoard != board {
-                board = nextBoard
-                boardChanged = true
+            if let latestSnapshot {
+                ingestSnapshot(latestSnapshot)
             }
-            var nextErrors = allProjects.compactMap { result.projectErrors[$0.id] }
-            if result.detailFailures > 0 { nextErrors.append("\(result.detailFailures) 个会话的请求详情暂未获取") }
-            if errors != nextErrors { errors = nextErrors }
-            if boardChanged || force || lastRefresh == nil || isWindowVisible() {
-                lastRefresh = Date()
-            }
-            for session in transitions.observe(board.sessions) { didTransition?(session) }
-        } catch is CancellationError { return }
-        catch {
-            let nextErrors = [error.localizedDescription]
-            if errors != nextErrors { errors = nextErrors }
         }
     }
-    func input(_ input: DeckInput) {
-        switch input {
-        case .slot(let index): board.selectSlot(index); publishBoardUpdate()
-        case .nextPage: board.movePage(1); publishBoardUpdate()
-        case .previousPage: board.movePage(-1); publishBoardUpdate()
-        case .command(let index): if preferences.commands.indices.contains(index) { prepareSend(preferences.commands[index].prompt) }
-        case .refresh: Task { await refresh(force: true) }
+
+    private func handleStreamEvent(_ event: AgentMonitorStreamEvent) {
+        switch event {
+        case .connected:
+            isMonitorConnected = true
+            if !errors.isEmpty { errors = [] }
+        case .snapshot(let snapshot):
+            isMonitorConnected = true
+            if !errors.isEmpty { errors = [] }
+            ingestSnapshot(snapshot)
+        case .disconnected(let reason):
+            isMonitorConnected = false
+            if let reason, !reason.isEmpty {
+                let next = [reason]
+                if errors != next { errors = next }
+            }
+            publishBoardUpdate()
         }
     }
-    func prioritize() { board.prioritize(favorites: preferences.favorites); publishBoardUpdate() }
-    func selectSession(_ id: String) { board.selectSession(id); publishBoardUpdate() }
+
+    public func ingestSnapshot(_ snapshot: MonitorSnapshot) {
+        let isFirstSnapshot = (latestSnapshot == nil)
+        latestSnapshot = snapshot
+
+        let snapshotIDs = Set(snapshot.sessions.map(\.sessionId))
+        if !acknowledgedWatermarks.isEmpty {
+            acknowledgedWatermarks = acknowledgedWatermarks.filter { snapshotIDs.contains($0.key) }
+        }
+
+        var configuredProjects = preferences.projects
+        if preferences.watchAllT3Projects {
+            var seenPaths = Set(configuredProjects.map(\.path))
+            for project in discoveredProjects where seenPaths.insert(project.path).inserted {
+                configuredProjects.append(project)
+            }
+        }
+
+        let activeAggregates = MonitorSessionProjector.filterActiveAggregates(
+            from: snapshot,
+            persistentHostSessionIDs: persistentHostSessionIDs
+        )
+        let projected: [DeckSession] = activeAggregates.map { aggregate in
+            let nativeID = MonitorSessionProjector.extractNativeSessionID(
+                from: aggregate.rootInstanceId ?? aggregate.sessionId,
+                harness: aggregate.harness
+            )
+            let isPersistent = persistentHostSessionIDs.contains(aggregate.sessionId)
+                || persistentHostSessionIDs.contains(nativeID)
+            let link = externalLinksBySessionID[aggregate.sessionId]
+                ?? externalLinksBySessionID[nativeID]
+            return DeckSession(
+                aggregate: aggregate,
+                projects: configuredProjects,
+                acknowledged: acknowledgedWatermarks[aggregate.sessionId],
+                hasPersistentHostEntry: isPersistent,
+                externalLink: link
+            )
+        }
+
+        var nextBoard = board
+        nextBoard.replace(projected, favorites: preferences.favorites, autoSort: preferences.liveSlotOrder)
+        let boardChanged = (nextBoard != board)
+        if boardChanged {
+            board = nextBoard
+        }
+        if boardChanged || isFirstSnapshot || isWindowVisible() {
+            lastRefresh = Date()
+        }
+        for transitioned in transitions.observe(board.sessions) {
+            didTransition?(transitioned)
+        }
+        if boardChanged || isFirstSnapshot {
+            publishBoardUpdate()
+        }
+    }
+
+    public func acknowledgeSession(_ id: String) {
+        guard let target = board.sessions.first(where: { $0.id == id }) else { return }
+        guard target.state == .error || target.state == .finished else { return }
+        acknowledgedWatermarks[id] = target.watermark
+        guard target.hasUnseenError || target.hasUnseenFinished else { return }
+        let updated = board.sessions.map { session -> DeckSession in
+            guard session.id == id else { return session }
+            var copy = session
+            copy.hasUnseenError = false
+            copy.hasUnseenFinished = false
+            return copy
+        }
+        var nextBoard = board
+        nextBoard.replace(updated, favorites: preferences.favorites, autoSort: preferences.liveSlotOrder)
+        if nextBoard != board {
+            board = nextBoard
+            publishBoardUpdate()
+        }
+    }
+
     @discardableResult
-    func selectNextSession(matching predicate: (DeckSession) -> Bool) -> DeckSession? {
+    public func activateNextAttentionSession() -> DeckSession? {
+        guard let next = attentionQueue.first else { return nil }
+        selectSession(next.id, acknowledge: true)
+        openSession(next)
+        return next
+    }
+
+    public func input(_ input: DeckInput) {
+        switch input {
+        case .slot(let index):
+            board.selectSlot(index)
+            if let selected = board.selection {
+                acknowledgeSession(selected.id)
+            }
+            publishBoardUpdate()
+        case .nextPage:
+            board.movePage(1)
+            publishBoardUpdate()
+        case .previousPage:
+            board.movePage(-1)
+            publishBoardUpdate()
+        case .command(let index):
+            if preferences.commands.indices.contains(index) {
+                prepareSend(preferences.commands[index].prompt)
+            }
+        case .refresh:
+            Task { await refreshDiscoveredProjects() }
+        }
+    }
+
+    public func prioritize() {
+        board.prioritize(favorites: preferences.favorites)
+        publishBoardUpdate()
+    }
+
+    public func selectSession(_ id: String, acknowledge: Bool = true) {
+        board.selectSession(id)
+        if acknowledge {
+            acknowledgeSession(id)
+        }
+        publishBoardUpdate()
+    }
+
+    @discardableResult
+    public func selectNextSession(matching predicate: (DeckSession) -> Bool) -> DeckSession? {
         let matches = sessions.filter(predicate)
         guard !matches.isEmpty else { return nil }
         let next: DeckSession
@@ -216,11 +353,13 @@ import Foundation
         publishBoardUpdate()
         return next
     }
-    func toggleFavorite(_ session: DeckSession) { edit(.toggleFavorite(session.id)) }
+
+    public func toggleFavorite(_ session: DeckSession) { edit(.toggleFavorite(session.id)) }
     @discardableResult
-    func addProject(_ path: String) -> Bool { edit(.addProject(path)) }
-    func removeProject(_ id: UUID) { edit(.removeProject(id)) }
-    func bindSlot(_ index: Int, to project: DeckProject?) {
+    public func addProject(_ path: String) -> Bool { edit(.addProject(path)) }
+    public func removeProject(_ id: UUID) { edit(.removeProject(id)) }
+
+    public func bindSlot(_ index: Int, to project: DeckProject?) {
         guard let project else { _ = edit(.bindSlotProject(index, nil)); return }
         if let existing = preferences.projects.first(where: { $0.path == project.path }) {
             _ = edit(.bindSlotProject(index, existing.id))
@@ -230,20 +369,25 @@ import Foundation
               let added = preferences.projects.first(where: { $0.path == project.path }) else { return }
         _ = edit(.bindSlotProject(index, added.id))
     }
+
     @discardableResult
-    func edit(_ edit: PreferenceEdit) -> Bool {
+    public func edit(_ edit: PreferenceEdit) -> Bool {
         let previous = preferences
         do { preferences = try persistence.apply(edit, to: previous) }
         catch { message = "配置未保存：\(error.localizedDescription)"; return false }
-        let activeIDs = Set(allProjects.map(\.id))
+        let activeIDs = Set(preferences.projects.map(\.id))
         let removed = Set(previous.projects.map(\.id)).subtracting(activeIDs)
-        for id in removed { board.removeProject(id); transitions.discardProject(id) }
+        for id in removed { board.removeProject(id) }
         if previous.favorites != preferences.favorites {
             board.setFavorites(preferences.favorites, autoSort: preferences.liveSlotOrder)
         }
         let nextSlots = preferences.indexedSlotProjects
         if board.slotProjects != nextSlots {
             board.setSlotProjects(nextSlots)
+        }
+        if previous.projects != preferences.projects || previous.liveSlotOrder != preferences.liveSlotOrder,
+           let latestSnapshot {
+            ingestSnapshot(latestSnapshot)
         }
         if !removed.isEmpty
             || previous.slotProjects != preferences.slotProjects
@@ -253,45 +397,47 @@ import Foundation
             || previous.colors != preferences.colors {
             publishBoardUpdate()
         }
-        if previous.refreshSeconds != preferences.refreshSeconds {
-            reschedulePolling()
-        }
-        if previous.projects != preferences.projects || previous.watchAllT3Projects != preferences.watchAllT3Projects || previous.liveSlotOrder != preferences.liveSlotOrder {
-            Task { await refresh() }
+        if previous.watchAllT3Projects != preferences.watchAllT3Projects {
+            Task { await refreshDiscoveredProjects() }
         }
         preferencesChanged?()
         return true
     }
-    func prepareSend(_ prompt: String) {
+
+    public func prepareSend(_ prompt: String) {
         do { try commands.prepareSend(selection: selection, prompt: prompt) }
         catch { message = error.localizedDescription }
     }
-    func prepareNew(project: DeckProject, prompt: String) {
+
+    public func prepareNew(project: DeckProject, prompt: String) {
         do { try commands.prepareNew(project: project, prompt: prompt, projects: allProjects) }
         catch { message = error.localizedDescription }
     }
-    func cancelIntent() { commands.cancel() }
-    func confirm(_ pending: ActionIntent) {
+
+    public func cancelIntent() { commands.cancel() }
+
+    public func confirm(_ pending: ActionIntent) {
         do {
             guard let confirmed = try commands.confirm(pending.id, sessions: sessions, projects: allProjects) else { return }
             Task {
                 defer { commands.finish(confirmed.id) }
-                do { try await client.perform(confirmed); message = "T3 已接受操作。若会话正在运行，消息可能进入下一轮。"; await refresh(force: true) }
-                catch { message = "操作未确认成功：\(error.localizedDescription)" }
+                do {
+                    try await client.perform(confirmed)
+                    message = "操作已发送。"
+                } catch {
+                    message = "操作未确认成功：\(error.localizedDescription)"
+                }
             }
         } catch { message = error.localizedDescription }
     }
-    /// Activates physical/direct slot A1–A6:
-    /// - Bound project: jump directly to that project's session in T3, or open
-    ///   that project in T3 to create a new session when none exist yet.
-    /// - Unbound slot: always bring T3 Code to the foreground and trigger T3's
-    ///   native Cmd+1..Cmd+6 shortcut so pressing 1..6 stays 100% consistent
-    ///   with Cmd+1..Cmd+6 regardless of slot occupancy, pagination, filters, or
-    ///   polling state.
-    func activateSlot(_ index: Int) {
+
+    public func activateSlot(_ index: Int) {
         guard (0..<SessionBoard.size).contains(index) else { return }
         guard let project = preferences.slotProject(at: index) else {
             board.selectSlot(index)
+            if let selected = board.selection {
+                acknowledgeSession(selected.id)
+            }
             publishBoardUpdate()
             Task {
                 if let warning = await desktop.activateAndSelectShortcut(index + 1) {
@@ -305,39 +451,22 @@ import Foundation
             return
         }
         if let existing = board.bestSession(forProject: project.id, favorites: preferences.favorites) {
-            board.selectSession(existing.id)
-            publishBoardUpdate()
-            Task { await openInT3(session: existing) }
+            selectSession(existing.id, acknowledge: true)
+            Task { await openInHost(session: existing) }
             return
         }
         Task {
             do {
-                let live = try await client.list(project: project)
-                    .filter(\.isDisplayable)
-                    .map { DeckSession(thread: $0, project: project) }
-                var probe = SessionBoard()
-                probe.replace(live, favorites: preferences.favorites)
-                if let existing = probe.bestSession(forProject: project.id, favorites: preferences.favorites) {
-                    await openInT3(session: existing)
-                } else {
-                    try await client.openProject(project)
-                    _ = await desktop.activateApp()
-                    message = "「\(project.name)」暂无会话，已在 T3 打开该项目准备新建会话。"
-                }
-                await refresh(force: true)
+                try await client.openProject(project)
+                _ = await desktop.activateApp()
+                message = "「\(project.name)」暂无活跃会话，已打开该项目准备新建会话。"
             } catch {
-                do {
-                    try await client.openProject(project)
-                    _ = await desktop.activateApp()
-                    message = "「\(project.name)」会话列表暂不可读，已直接在 T3 打开该项目。"
-                } catch {
-                    message = error.localizedDescription
-                }
+                message = error.localizedDescription
             }
         }
     }
 
-    private func openInT3(session: DeckSession) async {
+    private func openInHost(session: DeckSession) async {
         if await desktop.openThread(session) { return }
         do {
             try await client.openProject(session.project)
@@ -347,11 +476,12 @@ import Foundation
         }
     }
 
-    func openSession(_ session: DeckSession) {
-        Task { await openInT3(session: session) }
+    public func openSession(_ session: DeckSession) {
+        acknowledgeSession(session.id)
+        Task { await openInHost(session: session) }
     }
 
-    func openSelection() {
+    public func openSelection() {
         guard let session = selection else { return }
         openSession(session)
     }

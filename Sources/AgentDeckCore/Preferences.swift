@@ -267,7 +267,16 @@ public struct PreferenceStore {
         DeckFrame.normalizedHex(raw)
     }
     private static func normalizedColors(_ colors: [String: String]) -> [String: String] {
-        Dictionary(uniqueKeysWithValues: DeckState.allCases.compactMap { state in colors[state.rawValue].flatMap(validColor).map { (state.rawValue, $0) } })
+        var migrated: [String: String] = [:]
+        for (rawKey, rawColor) in colors {
+            guard let state = DeckState.migrateLegacyKey(rawKey),
+                  let valid = validColor(rawColor) else { continue }
+            // Canonical keys win over legacy aliases if both exist
+            if rawKey == state.rawValue || migrated[state.rawValue] == nil {
+                migrated[state.rawValue] = valid
+            }
+        }
+        return migrated
     }
     private static func freshCommands(_ commands: [DeckCommand]) -> [DeckCommand] {
         commands.map { DeckCommand(title: $0.title, prompt: $0.prompt) }

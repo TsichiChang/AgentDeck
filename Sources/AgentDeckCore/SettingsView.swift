@@ -51,7 +51,7 @@ struct CommandsView: View {
                 }
 
                 // Symmetric 4x2 Grid (C1–C7 + Quick Guide Card)
-                let canDraft = store.selection != nil && store.selection?.stale != true && !store.isSending
+                let canDraft = store.selection != nil && store.selection?.isStale != true && !store.isSending
                 LazyVGrid(columns: columns, spacing: 14) {
                     ForEach(Array(store.preferences.commands.enumerated()), id: \.element.id) { index, command in
                         CommandEditorCard(
@@ -279,6 +279,7 @@ struct SettingsWindowView: View {
     @ObservedObject var permissions: DeckPermissionsMonitor
     @ObservedObject var navigation: SettingsNavigationState
     @ObservedObject var loginManager: LaunchAtLoginManager
+    @ObservedObject var harnessOnboarding: HarnessOnboardingController
     @ObservedObject var visibility: DeckWindowVisibility
     @AppStorage("agentdeck.appearance") private var appearanceRaw = DeckAppearance.system.rawValue
     @FocusState private var searchFocused: Bool
@@ -288,6 +289,7 @@ struct SettingsWindowView: View {
     @State private var confirmResetTCC = false
     @State private var showManualProjectInput = false
     @State private var troubleshootingExpandedOverride: Bool? = nil
+    @State private var expandedPreviewPaths: Set<String> = []
 
     let openLighting: () -> Void
 
@@ -512,7 +514,7 @@ struct SettingsWindowView: View {
 
     private var sidebarNavigationGroups: some View {
         VStack(alignment: .leading, spacing: 14) {
-            sidebarGroup(title: "常规与工作区", panes: [.general, .workspaces, .hardware])
+            sidebarGroup(title: "常规与工作区", panes: [.general, .harnesses, .workspaces, .hardware])
             sidebarGroup(title: "自动化与系统", panes: [.automation, .profiles, .permissions])
         }
         .padding(.horizontal, 10)
@@ -593,6 +595,13 @@ struct SettingsWindowView: View {
     @ViewBuilder
     private func sidebarTrailingBadge(for pane: SettingsPane) -> some View {
         switch pane {
+        case .harnesses:
+            if let report = harnessOnboarding.report {
+                let installed = report.harnesses.filter { $0.status == .installed }.count
+                Text("\(installed)/\(report.harnesses.count)")
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(installed == report.harnesses.count ? DeckPalette.signalGreen : DeckPalette.textTertiary)
+            }
         case .workspaces:
             if store.allProjects.count > 0 {
                 Text("\(store.allProjects.count)")
@@ -784,6 +793,34 @@ struct SettingsWindowView: View {
     @ViewBuilder
     private var detailHeaderTrailing: some View {
         switch navigation.selectedPane {
+        case .harnesses:
+            HStack(spacing: 8) {
+                QuietStatusLabel(
+                    title: store.isMonitorConnected ? "观测服务运行中" : "观测服务待就绪",
+                    dotColor: store.isMonitorConnected ? DeckPalette.signalGreen : DeckPalette.signalAmber,
+                    textColor: store.isMonitorConnected ? DeckPalette.textSecondary : DeckPalette.signalAmber
+                )
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(DeckPalette.surfaceRecessed, in: Capsule())
+                .overlay(Capsule().strokeBorder(DeckPalette.border, lineWidth: 0.75))
+
+                Button {
+                    Task {
+                        await harnessOnboarding.refresh()
+                        navigation.showNotice("已刷新四端 Harness 接入状态")
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 10.5, weight: .medium))
+                        Text("重新检测")
+                    }
+                }
+                .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                .disabled(harnessOnboarding.isBusy)
+            }
+
         case .workspaces:
             Text("\(store.allProjects.count) 个监控中")
                 .font(.system(size: 11, weight: .medium, design: .monospaced))
@@ -836,6 +873,8 @@ struct SettingsWindowView: View {
         switch navigation.selectedPane {
         case .general:
             generalPane
+        case .harnesses:
+            harnessesPane
         case .workspaces:
             workspacesPane
         case .hardware:
@@ -1146,7 +1185,319 @@ struct SettingsWindowView: View {
         .buttonStyle(TactilePadStyle(scale: 0.98))
     }
 
-    // MARK: - Pane 2: Workspaces & Slot Binding
+    // MARK: - Pane 2: 4-Harness Health Check & One-Click Onboarding
+
+    private var harnessesPane: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            StudioSectionCard(
+                "四端 Harness 一体化观测接入",
+                subtitle: "内置 agent-monitor 统一采集 Claude Code、Codex、Antigravity (AGY) 与 Pi 规范六态；写入前支持预览变更并自动备份原文件。",
+                icon: "point.3.connected.trianglepath.dotted",
+                trailing: {
+                    HStack(spacing: 6) {
+                        Button("预览全部接入") {
+                            Task { await harnessOnboarding.previewSetup() }
+                        }
+                        .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                        .disabled(harnessOnboarding.isBusy)
+
+                        Button("一键接入四端") {
+                            Task {
+                                await harnessOnboarding.applySetup()
+                                if harnessOnboarding.errorMessage == nil {
+                                    navigation.showNotice("已完成四端 Harness 接入配置")
+                                }
+                            }
+                        }
+                        .buttonStyle(DeckProminentButtonStyle(compact: true))
+                        .disabled(harnessOnboarding.isBusy)
+                    }
+                }
+            ) {
+                VStack(alignment: .leading, spacing: 10) {
+                    if let error = harnessOnboarding.errorMessage {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.octagon.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(DeckPalette.signalRed)
+                            Text(error)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(DeckPalette.textPrimary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer()
+                        }
+                        .padding(10)
+                        .background(DeckPalette.surfaceRecessed, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    }
+
+                    if let backupDir = harnessOnboarding.lastBackupDirectory {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "archivebox.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(DeckPalette.signalGreen)
+                                .padding(.top, 1)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("已自动创建配置备份（\(harnessOnboarding.lastBackups.count) 个文件）")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(DeckPalette.textPrimary)
+                                Text(backupDir)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(DeckPalette.textSecondary)
+                                    .textSelection(.enabled)
+                            }
+                            Spacer(minLength: 6)
+                            Button("在访达中打开") {
+                                NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: backupDir)
+                            }
+                            .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                        }
+                        .padding(10)
+                        .background(DeckPalette.surfaceRecessed, in: RoundedRectangle(cornerRadius: 9.5, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 9.5, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.75))
+                    }
+
+                    if let preview = harnessOnboarding.activePreviewPlan {
+                        harnessPlanPreviewCard(preview)
+                    }
+
+                    if let report = harnessOnboarding.report {
+                        VStack(spacing: 9) {
+                            ForEach(report.harnesses) { item in
+                                harnessStatusRow(item)
+                            }
+                        }
+
+                        if report.harnesses.contains(where: \.hasManagedConfig) {
+                            HStack {
+                                Text("如需移除 AgentDeck 受管 Hook / 扩展并保留个人自定义项：")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(DeckPalette.textTertiary)
+                                Spacer()
+                                Button("预览全部卸载") {
+                                    Task { await harnessOnboarding.previewUninstall() }
+                                }
+                                .buttonStyle(DeckSecondaryButtonStyle(compact: true, destructive: true))
+                                .disabled(harnessOnboarding.isBusy)
+                            }
+                            .padding(.top, 2)
+                        }
+                    } else {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("正在检测本机 Claude / Codex / AGY / Pi 接入健康度…")
+                                .font(.system(size: 12))
+                                .foregroundStyle(DeckPalette.textSecondary)
+                        }
+                        .padding(.vertical, 12)
+                    }
+                }
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(highlightGlow(["harness-onboarding"]), lineWidth: 2)
+            )
+        }
+        .task {
+            if harnessOnboarding.report == nil {
+                await harnessOnboarding.refresh()
+            }
+        }
+    }
+
+    private func harnessStatusColor(_ status: HarnessHealthStatus) -> Color {
+        switch status {
+        case .installed: DeckPalette.signalGreen
+        case .notInstalled: DeckPalette.textTertiary
+        case .outdated, .partial: DeckPalette.signalAmber
+        case .conflict, .invalidConfig: DeckPalette.signalRed
+        }
+    }
+
+    private func harnessStatusRow(_ item: HarnessInspection) -> some View {
+        let color = harnessStatusColor(item.status)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 9) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 7) {
+                        Text(item.harness.displayName)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(DeckPalette.textPrimary)
+                        Text(item.harness.rawValue)
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundStyle(DeckPalette.textTertiary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(DeckPalette.surface, in: Capsule())
+                        QuietStatusLabel(
+                            title: item.status.title,
+                            dotColor: color,
+                            textColor: item.status == .notInstalled ? DeckPalette.textSecondary : color
+                        )
+                    }
+                    Text(item.executablePath.map { "CLI：\($0)" } ?? "未在当前 PATH 检测到 CLI（可提前写入接入配置）")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(DeckPalette.textTertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 6) {
+                    Button("预览") {
+                        Task { await harnessOnboarding.previewSetup(for: [item.harness]) }
+                    }
+                    .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                    .disabled(harnessOnboarding.isBusy)
+
+                    if item.status != .installed {
+                        Button(item.status == .outdated ? "更新接入" : "一键接入") {
+                            Task {
+                                await harnessOnboarding.applySetup(for: [item.harness])
+                                if harnessOnboarding.errorMessage == nil {
+                                    navigation.showNotice("已更新 \(item.harness.displayName) 接入配置")
+                                }
+                            }
+                        }
+                        .buttonStyle(DeckProminentButtonStyle(compact: true))
+                        .disabled(harnessOnboarding.isBusy || item.status == .invalidConfig)
+                    }
+
+                    if item.hasManagedConfig {
+                        Button("卸载") {
+                            Task {
+                                await harnessOnboarding.applyUninstall(for: [item.harness])
+                                if harnessOnboarding.errorMessage == nil {
+                                    navigation.showNotice("已卸载 \(item.harness.displayName) 受管配置")
+                                }
+                            }
+                        }
+                        .buttonStyle(DeckSecondaryButtonStyle(compact: true, destructive: true))
+                        .disabled(harnessOnboarding.isBusy)
+                    }
+                }
+            }
+
+            ForEach(item.files, id: \.path) { file in
+                HStack(spacing: 6) {
+                    Text(file.role)
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(DeckPalette.textSecondary)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 1.5)
+                        .background(DeckPalette.surface, in: RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+                    Text(file.path)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(DeckPalette.textTertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
+                    if let reason = file.reason {
+                        Text(reason)
+                            .font(.system(size: 10))
+                            .foregroundStyle(DeckPalette.signalRed)
+                            .lineLimit(1)
+                    }
+                }
+            }
+
+            ForEach(item.manualGuidance, id: \.self) { guidance in
+                Text(guidance)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(DeckPalette.signalAmber)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(11)
+        .background(DeckPalette.surfaceRecessed.opacity(0.65), in: RoundedRectangle(cornerRadius: 10.5, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10.5, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.8))
+    }
+
+    private func harnessPlanPreviewCard(_ plan: HarnessOperationPlan) -> some View {
+        let isUninstall = (plan.operation == "uninstall")
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Image(systemName: "doc.text.magnifyingglass")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(DeckPalette.accent)
+                Text(isUninstall ? "卸载变更预览（尚未写入磁盘）" : "接入变更预览（尚未写入磁盘）")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(DeckPalette.textPrimary)
+                Spacer()
+                Button("取消") { harnessOnboarding.dismissPreview() }
+                    .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                Button(isUninstall ? "确认卸载" : "确认写入") {
+                    Task {
+                        await harnessOnboarding.confirmActivePreview()
+                        if harnessOnboarding.errorMessage == nil {
+                            navigation.showNotice(isUninstall ? "已按预览卸载受管配置" : "已按预览写入接入配置")
+                        }
+                    }
+                }
+                .buttonStyle(DeckProminentButtonStyle(compact: true))
+                .disabled(!plan.hasChanges || harnessOnboarding.isBusy)
+            }
+
+            if plan.needsBackup {
+                Text("写入前自动备份至：\(plan.backupDir)")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(DeckPalette.textSecondary)
+                    .textSelection(.enabled)
+            }
+
+            ForEach(plan.files) { file in
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Text(file.action.title)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(file.action == .noop ? DeckPalette.textTertiary : DeckPalette.accent)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(DeckPalette.surface, in: Capsule())
+                        Text(file.path)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(DeckPalette.textPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer()
+                        if let summary = file.summary ?? file.reason {
+                            Text(summary)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(DeckPalette.textSecondary)
+                        }
+                        if file.content != nil {
+                            Button(expandedPreviewPaths.contains(file.id) ? "收起内容" : "查看内容") {
+                                if expandedPreviewPaths.contains(file.id) {
+                                    expandedPreviewPaths.remove(file.id)
+                                } else {
+                                    expandedPreviewPaths.insert(file.id)
+                                }
+                            }
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(DeckPalette.accent)
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    if let content = file.content, expandedPreviewPaths.contains(file.id) {
+                        ScrollView(.horizontal, showsIndicators: true) {
+                            Text(content)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(DeckPalette.textSecondary)
+                                .textSelection(.enabled)
+                                .padding(8)
+                        }
+                        .frame(maxHeight: 160)
+                        .background(DeckPalette.inputWell, in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(DeckPalette.surfaceElevated, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(DeckPalette.accent.opacity(0.45), lineWidth: 1))
+    }
+
+    // MARK: - Pane 3: Workspaces & Slot Binding
 
     private var workspacesPane: some View {
         let shouldShowManualEntry = !store.preferences.watchAllT3Projects
@@ -1395,7 +1746,7 @@ struct SettingsWindowView: View {
                     Circle()
                         .fill(Color(deckHex: lightHex))
                         .frame(width: 5, height: 5)
-                    Text(occupant.thread.title)
+                    Text(occupant.title)
                         .font(.system(size: 10))
                         .foregroundStyle(DeckPalette.textTertiary)
                         .lineLimit(1)
@@ -1497,49 +1848,26 @@ struct SettingsWindowView: View {
     private var automationPane: some View {
         VStack(alignment: .leading, spacing: 14) {
             StudioSectionCard(
-                "后台同步",
-                icon: "arrow.triangle.2.circlepath.circle.fill"
+                "实时观测流",
+                icon: "waveform.path.ecg"
             ) {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("轮询间隔")
+                        Text("内置 agent-monitor 推送驱动")
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(DeckPalette.textPrimary)
-                        Text("空闲时采用本地变更缓存，低 CPU 占用")
+                        Text("通过本机 Unix Socket 实时接收 Hook / 扩展事件并自动守护存量扫描，无需后台轮询间隔配置。")
                             .font(.system(size: 11.5))
                             .foregroundStyle(DeckPalette.textSecondary)
                     }
                     Spacer()
-                    HStack(spacing: 3) {
-                        ForEach(DeckPreferences.refreshIntervals, id: \.self) { interval in
-                            let active = store.preferences.refreshSeconds == interval
-                            Button {
-                                if store.edit(.refreshInterval(interval)) {
-                                    navigation.showNotice("轮询间隔已更新为 \(Int(interval)) 秒")
-                                }
-                            } label: {
-                                Text("\(Int(interval))s")
-                                    .font(.system(size: 11.5, weight: active ? .semibold : .medium, design: .monospaced))
-                                    .foregroundStyle(active ? DeckPalette.textPrimary : DeckPalette.textSecondary)
-                                    .frame(width: 44, height: 26)
-                                    .background(
-                                        active ? DeckPalette.surfaceElevated : Color.clear,
-                                        in: RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                                    )
-                                    .shadow(color: active ? Color.black.opacity(scheme == .dark ? 0.25 : 0.08) : .clear, radius: 1.5, x: 0, y: 0.5)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(3)
-                    .background(DeckPalette.surfaceRecessed, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.75))
+                    QuietStatusLabel(
+                        title: store.isMonitorConnected ? "已连接" : "重连中",
+                        dotColor: store.isMonitorConnected ? DeckPalette.signalGreen : DeckPalette.signalAmber,
+                        textColor: store.isMonitorConnected ? DeckPalette.signalGreen : DeckPalette.signalAmber
+                    )
                 }
             }
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(highlightGlow(["refresh-interval"]), lineWidth: 2)
-            )
 
             StudioSectionCard(
                 "全局快捷键",
@@ -1690,7 +2018,7 @@ struct SettingsWindowView: View {
                             let isCurrentMatch = profile.matches(store.preferences)
                             HStack(spacing: 10) {
                                 HStack(spacing: 4) {
-                                    ForEach([AmbientStateKey.error, .waiting, .running, .idle], id: \.self) { k in
+                                    ForEach([AmbientStateKey.error, .waitingInput, .working, .finished, .idle], id: \.self) { k in
                                         StatusLEDOrb(hex: cfg.rule(for: k).color, size: 6.5, active: true, pulse: false)
                                             .frame(width: 9, height: 9)
                                     }

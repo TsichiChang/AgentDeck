@@ -4,6 +4,7 @@ import SwiftUI
 
 public enum SettingsPane: String, CaseIterable, Identifiable, Hashable, Sendable {
     case general
+    case harnesses
     case workspaces
     case hardware
     case automation
@@ -15,9 +16,10 @@ public enum SettingsPane: String, CaseIterable, Identifiable, Hashable, Sendable
     public var title: String {
         switch self {
         case .general: "通用与菜单栏"
+        case .harnesses: "Harness 接入"
         case .workspaces: "项目与槽位"
         case .hardware: "实体硬件"
-        case .automation: "同步与快捷键"
+        case .automation: "快捷键与通知"
         case .profiles: "配置档"
         case .permissions: "权限与安全"
         }
@@ -26,9 +28,10 @@ public enum SettingsPane: String, CaseIterable, Identifiable, Hashable, Sendable
     public var subtitle: String {
         switch self {
         case .general: "外观、菜单栏样式与启动方式"
+        case .harnesses: "Claude / Codex / AGY / Pi 健康度与一键配置"
         case .workspaces: "监控工程与 A1–A6 槽位绑定"
         case .hardware: "MADE90 顶部 201 颗氛围光幕"
-        case .automation: "同步节奏、快捷键与系统通知"
+        case .automation: "全局快捷键与系统隐私通知"
         case .profiles: "保存与切换场景方案"
         case .permissions: "按需授予 macOS 系统权限"
         }
@@ -37,6 +40,7 @@ public enum SettingsPane: String, CaseIterable, Identifiable, Hashable, Sendable
     public var icon: String {
         switch self {
         case .general: "gearshape.fill"
+        case .harnesses: "point.3.connected.trianglepath.dotted"
         case .workspaces: "folder.fill"
         case .hardware: "keyboard.fill"
         case .automation: "bolt.fill"
@@ -83,6 +87,9 @@ public enum SettingsSearchIndex {
         SettingsSearchEntry(id: "launch-window", pane: .general, title: "启动时打开主控制台", subtitle: "关闭后仅静默驻留于顶部菜单栏", keywords: ["startup", "launch", "window", "silent", "静默", "启动", "窗口"]),
         SettingsSearchEntry(id: "login-item", pane: .general, title: "登录时自动启动", subtitle: "开机登录后自动在后台运行 AgentDeck", keywords: ["login", "autostart", "boot", "smappservice", "开机", "自启", "登录"]),
 
+        // Harnesses (4-Harness Integration Health & Onboarding)
+        SettingsSearchEntry(id: "harness-onboarding", pane: .harnesses, title: "四端 Harness 接入与健康检查", subtitle: "Claude Code、Codex、Antigravity (AGY) 与 Pi 接入状态、变更预览、自动备份与一键配置", keywords: ["harness", "claude", "codex", "agy", "antigravity", "pi", "hook", "extension", "setup", "uninstall", "backup", "agent-monitor", "接入", "健康", "备份", "卸载", "预览"]),
+
         // Workspaces
         SettingsSearchEntry(id: "watch-all-t3", pane: .workspaces, title: "监听全局 T3 工程", subtitle: "自动发现本机全部已注册 T3 项目", keywords: ["t3", "project", "auto", "discover", "workspace", "自动发现", "项目", "目录"]),
         SettingsSearchEntry(id: "manual-projects", pane: .workspaces, title: "手动项目目录", subtitle: "添加或移除额外监控的本地项目路径", keywords: ["folder", "path", "add", "remove", "文件夹", "路径", "添加"]),
@@ -93,7 +100,6 @@ public enum SettingsSearchIndex {
         SettingsSearchEntry(id: "made90-ambient", pane: .hardware, title: "顶部 201 颗氛围灯控制（0xFF60）", subtitle: "接管顶部光学光幕并按 Agent 状态动态渲染", keywords: ["made90", "201", "led", "ambient", "0xff60", "light", "rgb", "氛围灯", "光幕", "灯光"]),
 
         // Automation
-        SettingsSearchEntry(id: "refresh-interval", pane: .automation, title: "T3 轮询刷新间隔", subtitle: "选择 3s / 5s / 10s / 30s 后台同步节奏", keywords: ["poll", "refresh", "interval", "sync", "刷新", "轮询", "频率", "间隔"]),
         SettingsSearchEntry(id: "global-hotkeys", pane: .automation, title: "全局快捷键（⌃⌥⌘）", subtitle: "系统级槽位切换、命令草稿、翻页与刷新热键", keywords: ["hotkey", "shortcut", "global", "ctrl", "option", "command", "快捷键", "热键"]),
         SettingsSearchEntry(id: "notifications", pane: .automation, title: "系统隐私通知", subtitle: "任务完成、等待处理或失败时推送安全横幅", keywords: ["notification", "alert", "banner", "privacy", "通知", "提醒", "推送"]),
 
@@ -201,6 +207,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let permissions: DeckPermissionsMonitor
     private let navigation = SettingsNavigationState()
     private let loginManager = LaunchAtLoginManager()
+    private let harnessOnboarding = HarnessOnboardingController()
     private let visibility = DeckWindowVisibility(isVisible: false)
     private let onOpenLighting: () -> Void
     private var window: NSWindow?
@@ -229,6 +236,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         ensureWindow()
         permissions.refresh()
         loginManager.refresh()
+        Task { await harnessOnboarding.refresh() }
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
         syncVisibility()
@@ -246,6 +254,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             permissions: permissions,
             navigation: navigation,
             loginManager: loginManager,
+            harnessOnboarding: harnessOnboarding,
             visibility: visibility,
             openLighting: { [weak self] in self?.onOpenLighting() }
         )

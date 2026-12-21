@@ -792,38 +792,47 @@ struct DeckSessionSignal {
     let hasActiveSignal: Bool
 
     init(session: DeckSession, mutedTextColor: Color = DeckPalette.textSecondary) {
-        if session.stale {
+        switch session.state {
+        case .stale:
             dotColor = DeckPalette.textTertiary
             textColor = DeckPalette.textTertiary
-            compactLabel = "已断开"
-            detailLabel = "数据已过期"
+            compactLabel = session.state.title
+            detailLabel = "观测信号丢失"
             hasActiveSignal = false
-            return
-        }
-        let isFailed = session.hasUnseenError || session.state == .error
-        if isFailed {
+        case .error:
             dotColor = DeckPalette.signalRed
-            textColor = DeckPalette.signalRed
-            compactLabel = session.hasUnseenError ? "失败" : session.state.title
-            detailLabel = session.state.title
-            hasActiveSignal = true
-            return
-        }
-        switch session.state {
-        case .waiting:
+            textColor = session.hasUnseenError ? DeckPalette.signalRed : mutedTextColor
+            compactLabel = session.hasUnseenError ? "异常" : "异常（已读）"
+            detailLabel = session.summary ?? session.state.title
+            hasActiveSignal = session.hasUnseenError
+        case .waitingInput:
             dotColor = DeckPalette.signalAmber
             textColor = DeckPalette.signalAmber
-            let pending = session.thread.pendingRequestCount ?? 0
-            compactLabel = pending > 0 ? "待审批 \(pending)" : session.state.title
-            detailLabel = pending > 0 ? "等待处理 · \(pending)" : session.state.title
+            let pending = session.pendingBlockers.count
+            compactLabel = pending > 0 ? "待处理 \(pending)" : session.state.title
+            detailLabel = pending > 0 ? "等待输入 · \(pending)" : session.state.title
             hasActiveSignal = true
-        case .running:
+        case .working:
             dotColor = DeckPalette.signalBlue
             textColor = DeckPalette.textPrimary
             compactLabel = session.state.title
             detailLabel = session.state.title
             hasActiveSignal = true
-        case .done, .idle, .unknown, .empty, .error:
+        case .finished:
+            if session.hasUnseenFinished {
+                dotColor = DeckPalette.signalGreen
+                textColor = DeckPalette.signalGreen
+                compactLabel = "待验收"
+                detailLabel = "回合完成 · 待验收"
+                hasActiveSignal = true
+            } else {
+                dotColor = DeckPalette.textTertiary.opacity(0.55)
+                textColor = mutedTextColor
+                compactLabel = session.state.title
+                detailLabel = session.state.title
+                hasActiveSignal = false
+            }
+        case .idle:
             dotColor = DeckPalette.textTertiary.opacity(0.55)
             textColor = mutedTextColor
             compactLabel = session.state.title
