@@ -1,14 +1,14 @@
 import AppKit
 import SwiftUI
 
-enum PopoverFilter: String, CaseIterable, Identifiable, Sendable {
+public enum PopoverFilter: String, CaseIterable, Identifiable, Sendable {
     case all
     case attention
     case running
 
-    var id: String { rawValue }
+    public var id: String { rawValue }
 
-    var title: String {
+    public var title: String {
         switch self {
         case .all: "全部"
         case .attention: "待处理"
@@ -16,7 +16,7 @@ enum PopoverFilter: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    var next: PopoverFilter {
+    public var next: PopoverFilter {
         switch self {
         case .all: .attention
         case .attention: .running
@@ -26,26 +26,29 @@ enum PopoverFilter: String, CaseIterable, Identifiable, Sendable {
 }
 
 @MainActor
-final class PopoverInteractionModel: ObservableObject {
-    @Published var filter: PopoverFilter = .all
-    @Published var selectedProjectID: UUID? = nil
-    @Published var focusedSessionID: String? = nil
-    @Published var quickCommandSessionID: String? = nil
-    @Published var quickPromptText: String = ""
-    @Published var isPinned: Bool = false
+public final class PopoverInteractionModel: ObservableObject {
+    @Published public var filter: PopoverFilter = .all
+    @Published public var selectedProjectID: UUID? = nil
+    @Published public var selectedHostKind: DeckHostKind? = nil
+    @Published public var focusedSessionID: String? = nil
+    @Published public var quickCommandSessionID: String? = nil
+    @Published public var quickPromptText: String = ""
+    @Published public var isPinned: Bool = false
 
-    func resetTransientOnClose() {
+    public init() {}
+
+    public func resetTransientOnClose() {
         quickCommandSessionID = nil
         quickPromptText = ""
         focusedSessionID = nil
     }
 
-    func toggleFilter(_ target: PopoverFilter) {
+    public func toggleFilter(_ target: PopoverFilter) {
         filter = (filter == target) ? .all : target
         quickCommandSessionID = nil
     }
 
-    func toggleQuickCommands(for sessionID: String) {
+    public func toggleQuickCommands(for sessionID: String) {
         if quickCommandSessionID == sessionID {
             quickCommandSessionID = nil
             quickPromptText = ""
@@ -57,29 +60,38 @@ final class PopoverInteractionModel: ObservableObject {
     }
 
     /// Returns `true` if Escape cleared an inner state; `false` if the popover should dismiss.
-    func handleEscape() -> Bool {
+    public func handleEscape() -> Bool {
         if quickCommandSessionID != nil {
             quickCommandSessionID = nil
             quickPromptText = ""
             return true
         }
-        if filter != .all || selectedProjectID != nil {
+        if filter != .all || selectedProjectID != nil || selectedHostKind != nil {
             filter = .all
             selectedProjectID = nil
+            selectedHostKind = nil
             return true
         }
         return false
     }
 
-    func effectiveProjectID(in store: DeckStore) -> UUID? {
+    public func effectiveProjectID(in store: DeckStore) -> UUID? {
         guard let selectedProjectID else { return nil }
         return store.allProjects.contains(where: { $0.id == selectedProjectID }) ? selectedProjectID : nil
     }
 
-    func partitionSessions(in store: DeckStore) -> (attention: [DeckSession], secondary: [DeckSession]) {
+    public func effectiveHostKind(in store: DeckStore) -> DeckHostKind? {
+        guard let selectedHostKind else { return nil }
+        return store.activeHostKinds.contains(selectedHostKind) ? selectedHostKind : selectedHostKind
+    }
+
+    public func partitionSessions(in store: DeckStore) -> (attention: [DeckSession], secondary: [DeckSession]) {
         let activeProjectID = effectiveProjectID(in: store)
+        let activeHost = selectedHostKind
         func matches(_ session: DeckSession) -> Bool {
-            activeProjectID == nil || session.project.id == activeProjectID
+            let projectOK = (activeProjectID == nil || session.project.id == activeProjectID)
+            let hostOK = (activeHost == nil || session.host.kind == activeHost)
+            return projectOK && hostOK
         }
         let attention: [DeckSession] = filter == .running ? [] : store.attentionSessions.filter(matches)
         let secondary: [DeckSession]
@@ -90,17 +102,20 @@ final class PopoverInteractionModel: ObservableObject {
             secondary = store.sessions.filter { $0.state == .working && matches($0) }
         case .all:
             let attentionIDs = Set(attention.map(\.id))
-            secondary = store.slots.compactMap { $0 }.filter { !attentionIDs.contains($0.id) && matches($0) }
+            let sourcePool: [DeckSession] = (activeHost != nil || activeProjectID != nil)
+                ? store.sessions
+                : store.slots.compactMap { $0 }
+            secondary = sourcePool.filter { !attentionIDs.contains($0.id) && matches($0) }
         }
         return (attention, secondary)
     }
 
-    func visibleSessions(in store: DeckStore) -> [DeckSession] {
+    public func visibleSessions(in store: DeckStore) -> [DeckSession] {
         let parts = partitionSessions(in: store)
         return parts.attention + parts.secondary
     }
 
-    func moveFocus(by delta: Int, store: DeckStore) {
+    public func moveFocus(by delta: Int, store: DeckStore) {
         let list = visibleSessions(in: store)
         guard !list.isEmpty else {
             focusedSessionID = nil
@@ -115,7 +130,7 @@ final class PopoverInteractionModel: ObservableObject {
         focusedSessionID = list[nextIndex].id
     }
 
-    func focusedSession(in store: DeckStore) -> DeckSession? {
+    public func focusedSession(in store: DeckStore) -> DeckSession? {
         let list = visibleSessions(in: store)
         if let id = focusedSessionID, let found = list.first(where: { $0.id == id }) {
             return found
@@ -202,7 +217,11 @@ struct MenuBarPopoverView: View {
     }
 
     private var showToolbarRow: Bool {
-        showFilterSegments || store.allProjects.count > 1 || store.pageCount > 1
+        showFilterSegments
+            || store.activeHostKinds.count > 1
+            || interaction.selectedHostKind != nil
+            || store.allProjects.count > 1
+            || store.pageCount > 1
     }
 
     private var showAmbientStrip: Bool {
@@ -425,6 +444,50 @@ struct MenuBarPopoverView: View {
 
             Spacer(minLength: 4)
 
+            if store.activeHostKinds.count > 1 || interaction.selectedHostKind != nil {
+                Menu {
+                    Button {
+                        interaction.selectedHostKind = nil
+                    } label: {
+                        HStack {
+                            Text("全部宿主")
+                            if interaction.selectedHostKind == nil { Image(systemName: "checkmark") }
+                        }
+                    }
+                    Divider()
+                    ForEach(store.activeHostKinds) { hostKind in
+                        Button {
+                            interaction.selectedHostKind = hostKind
+                        } label: {
+                            HStack {
+                                Text(hostKind.displayName)
+                                if interaction.selectedHostKind == hostKind { Image(systemName: "checkmark") }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Text(interaction.selectedHostKind?.shortLabel ?? "全部宿主")
+                            .font(.system(size: 10.5, weight: interaction.selectedHostKind != nil ? .semibold : .medium))
+                            .foregroundStyle(interaction.selectedHostKind != nil ? DeckPalette.textPrimary : DeckPalette.textSecondary)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 7.5, weight: .semibold))
+                            .foregroundStyle(DeckPalette.textTertiary)
+                    }
+                    .padding(.horizontal, 7.5)
+                    .padding(.vertical, 4.5)
+                    .background(
+                        interaction.selectedHostKind != nil ? liftedThumbFill : neutralTrackFill,
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    )
+                }
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+                .menuIndicator(.hidden)
+                .fixedSize()
+            }
+
             if store.allProjects.count > 1 {
                 Menu {
                     Button {
@@ -608,6 +671,7 @@ struct MenuBarPopoverView: View {
         let showContextualBar = interaction.focusedSessionID != nil
             || interaction.filter != .all
             || activeProjectID != nil
+            || interaction.selectedHostKind != nil
 
         return VStack(spacing: 0) {
             if store.sessions.isEmpty && emptyBound.isEmpty {
@@ -672,17 +736,21 @@ struct MenuBarPopoverView: View {
                     popoverDivider
                         .opacity(0.6)
                     HStack(spacing: 10) {
-                        if interaction.focusedSessionID != nil {
-                            Text("↩ 打开 T3 · ⌘K 指令 · Esc 返回")
+                        if let focused = interaction.focusedSession(in: store), interaction.focusedSessionID != nil {
+                            let hint = store.canSendHostAction(to: focused)
+                                ? "↩ 打开宿主 · ⌘K 指令 · Esc 返回"
+                                : "↩ 打开宿主 · Esc 返回"
+                            Text(hint)
                                 .font(.system(size: 10))
                                 .foregroundStyle(DeckPalette.textTertiary)
                         }
                         Spacer()
-                        if interaction.filter != .all || activeProjectID != nil {
+                        if interaction.filter != .all || activeProjectID != nil || interaction.selectedHostKind != nil {
                             Button("重置筛选") {
                                 withAnimation(.easeInOut(duration: 0.14)) {
                                     interaction.filter = .all
                                     interaction.selectedProjectID = nil
+                                    interaction.selectedHostKind = nil
                                 }
                             }
                             .font(.system(size: 10, weight: .semibold))
@@ -699,7 +767,8 @@ struct MenuBarPopoverView: View {
 
     private func sessionItemWithDrawer(session: DeckSession, slotNumber slotNum: Int?, emphasized: Bool) -> some View {
         let isFocused = interaction.focusedSessionID == session.id
-        let isExpanded = interaction.quickCommandSessionID == session.id
+        let canSend = store.canSendHostAction(to: session)
+        let isExpanded = canSend && interaction.quickCommandSessionID == session.id
         let isPinnedFav = store.preferences.favorites.contains(session.id)
 
         return VStack(spacing: 0) {
@@ -710,16 +779,16 @@ struct MenuBarPopoverView: View {
                 focused: isFocused,
                 drawerOpen: isExpanded,
                 isFavorite: isPinnedFav,
+                canSendCommand: canSend,
                 onOpenT3: {
                     interaction.focusedSessionID = session.id
-                    if let slotNum, store.page == 0, !session.hasUnseenError, !session.hasUnseenFinished, session.state != .waitingInput {
-                        store.activateSlot(slotNum - 1)
-                    } else {
-                        store.openSession(session)
+                    store.openSession(session)
+                    if session.host.supportsJump {
+                        onDismissIfUnpinned()
                     }
-                    onDismissIfUnpinned()
                 },
                 onToggleQuickCommands: {
+                    guard canSend else { return }
                     withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
                         interaction.toggleQuickCommands(for: session.id)
                     }
@@ -771,6 +840,7 @@ struct MenuBarPopoverView: View {
                 withAnimation(.easeInOut(duration: 0.14)) {
                     interaction.filter = .all
                     interaction.selectedProjectID = nil
+                    interaction.selectedHostKind = nil
                 }
             }
             .buttonStyle(DeckSecondaryButtonStyle(compact: true))
@@ -785,11 +855,11 @@ struct MenuBarPopoverView: View {
                 .font(.system(size: 18, weight: .medium))
                 .foregroundStyle(DeckPalette.textTertiary)
 
-            Text("暂无活跃 T3 会话")
+            Text("暂无活跃 Agent 会话")
                 .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(DeckPalette.textPrimary)
 
-            Text("打开 T3 Code 或在设置中添加监控目录。")
+            Text("启动任意已接入的 Agent 会话后自动呈现。")
                 .font(.system(size: 11))
                 .foregroundStyle(DeckPalette.textSecondary)
 
@@ -1099,6 +1169,7 @@ private struct PopoverSessionRow: View {
     let focused: Bool
     let drawerOpen: Bool
     let isFavorite: Bool
+    let canSendCommand: Bool
     let onOpenT3: () -> Void
     let onToggleQuickCommands: () -> Void
     let onInspect: () -> Void
@@ -1120,7 +1191,7 @@ private struct PopoverSessionRow: View {
     }
 
     private var showQuickCommandTrigger: Bool {
-        hovered || focused || drawerOpen
+        canSendCommand && (hovered || focused || drawerOpen)
     }
 
     private var signalDotColor: Color { signal.dotColor }
@@ -1129,7 +1200,7 @@ private struct PopoverSessionRow: View {
 
     private var subtitleLine: String {
         let rel = DeckTimeFormatter.shortRelative(session.updatedAt)
-        var parts: [String] = [session.harness.shortLabel, session.project.name]
+        var parts: [String] = [session.harness.shortLabel, session.host.shortLabel, session.project.name]
         if let rel {
             parts.append(rel)
         }
@@ -1200,7 +1271,11 @@ private struct PopoverSessionRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("\(session.title)（\(session.harness.shortLabel) · \(session.project.name)）")
+            .help(
+                session.host.supportsJump
+                    ? "\(session.title)（\(session.harness.shortLabel) · \(session.host.displayName) · \(session.project.name)）"
+                    : "\(session.title)（\(session.host.displayName)：\(DeckHost.statusOnlyHint)）"
+            )
 
             // Progressive quick-command trigger: hidden at rest to avoid repetitive stacked boxes
             if showQuickCommandTrigger {
@@ -1252,8 +1327,14 @@ private struct PopoverSessionRow: View {
         )
         .onHover { hovered = $0 }
         .contextMenu {
-            Button("在 T3 Code 中打开", action: onOpenT3)
-            Button("发送快捷指令…", action: onToggleQuickCommands)
+            if session.host.supportsJump {
+                Button("在 \(session.host.displayName) 中打开", action: onOpenT3)
+            } else {
+                Button("仅状态展示（\(session.host.displayName)）", action: {}).disabled(true)
+            }
+            if canSendCommand {
+                Button("发送快捷指令…", action: onToggleQuickCommands)
+            }
             Button("在主控制台查看", action: onInspect)
             Divider()
             Button(isFavorite ? "取消固定收藏" : "固定到收藏", action: onToggleFavorite)

@@ -51,7 +51,7 @@ struct CommandsView: View {
                 }
 
                 // Symmetric 4x2 Grid (C1–C7 + Quick Guide Card)
-                let canDraft = store.selection != nil && store.selection?.isStale != true && !store.isSending
+                let canDraft = store.canUseQuickCommandsOnSelection && !store.isSending
                 LazyVGrid(columns: columns, spacing: 14) {
                     ForEach(Array(store.preferences.commands.enumerated()), id: \.element.id) { index, command in
                         CommandEditorCard(
@@ -1296,12 +1296,84 @@ struct SettingsWindowView: View {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(highlightGlow(["harness-onboarding"]), lineWidth: 2)
             )
+
+            t3HostIntegrationCard
         }
         .task {
             if harnessOnboarding.report == nil {
                 await harnessOnboarding.refresh()
             }
         }
+    }
+
+    private var t3HostIntegrationCard: some View {
+        let detected = store.t3Availability
+        let isAuto = (store.preferences.t3IntegrationEnabled == nil)
+
+        return StudioSectionCard(
+            "T3 Code 宿主集成",
+            subtitle: "只读匹配 T3 本地映射表以启用 t3code:// 线程深链跳转与可选 Host Action；绝不用 T3 状态覆盖 agent-monitor 规范六态。",
+            icon: "macwindow.badge.plus",
+            trailing: {
+                HStack(spacing: 6) {
+                    if !isAuto {
+                        Button("恢复自动探测") {
+                            if store.edit(.t3IntegrationEnabled(nil)) {
+                                navigation.showNotice("已恢复 T3 自动探测模式")
+                            }
+                        }
+                        .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                    }
+                    Button("重新探测") {
+                        store.refreshT3Availability()
+                        navigation.showNotice(store.t3Availability.isAvailable ? "已探测到本机 T3 Code" : "未探测到本机 T3 Code")
+                    }
+                    .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                }
+            }
+        ) {
+            VStack(alignment: .leading, spacing: 11) {
+                StudioToggleRow(
+                    title: "启用 T3 Code 宿主集成",
+                    subtitle: isAuto
+                        ? (detected.isAvailable ? "自动探测已启用：非 T3 原生会话与 T3 会话同屏展示" : "本机未检测到 T3，已自动停用写入口（可手动开启）")
+                        : (store.isT3Enabled ? "已手动开启 T3 宿主跳转与 Host Action" : "已手动关闭 T3 集成，所有写入口自动隐藏"),
+                    isOn: Binding(
+                        get: { store.isT3Enabled },
+                        set: { value in
+                            if store.edit(.t3IntegrationEnabled(value)) {
+                                navigation.showNotice(value ? "已开启 T3 Code 宿主集成" : "已关闭 T3 Code 宿主集成")
+                            }
+                        }
+                    )
+                )
+
+                StudioDivider()
+
+                HStack(spacing: 12) {
+                    QuietStatusLabel(
+                        title: detected.hasCLI ? "t3 CLI 就绪" : "未发现 t3 CLI",
+                        dotColor: detected.hasCLI ? DeckPalette.signalGreen : DeckPalette.textTertiary,
+                        textColor: DeckPalette.textSecondary
+                    )
+                    QuietStatusLabel(
+                        title: detected.hasAppBundle ? "T3 应用已安装" : "未发现 T3 应用",
+                        dotColor: detected.hasAppBundle ? DeckPalette.signalGreen : DeckPalette.textTertiary,
+                        textColor: DeckPalette.textSecondary
+                    )
+                    QuietStatusLabel(
+                        title: detected.hasUserdata ? "本地映射表可读" : "无本地映射表",
+                        dotColor: detected.hasUserdata ? DeckPalette.signalGreen : DeckPalette.textTertiary,
+                        textColor: DeckPalette.textSecondary
+                    )
+                    Spacer()
+                }
+            }
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(highlightGlow(["t3-host-integration"]), lineWidth: 2)
+        )
     }
 
     private func harnessStatusColor(_ status: HarnessHealthStatus) -> Color {

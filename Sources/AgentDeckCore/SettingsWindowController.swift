@@ -87,8 +87,9 @@ public enum SettingsSearchIndex {
         SettingsSearchEntry(id: "launch-window", pane: .general, title: "启动时打开主控制台", subtitle: "关闭后仅静默驻留于顶部菜单栏", keywords: ["startup", "launch", "window", "silent", "静默", "启动", "窗口"]),
         SettingsSearchEntry(id: "login-item", pane: .general, title: "登录时自动启动", subtitle: "开机登录后自动在后台运行 AgentDeck", keywords: ["login", "autostart", "boot", "smappservice", "开机", "自启", "登录"]),
 
-        // Harnesses (4-Harness Integration Health & Onboarding)
+        // Harnesses (4-Harness Integration Health & Onboarding + T3 Host Integration)
         SettingsSearchEntry(id: "harness-onboarding", pane: .harnesses, title: "四端 Harness 接入与健康检查", subtitle: "Claude Code、Codex、Antigravity (AGY) 与 Pi 接入状态、变更预览、自动备份与一键配置", keywords: ["harness", "claude", "codex", "agy", "antigravity", "pi", "hook", "extension", "setup", "uninstall", "backup", "agent-monitor", "接入", "健康", "备份", "卸载", "预览"]),
+        SettingsSearchEntry(id: "t3-host-integration", pane: .harnesses, title: "T3 Code 宿主集成与自动探测", subtitle: "自动探测本机 T3 CLI / 应用与只读身份关联，支持手动开关 T3 宿主跳转与 Host Action", keywords: ["t3", "t3code", "host", "deep link", "sqlite", "action", "宿主", "集成", "开关", "自动探测"]),
 
         // Workspaces
         SettingsSearchEntry(id: "watch-all-t3", pane: .workspaces, title: "监听全局 T3 工程", subtitle: "自动发现本机全部已注册 T3 项目", keywords: ["t3", "project", "auto", "discover", "workspace", "自动发现", "项目", "目录"]),

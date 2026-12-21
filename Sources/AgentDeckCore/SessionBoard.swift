@@ -6,6 +6,7 @@ public struct SessionBoard: Equatable, Sendable {
     public static let followSelected = -2
     public private(set) var sessions: [DeckSession] = []
     public private(set) var filter: UUID?
+    public private(set) var hostFilter: DeckHostKind?
     public private(set) var page = 0
     public private(set) var selectedID: String?
     public private(set) var slotProjects: [Int: UUID] = [:]
@@ -26,6 +27,7 @@ public struct SessionBoard: Equatable, Sendable {
     public static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.sessions == rhs.sessions
             && lhs.filter == rhs.filter
+            && lhs.hostFilter == rhs.hostFilter
             && lhs.page == rhs.page
             && lhs.selectedID == rhs.selectedID
             && lhs.slotProjects == rhs.slotProjects
@@ -73,6 +75,12 @@ public struct SessionBoard: Equatable, Sendable {
 
     public mutating func setFilter(_ project: UUID?) {
         filter = project
+        page = 0
+        rebuildVisibleAndSlots()
+    }
+
+    public mutating func setHostFilter(_ host: DeckHostKind?) {
+        hostFilter = host
         page = 0
         rebuildVisibleAndSlots()
     }
@@ -176,10 +184,14 @@ public struct SessionBoard: Equatable, Sendable {
     }
 
     private mutating func rebuildVisibleAndSlots() {
-        if let filter {
-            visible = sessions.filter { $0.project.id == filter }
-        } else {
+        if filter == nil && hostFilter == nil {
             visible = sessions
+        } else {
+            visible = sessions.filter { session in
+                let projectOK = (filter == nil || session.project.id == filter)
+                let hostOK = (hostFilter == nil || session.host.kind == hostFilter)
+                return projectOK && hostOK
+            }
         }
         pageCount = max(1, (visible.count + Self.size - 1) / Self.size)
         rebuildPageAndSlots()

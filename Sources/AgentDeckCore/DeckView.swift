@@ -33,6 +33,10 @@ public enum DeckTab: Int, CaseIterable, Identifiable, Sendable {
         case .lighting: "sparkles"
         }
     }
+
+    public static func availableTabs(t3Enabled: Bool) -> [DeckTab] {
+        t3Enabled ? [.dashboard, .commands, .lighting] : [.dashboard, .lighting]
+    }
 }
 
 struct DeckView: View {
@@ -117,13 +121,23 @@ struct DeckView: View {
             ConfirmationSheet(intent: intent, onCancel: { store.cancelIntent() }, onConfirm: { store.confirm(intent) })
                 .preferredColorScheme(appearance.colorScheme)
         }
+        .onChange(of: store.isT3Enabled) { _, enabled in
+            if !enabled {
+                ui.newMode = false
+                if ui.tab == DeckTab.commands.rawValue {
+                    ui.tab = DeckTab.dashboard.rawValue
+                }
+            }
+        }
     }
 
     // MARK: - Active Tab Content
 
     @ViewBuilder
     private var activeTabContent: some View {
-        switch DeckTab(rawValue: ui.tab) ?? .dashboard {
+        let requested = DeckTab(rawValue: ui.tab) ?? .dashboard
+        let effective = (!store.isT3Enabled && requested == .commands) ? .dashboard : requested
+        switch effective {
         case .dashboard:
             DashboardView(
                 store: store,
@@ -174,7 +188,7 @@ struct DeckView: View {
 
     private var tabPillBar: some View {
         HStack(spacing: 3) {
-            ForEach(DeckTab.allCases) { tab in
+            ForEach(store.availableTabs) { tab in
                 let active = ui.tab == tab.rawValue
                 let hovered = hoveredTab == tab
                 Button {
