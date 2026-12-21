@@ -5,7 +5,7 @@ import Foundation
 
 /// Abstracts macOS desktop interaction with the T3 Code app so tests stay pure
 /// and never launch external applications or synthesize keyboard events.
-protocol T3DesktopControlling: Sendable {
+public protocol T3DesktopControlling: Sendable {
     /// Show T3 Code and press Cmd+1...Cmd+6. Returns nil on success or a user-facing message.
     @MainActor func activateAndSelectShortcut(_ slotNumber: Int) async -> String?
     /// Open a specific thread link in T3 Code Desktop (or fallback URL handler).
@@ -14,10 +14,11 @@ protocol T3DesktopControlling: Sendable {
     @MainActor func activateApp() async -> Bool
 }
 
-struct NoopT3DesktopController: T3DesktopControlling {
-    @MainActor func activateAndSelectShortcut(_ slotNumber: Int) async -> String? { nil }
-    @MainActor func openThread(_ session: DeckSession) async -> Bool { false }
-    @MainActor func activateApp() async -> Bool { false }
+public struct NoopT3DesktopController: T3DesktopControlling {
+    public init() {}
+    @MainActor public func activateAndSelectShortcut(_ slotNumber: Int) async -> String? { nil }
+    @MainActor public func openThread(_ session: DeckSession) async -> Bool { false }
+    @MainActor public func activateApp() async -> Bool { false }
 }
 
 @MainActor final class MacT3DesktopController: T3DesktopControlling {
@@ -134,7 +135,7 @@ struct NoopT3DesktopController: T3DesktopControlling {
     }
 
     func openThread(_ session: DeckSession) async -> Bool {
-        guard let raw = session.thread.link, let url = URL(string: raw),
+        guard let raw = session.externalLink, let url = URL(string: raw),
               (url.scheme == "https" && url.host == "app.t3.codes") || url.scheme == "t3code" else {
             return false
         }

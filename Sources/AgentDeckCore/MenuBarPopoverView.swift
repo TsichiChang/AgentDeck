@@ -87,7 +87,7 @@ final class PopoverInteractionModel: ObservableObject {
         case .attention:
             secondary = []
         case .running:
-            secondary = store.sessions.filter { !$0.stale && $0.state == .running && matches($0) }
+            secondary = store.sessions.filter { $0.state == .working && matches($0) }
         case .all:
             let attentionIDs = Set(attention.map(\.id))
             secondary = store.slots.compactMap { $0 }.filter { !attentionIDs.contains($0.id) && matches($0) }
@@ -700,7 +700,7 @@ struct MenuBarPopoverView: View {
     private func sessionItemWithDrawer(session: DeckSession, slotNumber slotNum: Int?, emphasized: Bool) -> some View {
         let isFocused = interaction.focusedSessionID == session.id
         let isExpanded = interaction.quickCommandSessionID == session.id
-        let isPinnedFav = store.preferences.favorites.contains(session.id) || session.thread.pinned == true
+        let isPinnedFav = store.preferences.favorites.contains(session.id)
 
         return VStack(spacing: 0) {
             PopoverSessionRow(
@@ -712,7 +712,7 @@ struct MenuBarPopoverView: View {
                 isFavorite: isPinnedFav,
                 onOpenT3: {
                     interaction.focusedSessionID = session.id
-                    if let slotNum, store.page == 0, !session.hasUnseenError, session.state != .waiting {
+                    if let slotNum, store.page == 0, !session.hasUnseenError, !session.hasUnseenFinished, session.state != .waitingInput {
                         store.activateSlot(slotNum - 1)
                     } else {
                         store.openSession(session)
@@ -733,7 +733,7 @@ struct MenuBarPopoverView: View {
                     session: session,
                     commands: store.preferences.commands,
                     promptText: $interaction.quickPromptText,
-                    disabled: session.stale || store.isSending,
+                    disabled: session.isStale || store.isSending,
                     onSelectCommand: { prompt in
                         interaction.quickCommandSessionID = nil
                         interaction.quickPromptText = ""
@@ -1112,7 +1112,7 @@ private struct PopoverSessionRow: View {
     }
 
     private var isActiveOrUrgent: Bool {
-        emphasized || signal.hasActiveSignal || session.stale
+        emphasized || signal.hasActiveSignal || session.isStale
     }
 
     private var isCompactQuietRow: Bool {
@@ -1127,10 +1127,9 @@ private struct PopoverSessionRow: View {
     private var statusText: String { signal.compactLabel }
     private var statusTextColor: Color { signal.textColor }
 
-    /// Clean non-redundant second-line metadata: project + relative time (stale status noted only if disconnected).
     private var subtitleLine: String {
-        let rel = DeckTimeFormatter.shortRelative(session.thread.updatedAt)
-        var parts: [String] = [session.project.name]
+        let rel = DeckTimeFormatter.shortRelative(session.updatedAt)
+        var parts: [String] = [session.harness.shortLabel, session.project.name]
         if let rel {
             parts.append(rel)
         }
@@ -1146,7 +1145,7 @@ private struct PopoverSessionRow: View {
                     if isCompactQuietRow {
                         // Ultra-clean 1-line layout for quiet done/idle sessions
                         HStack(spacing: 4) {
-                            Text(session.thread.title)
+                            Text(session.title)
                                 .font(.system(size: 12, weight: .regular))
                                 .foregroundStyle(DeckPalette.textPrimary.opacity(0.92))
                                 .lineLimit(1)
@@ -1161,12 +1160,12 @@ private struct PopoverSessionRow: View {
 
                         if !showQuickCommandTrigger {
                             HStack(spacing: 3.5) {
-                                if session.state == .done {
+                                if session.state == .finished {
                                     Image(systemName: "checkmark")
                                         .font(.system(size: 8.5, weight: .semibold))
                                         .foregroundStyle(DeckPalette.textTertiary)
                                 }
-                                Text(DeckTimeFormatter.shortRelative(session.thread.updatedAt) ?? session.state.title)
+                                Text(DeckTimeFormatter.shortRelative(session.updatedAt) ?? session.state.title)
                                     .font(.system(size: 10, design: .monospaced))
                                     .foregroundStyle(DeckPalette.textTertiary)
                             }
@@ -1176,7 +1175,7 @@ private struct PopoverSessionRow: View {
                         // Rich 2-line layout for urgent, running, or focused sessions
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 4) {
-                                Text(session.thread.title)
+                                Text(session.title)
                                     .font(.system(size: 12, weight: emphasized ? .semibold : .medium))
                                     .foregroundStyle(DeckPalette.textPrimary)
                                     .lineLimit(1)
@@ -1201,7 +1200,7 @@ private struct PopoverSessionRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("\(session.thread.title)（\(session.project.name)）· 点击或按 ↩ 在 T3 Code 中打开")
+            .help("\(session.title)（\(session.harness.shortLabel) · \(session.project.name)）")
 
             // Progressive quick-command trigger: hidden at rest to avoid repetitive stacked boxes
             if showQuickCommandTrigger {
@@ -1260,7 +1259,7 @@ private struct PopoverSessionRow: View {
             Button(isFavorite ? "取消固定收藏" : "固定到收藏", action: onToggleFavorite)
             Button("拷贝会话标题") {
                 NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(session.thread.title, forType: .string)
+                NSPasteboard.general.setString(session.title, forType: .string)
             }
         }
     }

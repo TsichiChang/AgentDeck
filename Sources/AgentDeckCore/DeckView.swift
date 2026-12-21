@@ -271,9 +271,9 @@ struct DeckView: View {
                         label: "待处理",
                         dotColor: DeckPalette.signalAmber,
                         count: store.pendingCount,
-                        tooltip: "\(store.pendingCount) 个等待处理会话（点击定位）"
+                        tooltip: "\(store.pendingCount) 个等待输入会话（点击定位）"
                     ) {
-                        if store.selectNextSession(matching: { !$0.stale && $0.state == .waiting }) != nil {
+                        if store.selectNextSession(matching: { $0.state == .waitingInput }) != nil {
                             ui.newMode = false
                             withAnimation(.easeInOut(duration: 0.14)) { ui.tab = DeckTab.dashboard.rawValue }
                         }
@@ -286,7 +286,7 @@ struct DeckView: View {
                         count: store.runningCount,
                         tooltip: "\(store.runningCount) 个运行中会话（点击定位）"
                     ) {
-                        if store.selectNextSession(matching: { !$0.stale && $0.state == .running }) != nil {
+                        if store.selectNextSession(matching: { $0.state == .working }) != nil {
                             ui.newMode = false
                             withAnimation(.easeInOut(duration: 0.14)) { ui.tab = DeckTab.dashboard.rawValue }
                         }
@@ -327,7 +327,7 @@ struct DeckView: View {
             }
             .buttonStyle(TactilePadStyle(scale: 0.94))
             .disabled(store.isRefreshing)
-            .help("立即刷新 T3 会话 (⌘R)")
+            .help("刷新工作区目录 (⌘R)")
 
             // Dedicated Settings Window button (⌘,)
             Button {

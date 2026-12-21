@@ -2,27 +2,49 @@ import Combine
 import Foundation
 
 public enum AmbientStateKey: String, Codable, CaseIterable, Identifiable, Sendable {
-    case error
-    case waiting
-    case running
-    case idle
+    case error = "error"
+    case waitingInput = "waiting_input"
+    case working = "working"
+    case finished = "finished"
+    case idle = "idle"
 
     public var id: String { rawValue }
 
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        if let canonical = Self(rawValue: raw) {
+            self = canonical
+            return
+        }
+        switch raw {
+        case "waiting": self = .waitingInput
+        case "running": self = .working
+        case "done": self = .finished
+        default:
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unknown AmbientStateKey: \(raw)"
+            )
+        }
+    }
+
     public var title: String {
         switch self {
-        case .error: "失败"
-        case .waiting: "等待审批 / 回答"
-        case .running: "工作中"
+        case .error: "异常"
+        case .waitingInput: "等待输入 / 审批"
+        case .working: "工作中"
+        case .finished: "回合完成（待验收）"
         case .idle: "空闲 / 无活跃会话"
         }
     }
 
     public var shortTitle: String {
         switch self {
-        case .error: "失败"
-        case .waiting: "等待审批"
-        case .running: "工作中"
+        case .error: "异常"
+        case .waitingInput: "等待输入"
+        case .working: "工作中"
+        case .finished: "待验收"
         case .idle: "空闲"
         }
     }
@@ -30,8 +52,9 @@ public enum AmbientStateKey: String, Codable, CaseIterable, Identifiable, Sendab
     public var deckState: DeckState {
         switch self {
         case .error: .error
-        case .waiting: .waiting
-        case .running: .running
+        case .waitingInput: .waitingInput
+        case .working: .working
+        case .finished: .finished
         case .idle: .idle
         }
     }
@@ -68,7 +91,7 @@ public enum AmbientMotionStyle: String, Codable, CaseIterable, Identifiable, Sen
             return [.breath, .steady, .pingPong, .flowRight, .releaseNative]
         case .error:
             return [.flash, .breath, .steady, .pingPong, .flowRight]
-        case .waiting, .running:
+        case .waitingInput, .working, .finished:
             return [.breath, .pingPong, .flowRight, .steady, .flash]
         }
     }
@@ -164,8 +187,10 @@ public struct AmbientStateRule: Codable, Equatable, Sendable {
 }
 
 public struct AmbientLightingConfig: Codable, Equatable, Sendable {
+    public static let defaultPriorityOrder: [AmbientStateKey] = [.error, .waitingInput, .working, .finished, .idle]
+
     public var brightness: Double = 1.0
-    public var priorityOrder: [AmbientStateKey] = [.error, .waiting, .running, .idle]
+    public var priorityOrder: [AmbientStateKey] = Self.defaultPriorityOrder
     public var rules: [String: AmbientStateRule] = Self.defaultRules
     public var transitionSeconds: Double = 0.85
     public var urgentTransitionSeconds: Double = 0.18
@@ -178,15 +203,20 @@ public struct AmbientLightingConfig: Codable, Equatable, Sendable {
             periodSeconds: 0.8, minBrightness: 0.16, maxBrightness: 1.0,
             flashCount: 5, flashOnSeconds: 0.50, flashGapSeconds: 0.25
         ),
-        AmbientStateKey.waiting.rawValue: AmbientStateRule(
+        AmbientStateKey.waitingInput.rawValue: AmbientStateRule(
             enabled: true, color: "FFB800", style: .breath,
             periodSeconds: 0.95, minBrightness: 0.16, maxBrightness: 1.0,
             flashCount: 3, flashOnSeconds: 0.35, flashGapSeconds: 0.20
         ),
-        AmbientStateKey.running.rawValue: AmbientStateRule(
+        AmbientStateKey.working.rawValue: AmbientStateRule(
             enabled: true, color: "2484FF", style: .pingPong,
             periodSeconds: 3.4, minBrightness: 0.16, maxBrightness: 1.0,
             flashCount: 3, flashOnSeconds: 0.35, flashGapSeconds: 0.20
+        ),
+        AmbientStateKey.finished.rawValue: AmbientStateRule(
+            enabled: true, color: "30D158", style: .breath,
+            periodSeconds: 2.2, minBrightness: 0.16, maxBrightness: 0.90,
+            flashCount: 2, flashOnSeconds: 0.40, flashGapSeconds: 0.22
         ),
         AmbientStateKey.idle.rawValue: AmbientStateRule(
             enabled: true, color: "F5F8FF", style: .breath,
@@ -195,10 +225,8 @@ public struct AmbientLightingConfig: Codable, Equatable, Sendable {
         )
     ]
 
-    /// Standard dynamic preset: Red 5x flash > Yellow fast breath > Blue ping-pong > White slow breath.
     public static let standard = AmbientLightingConfig()
 
-    /// Focus preset: yields back to keyboard onboard lighting when idle; softer brightness and extra-smooth transitions.
     public static let focus: AmbientLightingConfig = {
         var config = AmbientLightingConfig.standard
         config.brightness = 0.80
@@ -210,12 +238,11 @@ public struct AmbientLightingConfig: Codable, Equatable, Sendable {
         return config
     }()
 
-    /// Minimal preset: steady solid colors for running/waiting/idle with clean 0.45s crossfade; 3x red flash on failure.
     public static let minimal: AmbientLightingConfig = {
         var config = AmbientLightingConfig.standard
         config.transitionSeconds = 0.45
         config.transitionCurve = .smoothstep
-        for key in [AmbientStateKey.waiting, .running, .idle] {
+        for key in [AmbientStateKey.waitingInput, .working, .finished, .idle] {
             var r = config.rule(for: key)
             r.style = .steady
             config.setRule(r, for: key)
@@ -226,13 +253,15 @@ public struct AmbientLightingConfig: Codable, Equatable, Sendable {
         return config
     }()
 
-    public init(brightness: Double = 1.0,
-         priorityOrder: [AmbientStateKey] = [.error, .waiting, .running, .idle],
-         rules: [String: AmbientStateRule] = Self.defaultRules,
-         transitionSeconds: Double = 0.85,
-         urgentTransitionSeconds: Double = 0.18,
-         transitionCurve: TransitionCurve = .smootherstep,
-         syncKeyColors: Bool = true) {
+    public init(
+        brightness: Double = 1.0,
+        priorityOrder: [AmbientStateKey] = AmbientLightingConfig.defaultPriorityOrder,
+        rules: [String: AmbientStateRule] = Self.defaultRules,
+        transitionSeconds: Double = 0.85,
+        urgentTransitionSeconds: Double = 0.18,
+        transitionCurve: TransitionCurve = .smootherstep,
+        syncKeyColors: Bool = true
+    ) {
         self.brightness = brightness
         self.priorityOrder = priorityOrder
         self.rules = rules
@@ -245,8 +274,22 @@ public struct AmbientLightingConfig: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         brightness = try values.decodeIfPresent(Double.self, forKey: .brightness) ?? 1.0
-        priorityOrder = try values.decodeIfPresent([AmbientStateKey].self, forKey: .priorityOrder) ?? [.error, .waiting, .running, .idle]
-        rules = try values.decodeIfPresent([String: AmbientStateRule].self, forKey: .rules) ?? Self.defaultRules
+        priorityOrder = try values.decodeIfPresent([AmbientStateKey].self, forKey: .priorityOrder) ?? Self.defaultPriorityOrder
+        let rawRules = try values.decodeIfPresent([String: AmbientStateRule].self, forKey: .rules) ?? Self.defaultRules
+        var migratedRules: [String: AmbientStateRule] = [:]
+        for (k, v) in rawRules {
+            let mappedKey: String
+            switch k {
+            case "waiting": mappedKey = AmbientStateKey.waitingInput.rawValue
+            case "running": mappedKey = AmbientStateKey.working.rawValue
+            case "done": mappedKey = AmbientStateKey.finished.rawValue
+            default: mappedKey = k
+            }
+            if k == mappedKey || migratedRules[mappedKey] == nil {
+                migratedRules[mappedKey] = v
+            }
+        }
+        rules = migratedRules
         transitionSeconds = try values.decodeIfPresent(Double.self, forKey: .transitionSeconds) ?? 0.85
         urgentTransitionSeconds = try values.decodeIfPresent(Double.self, forKey: .urgentTransitionSeconds) ?? 0.18
         transitionCurve = try values.decodeIfPresent(TransitionCurve.self, forKey: .transitionCurve) ?? .smootherstep
@@ -310,8 +353,6 @@ public enum AmbientPreviewRequest: Equatable, Sendable {
 }
 
 public struct AmbientLiveSnapshot: Equatable, Sendable {
-    /// Exact 201-LED RGB buffer (603 bytes) currently sent to the MADE90 top light bar,
-    /// or nil when hardware ambient control is disabled, disconnected, or released to onboard lighting.
     public var rgb: [UInt8]?
     public var label: String
     public var hardwareActive: Bool
@@ -325,8 +366,6 @@ public struct AmbientLiveSnapshot: Equatable, Sendable {
     public static let inactive = AmbientLiveSnapshot(rgb: nil, label: "顶部氛围灯未启用", hardwareActive: false)
 }
 
-/// Separate ObservableObject so hardware frame mirroring only redraws
-/// the small ambient preview bar without triggering full-window SwiftUI redraws.
 @MainActor public final class AmbientLiveState: ObservableObject {
     @Published public var snapshot: AmbientLiveSnapshot = .inactive
 

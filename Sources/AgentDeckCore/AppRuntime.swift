@@ -95,6 +95,7 @@ import SwiftUI
         setupMainMenu()
         let defaultProject = defaultProjectPath()
         store = DeckStore(
+            monitor: SupervisedAgentMonitorService(),
             client: T3Client.discover(),
             persistence: .standard(),
             defaultProject: defaultProject,
@@ -109,7 +110,7 @@ import SwiftUI
         ))
         window = NSWindow(contentViewController: hosting)
         window.delegate = self
-        window.title = "AgentDeck · T3 Code"
+        window.title = "AgentDeck"
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
@@ -194,7 +195,7 @@ import SwiftUI
             showDashboard()
         }
         syncWindowVisibility()
-        store.startPolling()
+        store.startMonitoring()
     }
 
     private func setupMainMenu() {
@@ -235,7 +236,7 @@ import SwiftUI
         // View Menu
         let viewItem = NSMenuItem()
         let viewMenu = NSMenu(title: "显示")
-        let refreshItem = viewMenu.addItem(withTitle: "立即刷新 T3 会话", action: #selector(refresh), keyEquivalent: "r")
+        let refreshItem = viewMenu.addItem(withTitle: "刷新工作区目录", action: #selector(refresh), keyEquivalent: "r")
         refreshItem.target = self
         viewItem.submenu = viewMenu
         mainMenu.addItem(viewItem)
@@ -353,7 +354,7 @@ import SwiftUI
         guard notificationsEnabled, notificationAllowed else { return }
         let content = UNMutableNotificationContent()
         content.title = "AgentDeck · \(session.state.title)"
-        content.body = "一个 T3 会话状态已更新。打开 AgentDeck 查看。"
+        content.body = "一个 Agent 会话状态已更新。打开 AgentDeck 查看。"
         UNUserNotificationCenter.current().add(
             UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
         )
@@ -364,7 +365,7 @@ import SwiftUI
     func applicationWillTerminate(_ notification: Notification) {
         menuBar?.shutdown()
         ambient.stopSynchronously()
-        store.stopPolling()
+        store.stopMonitoring(synchronously: true)
         hotkeys.unregister()
     }
 }
@@ -396,24 +397,9 @@ public enum AgentDeckRuntime {
             }
 
         case .probe(let path):
-            Task {
-                do {
-                    let client = T3Client.discover()
-                    let rows = try await client.list(project: DeckProject(path: path))
-                    print("T3 live probe: \(rows.count) sessions")
-                    let grouped = Dictionary(grouping: rows, by: \.status).mapValues(\.count)
-                    print("States: \(grouped)")
-                    if let row = rows.first {
-                        let detail = try await client.detail(id: row.id)
-                        print("Detail (zero messages): status=\(detail.status), pendingRequests=\(detail.pendingRequestCount ?? 0)")
-                    }
-                    exit(0)
-                } catch {
-                    print("Probe failed: \(error.localizedDescription)")
-                    exit(1)
-                }
-            }
-            RunLoop.main.run()
+            let normalized = T3Client.normalizePath(path)
+            print("AgentDeck workspace probe: \(normalized)")
+            exit(0)
 
         case .invalidUsage(let usage):
             print(usage)

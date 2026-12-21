@@ -1,27 +1,27 @@
 import Foundation
 
-/// Owns the six-slot board invariant: unique sessions, stable order across polling,
-/// a valid page and a selection that always belongs to that page. No I/O.
 public struct SessionBoard: Equatable, Sendable {
     public static let size = 6
     public static let dynamicAmbient = -3
     public static let followSelected = -2
-    private(set) var sessions: [DeckSession] = []
-    private(set) var filter: UUID?
-    private(set) var page = 0
-    private(set) var selectedID: String?
-    private(set) var slotProjects: [Int: UUID] = [:]
+    public private(set) var sessions: [DeckSession] = []
+    public private(set) var filter: UUID?
+    public private(set) var page = 0
+    public private(set) var selectedID: String?
+    public private(set) var slotProjects: [Int: UUID] = [:]
     private var favorites: Set<String> = []
 
-    // Cached projections updated on every mutation so SwiftUI renders and frame queries stay O(1).
-    private(set) var visible: [DeckSession] = []
-    private(set) var pageCount = 1
-    private(set) var slots: [DeckSession?] = Array(repeating: nil, count: SessionBoard.size)
-    private(set) var selection: DeckSession?
-    private(set) var selectedSlotIndex: Int?
-    private(set) var pendingCount = 0
-    private(set) var runningCount = 0
-    private(set) var errorCount = 0
+    public private(set) var visible: [DeckSession] = []
+    public private(set) var pageCount = 1
+    public private(set) var slots: [DeckSession?] = Array(repeating: nil, count: SessionBoard.size)
+    public private(set) var selection: DeckSession?
+    public private(set) var selectedSlotIndex: Int?
+    public private(set) var pendingCount = 0
+    public private(set) var runningCount = 0
+    public private(set) var finishedCount = 0
+    public private(set) var errorCount = 0
+
+    public init() {}
 
     public static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.sessions == rhs.sessions
@@ -32,10 +32,12 @@ public struct SessionBoard: Equatable, Sendable {
             && lhs.favorites == rhs.favorites
     }
 
-    mutating func replace(_ incoming: [DeckSession], favorites: Set<String>, autoSort: Bool = false) {
+    public mutating func replace(_ incoming: [DeckSession], favorites: Set<String>, autoSort: Bool = false) {
         self.favorites = favorites
-        // Prefer fresh data to a cached duplicate, then preserve caller's deterministic project order.
-        let byID = Dictionary(incoming.map { ($0.id, $0) }, uniquingKeysWith: { first, second in first.stale && !second.stale ? second : first })
+        let byID = Dictionary(
+            incoming.map { ($0.id, $0) },
+            uniquingKeysWith: { first, second in first.isStale && !second.isStale ? second : first }
+        )
         if autoSort {
             sessions = byID.values.sorted { Self.sidebarEarlier($0, $1, favorites: favorites) }
         } else {
@@ -45,13 +47,15 @@ public struct SessionBoard: Equatable, Sendable {
         }
         rebuildAll()
     }
-    mutating func setSlotProjects(_ bindings: [Int: UUID]) {
+
+    public mutating func setSlotProjects(_ bindings: [Int: UUID]) {
         let filtered = bindings.filter { (0..<Self.size).contains($0.key) }
         guard slotProjects != filtered else { return }
         slotProjects = filtered
         rebuildPageAndSlots()
     }
-    mutating func setFavorites(_ favorites: Set<String>, autoSort: Bool = false) {
+
+    public mutating func setFavorites(_ favorites: Set<String>, autoSort: Bool = false) {
         guard self.favorites != favorites else { return }
         self.favorites = favorites
         if autoSort {
@@ -59,29 +63,34 @@ public struct SessionBoard: Equatable, Sendable {
         }
         rebuildVisibleAndSlots()
     }
-    mutating func prioritize(favorites: Set<String>) {
+
+    public mutating func prioritize(favorites: Set<String>) {
         self.favorites = favorites
         sessions.sort { Self.earlier($0, $1, favorites: favorites) }
         page = 0
         rebuildVisibleAndSlots()
     }
-    mutating func setFilter(_ project: UUID?) {
+
+    public mutating func setFilter(_ project: UUID?) {
         filter = project
         page = 0
         rebuildVisibleAndSlots()
     }
-    mutating func movePage(_ amount: Int) {
+
+    public mutating func movePage(_ amount: Int) {
         page = min(pageCount - 1, max(0, page + amount))
         rebuildPageAndSlots()
     }
-    mutating func selectSlot(_ index: Int) {
+
+    public mutating func selectSlot(_ index: Int) {
         if slots.indices.contains(index), let session = slots[index] {
             selectedID = session.id
             selection = session
             selectedSlotIndex = index
         }
     }
-    mutating func selectSession(_ id: String) {
+
+    public mutating func selectSession(_ id: String) {
         if let index = slots.firstIndex(where: { $0?.id == id }), let session = slots[index] {
             selectedID = id
             selection = session
@@ -94,9 +103,10 @@ public struct SessionBoard: Equatable, Sendable {
             rebuildPageAndSlots()
         }
     }
-    func bestSession(forProject projectID: UUID, favorites: Set<String>) -> DeckSession? {
+
+    public func bestSession(forProject projectID: UUID, favorites: Set<String>) -> DeckSession? {
         var best: DeckSession?
-        for session in sessions where session.project.id == projectID && !session.stale {
+        for session in sessions where session.project.id == projectID && !session.isStale {
             if let current = best {
                 if Self.earlier(session, current, favorites: favorites) {
                     best = session
@@ -107,21 +117,24 @@ public struct SessionBoard: Equatable, Sendable {
         }
         return best
     }
-    mutating func removeProject(_ id: UUID) {
-        sessions.removeAll { $0.project.id == id }
+
+    public mutating func removeProject(_ id: UUID) {
         slotProjects = slotProjects.filter { $0.value != id }
         if filter == id { filter = nil; page = 0 }
         rebuildAll()
     }
-    func frame(follow: Int, colors: [String: String]) -> DeckFrame {
+
+    public func frame(follow: Int, colors: [String: String]) -> DeckFrame {
         if follow == Self.dynamicAmbient {
             var built = DeckFrame.make(slots, follow: -1, colors: colors)
             if errorCount > 0 {
                 built.ambient = colors[DeckState.error.rawValue] ?? "FF1E28"
             } else if pendingCount > 0 {
-                built.ambient = colors[DeckState.waiting.rawValue] ?? "FFB800"
+                built.ambient = colors[DeckState.waitingInput.rawValue] ?? "FFB800"
             } else if runningCount > 0 {
-                built.ambient = colors[DeckState.running.rawValue] ?? "2484FF"
+                built.ambient = colors[DeckState.working.rawValue] ?? "2484FF"
+            } else if finishedCount > 0 {
+                built.ambient = colors[DeckState.finished.rawValue] ?? "30D158"
             } else {
                 built.ambient = colors[DeckState.idle.rawValue] ?? "F5F8FF"
             }
@@ -138,18 +151,26 @@ public struct SessionBoard: Equatable, Sendable {
 
     private mutating func rebuildAll() {
         var pending = 0
-        var running = 0
+        var working = 0
+        var finished = 0
         var errors = 0
-        for session in sessions where !session.stale {
+        for session in sessions where !session.isStale {
             switch session.state {
-            case .waiting: pending += 1
-            case .running: running += 1
-            case .error where session.hasUnseenError: errors += 1
-            default: break
+            case .waitingInput:
+                pending += 1
+            case .working:
+                working += 1
+            case .finished where session.hasUnseenFinished:
+                finished += 1
+            case .error where session.hasUnseenError:
+                errors += 1
+            default:
+                break
             }
         }
         pendingCount = pending
-        runningCount = running
+        runningCount = working
+        finishedCount = finished
         errorCount = errors
         rebuildVisibleAndSlots()
     }
@@ -220,27 +241,26 @@ public struct SessionBoard: Equatable, Sendable {
             selectedSlotIndex = nil
         }
     }
-    /// Matches T3 Code's left sidebar (`sidebarWorkingShelfEnabled` + `updated_at` desc):
-    /// pinned/favorites first, then currently working/waiting threads, then strictly newest updatedAt.
+
     private static func sidebarEarlier(_ lhs: DeckSession, _ rhs: DeckSession, favorites: Set<String>) -> Bool {
-        let l = favorites.contains(lhs.id) || lhs.thread.pinned == true
-        let r = favorites.contains(rhs.id) || rhs.thread.pinned == true
+        let l = favorites.contains(lhs.id)
+        let r = favorites.contains(rhs.id)
         if l != r { return l }
-        if lhs.stale != rhs.stale { return !lhs.stale }
-        let lActive = lhs.state == .waiting ? 0 : (lhs.state == .running ? 1 : 2)
-        let rActive = rhs.state == .waiting ? 0 : (rhs.state == .running ? 1 : 2)
+        if lhs.isStale != rhs.isStale { return !lhs.isStale }
+        let lActive = lhs.state == .waitingInput ? 0 : (lhs.state == .working ? 1 : 2)
+        let rActive = rhs.state == .waitingInput ? 0 : (rhs.state == .working ? 1 : 2)
         if lActive != rActive { return lActive < rActive }
-        if lhs.thread.updatedAt != rhs.thread.updatedAt { return (lhs.thread.updatedAt ?? "") > (rhs.thread.updatedAt ?? "") }
+        if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
         return lhs.id < rhs.id
     }
 
     private static func earlier(_ lhs: DeckSession, _ rhs: DeckSession, favorites: Set<String>) -> Bool {
-        let l = favorites.contains(lhs.id) || lhs.thread.pinned == true
-        let r = favorites.contains(rhs.id) || rhs.thread.pinned == true
+        let l = favorites.contains(lhs.id)
+        let r = favorites.contains(rhs.id)
         if l != r { return l }
-        if lhs.stale != rhs.stale { return !lhs.stale }
+        if lhs.isStale != rhs.isStale { return !lhs.isStale }
         if lhs.state.priority != rhs.state.priority { return lhs.state.priority < rhs.state.priority }
-        if lhs.thread.updatedAt != rhs.thread.updatedAt { return (lhs.thread.updatedAt ?? "") > (rhs.thread.updatedAt ?? "") }
+        if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
         return lhs.id < rhs.id
     }
 }

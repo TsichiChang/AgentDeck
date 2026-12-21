@@ -533,7 +533,7 @@ struct LightingView: View {
 
                 // Compact live swatch strip showing all states at a glance
                 HStack(spacing: 8) {
-                    ForEach([DeckState.running, .waiting, .done, .error, .idle, .unknown], id: \.rawValue) { state in
+                    ForEach([DeckState.working, .waitingInput, .finished, .error, .idle, .stale], id: \.rawValue) { state in
                         let hex = effective[state.rawValue] ?? state.hex
                         HStack(spacing: 5) {
                             StatusLEDOrb(hex: hex, size: 7, active: true, pulse: false)

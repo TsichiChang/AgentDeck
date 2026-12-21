@@ -3,7 +3,10 @@ import Foundation
 public struct DeckProject: Codable, Identifiable, Hashable, Sendable {
     public var id: UUID = UUID()
     public var path: String
-    public var name: String { URL(fileURLWithPath: path).lastPathComponent }
+    public var name: String {
+        let last = URL(fileURLWithPath: path).lastPathComponent
+        return last.isEmpty ? path : last
+    }
 
     public init(id: UUID = UUID(), path: String) {
         self.id = id
@@ -11,133 +14,314 @@ public struct DeckProject: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
-public struct T3BackgroundTask: Decodable, Hashable, Sendable {
-    public let taskId: String
-    public let kind: String?
-    public let needsUserAction: Bool?
+public enum DeckState: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
+    case idle = "idle"
+    case working = "working"
+    case waitingInput = "waiting_input"
+    case finished = "finished"
+    case error = "error"
+    case stale = "stale"
 
-    public init(taskId: String, kind: String?, needsUserAction: Bool?) {
-        self.taskId = taskId
-        self.kind = kind
-        self.needsUserAction = needsUserAction
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .idle: "空闲"
+        case .working: "工作中"
+        case .waitingInput: "等待输入"
+        case .finished: "已完成"
+        case .error: "异常"
+        case .stale: "信号丢失"
+        }
+    }
+
+    public var hex: String {
+        switch self {
+        case .idle: "E0E3E8"
+        case .working: "58A7FF"
+        case .waitingInput: "FFBF58"
+        case .finished: "68D99A"
+        case .error: "FF6E78"
+        case .stale: "9BA2AD"
+        }
+    }
+
+    public var priority: Int {
+        switch self {
+        case .waitingInput: 0
+        case .error: 1
+        case .working: 2
+        case .finished: 3
+        case .stale: 4
+        case .idle: 5
+        }
+    }
+
+    public static func migrateLegacyKey(_ raw: String) -> DeckState? {
+        if let canonical = DeckState(rawValue: raw) {
+            return canonical
+        }
+        switch raw {
+        case "running": return .working
+        case "waiting": return .waitingInput
+        case "done": return .finished
+        case "unknown": return .stale
+        default: return nil
+        }
     }
 }
 
-public struct T3Thread: Decodable, Identifiable, Hashable, Sendable {
-    public let threadId: String
-    public var id: String { threadId }
-    public let projectId: String
-    public let title: String
-    public let link: String?
-    public let status: String
-    public let model: String?
-    public let providerInstanceId: String?
-    public let updatedAt: String?
-    public let pinned: Bool?
-    public let settled: Bool?
-    public var blockedOnThreadWait: Bool?
-    public var pendingRequestCount: Int?
-    public let archived: Bool?
-    public var waitingForInput: Bool? = nil
-    public var pendingBackgroundTasks: [T3BackgroundTask]? = nil
-    /// Latest timestamp when the user viewed/opened this thread in T3 Code (ISO-8601 UTC),
-    /// enriched from read-only local T3 state when available.
-    public var lastVisitedAt: String? = nil
-    /// Timestamp of the thread's latest run completion/request (ISO-8601 UTC), used to
-    /// distinguish failures that occurred after the user last viewed the thread.
-    public var lastRunAt: String? = nil
+public struct SessionStateWatermark: Equatable, Hashable, Sendable {
+    public let state: DeckState
+    public let stateSince: String
+    public let turnGeneration: Int
 
-    public init(
-        threadId: String,
-        projectId: String,
-        title: String,
-        link: String?,
-        status: String,
-        model: String?,
-        providerInstanceId: String?,
-        updatedAt: String?,
-        pinned: Bool?,
-        settled: Bool?,
-        blockedOnThreadWait: Bool?,
-        pendingRequestCount: Int?,
-        archived: Bool?,
-        waitingForInput: Bool? = nil,
-        pendingBackgroundTasks: [T3BackgroundTask]? = nil,
-        lastVisitedAt: String? = nil,
-        lastRunAt: String? = nil
-    ) {
-        self.threadId = threadId
-        self.projectId = projectId
-        self.title = title
-        self.link = link
-        self.status = status
-        self.model = model
-        self.providerInstanceId = providerInstanceId
-        self.updatedAt = updatedAt
-        self.pinned = pinned
-        self.settled = settled
-        self.blockedOnThreadWait = blockedOnThreadWait
-        self.pendingRequestCount = pendingRequestCount
-        self.archived = archived
-        self.waitingForInput = waitingForInput
-        self.pendingBackgroundTasks = pendingBackgroundTasks
-        self.lastVisitedAt = lastVisitedAt
-        self.lastRunAt = lastRunAt
+    public init(state: DeckState, stateSince: String, turnGeneration: Int) {
+        self.state = state
+        self.stateSince = stateSince
+        self.turnGeneration = turnGeneration
     }
-
-    public var isSubagent: Bool { threadId.hasPrefix("thread:subagent:") }
-    public var isDisplayable: Bool { archived != true && !isSubagent }
 }
 
 public struct DeckSession: Identifiable, Hashable, Sendable {
-    public var thread: T3Thread
+    public var sessionId: String
+    public var id: String { sessionId }
+    public var nativeSessionId: String
+    public var harness: DeckHarness
+    public var state: DeckState
+    public var lifecycle: MonitorLifecycle
+    public var isAlive: Bool { lifecycle == .alive }
+    public var isStale: Bool { state == .stale }
+    public var reason: String
+    public var title: String
+    public var summary: String?
+    public var cwd: String?
+    public var workspaceRoot: String?
+    public var workspacePath: String? { workspaceRoot ?? cwd }
     public var project: DeckProject
-    public var stale = false
-    public var id: String { thread.id }
+    public var model: String?
+    public var harnessVersion: String?
+    public var updatedAt: String
+    public var stateSince: String
+    public var turnGeneration: Int
+    public var rootInstanceId: String?
+    public var groupId: String?
+    public var hasDegradedNodes: Bool
+    public var countsByState: MonitorStateCounts
+    public var attentionInstances: [String]
+    public var pendingBlockers: [MonitorPendingBlocker]
+    public var process: MonitorProcessFingerprint?
+    public var instances: [MonitorInstanceState]
+    public var hasPersistentHostEntry: Bool
+    public var hasUnseenError: Bool
+    public var hasUnseenFinished: Bool
+    public var externalLink: String?
 
-    public init(thread: T3Thread, project: DeckProject, stale: Bool = false) {
-        self.thread = thread
-        self.project = project
-        self.stale = stale
+    public var watermark: SessionStateWatermark {
+        SessionStateWatermark(state: state, stateSince: stateSince, turnGeneration: turnGeneration)
     }
 
-    public var state: DeckState {
-        let backgroundNeedsUser = thread.pendingBackgroundTasks?.contains(where: { $0.needsUserAction == true }) == true
-        if (thread.pendingRequestCount ?? 0) > 0 || thread.waitingForInput == true || backgroundNeedsUser {
-            return .waiting
-        }
-        let hasBackgroundWork = !(thread.pendingBackgroundTasks?.isEmpty ?? true)
-        switch thread.status.lowercased() {
-        case "running", "active", "in_progress", "starting", "preparing", "queued":
-            return .running
-        case "completed", "complete", "done":
-            return hasBackgroundWork ? .running : .done
-        case "failed", "error":
-            return .error
-        case "awaiting_approval", "waiting_for_user", "waiting_for_input", "needs_input":
-            return .waiting
-        case "waiting", "blocked":
-            // In T3 Code, status == "waiting" with waitingForInput == false (e.g. pending
-            // background commands/subagents or blockedOnThreadWait) means the agent is still
-            // working autonomously — NOT asking the user for approval or input.
-            if hasBackgroundWork || thread.blockedOnThreadWait == true || thread.waitingForInput == false {
-                return .running
+    public init(
+        sessionId: String,
+        nativeSessionId: String? = nil,
+        harness: DeckHarness = .claude,
+        state: DeckState,
+        lifecycle: MonitorLifecycle = .alive,
+        reason: String = "unknown",
+        title: String? = nil,
+        summary: String? = nil,
+        cwd: String? = nil,
+        workspaceRoot: String? = nil,
+        project: DeckProject? = nil,
+        model: String? = nil,
+        harnessVersion: String? = nil,
+        updatedAt: String = "2026-12-21T00:00:00.000Z",
+        stateSince: String? = nil,
+        turnGeneration: Int = 1,
+        rootInstanceId: String? = nil,
+        groupId: String? = nil,
+        hasDegradedNodes: Bool = false,
+        countsByState: MonitorStateCounts = .zero,
+        attentionInstances: [String] = [],
+        pendingBlockers: [MonitorPendingBlocker] = [],
+        process: MonitorProcessFingerprint? = nil,
+        instances: [MonitorInstanceState] = [],
+        hasPersistentHostEntry: Bool = false,
+        hasUnseenError: Bool? = nil,
+        hasUnseenFinished: Bool? = nil,
+        externalLink: String? = nil
+    ) {
+        let resolvedNative = nativeSessionId
+            ?? MonitorSessionProjector.extractNativeSessionID(from: rootInstanceId ?? sessionId, harness: harness)
+        let resolvedWorkspace = workspaceRoot?.nonEmptyTrimmed ?? cwd?.nonEmptyTrimmed
+        let resolvedProject = project ?? Self.resolveProject(workspacePath: resolvedWorkspace, projects: [])
+        let resolvedSince = stateSince ?? updatedAt
+        self.sessionId = sessionId
+        self.nativeSessionId = resolvedNative
+        self.harness = harness
+        self.state = state
+        self.lifecycle = lifecycle
+        self.reason = reason
+        self.title = title?.nonEmptyTrimmed ?? "\(harness.displayName) · \(resolvedProject.name)"
+        self.summary = summary
+        self.cwd = cwd?.nonEmptyTrimmed
+        self.workspaceRoot = workspaceRoot?.nonEmptyTrimmed
+        self.project = resolvedProject
+        self.model = model?.nonEmptyTrimmed
+        self.harnessVersion = harnessVersion?.nonEmptyTrimmed
+        self.updatedAt = updatedAt
+        self.stateSince = resolvedSince
+        self.turnGeneration = turnGeneration
+        self.rootInstanceId = rootInstanceId
+        self.groupId = groupId
+        self.hasDegradedNodes = hasDegradedNodes
+        self.countsByState = countsByState
+        self.attentionInstances = attentionInstances
+        self.pendingBlockers = pendingBlockers
+        self.process = process
+        self.instances = instances
+        self.hasPersistentHostEntry = hasPersistentHostEntry
+        self.hasUnseenError = hasUnseenError ?? (state == .error)
+        self.hasUnseenFinished = hasUnseenFinished ?? (state == .finished && reason != "exited" && reason != "cancelled")
+        self.externalLink = externalLink
+    }
+
+    public init(
+        aggregate: MonitorSessionAggregate,
+        projects: [DeckProject],
+        acknowledged: SessionStateWatermark? = nil,
+        hasPersistentHostEntry: Bool = false,
+        externalLink: String? = nil
+    ) {
+        let rootInstance = aggregate.rootInstanceId.flatMap { rootID in
+            aggregate.instances.first { $0.instanceId == rootID }
+        } ?? aggregate.instances.first
+
+        let state = aggregate.aggregatedState
+        let matchingStateInstances = aggregate.instances.filter { $0.primaryState == state }
+        let representative = (rootInstance?.primaryState == state ? rootInstance : nil)
+            ?? matchingStateInstances.first
+            ?? rootInstance
+
+        let reason: String = {
+            if let rootInstance, rootInstance.primaryState == state {
+                return aggregate.rootReason ?? rootInstance.reason
             }
-            return .waiting
-        case "idle", "created", "ready", "interrupted", "cancelled", "rolled_back":
-            return hasBackgroundWork ? .running : .idle
-        default:
-            return .unknown
-        }
+            if let representative {
+                return representative.reason
+            }
+            return aggregate.rootReason ?? "unknown"
+        }()
+
+        let cwd = rootInstance?.metadata.cwd?.nonEmptyTrimmed
+            ?? aggregate.instances.lazy.compactMap { $0.metadata.cwd?.nonEmptyTrimmed }.first
+        let workspaceRoot = rootInstance?.metadata.workspaceRoot?.nonEmptyTrimmed
+            ?? aggregate.instances.lazy.compactMap { $0.metadata.workspaceRoot?.nonEmptyTrimmed }.first
+        let project = Self.resolveProject(workspacePath: workspaceRoot ?? cwd, projects: projects)
+
+        let title = rootInstance?.metadata.title?.nonEmptyTrimmed
+            ?? aggregate.instances.lazy.compactMap { $0.metadata.title?.nonEmptyTrimmed }.first
+            ?? rootInstance?.activitySummary?.nonEmptyTrimmed
+            ?? "\(aggregate.harness.displayName) · \(project.name)"
+
+        let model = rootInstance?.metadata.model?.nonEmptyTrimmed
+            ?? aggregate.instances.lazy.compactMap { $0.metadata.model?.nonEmptyTrimmed }.first
+        let harnessVersion = rootInstance?.metadata.harnessVersion?.nonEmptyTrimmed
+            ?? aggregate.instances.lazy.compactMap { $0.metadata.harnessVersion?.nonEmptyTrimmed }.first
+
+        let aliveBlockers = aggregate.instances
+            .filter { $0.lifecycle == .alive }
+            .flatMap(\.pendingBlockers)
+
+        let summary: String? = {
+            switch state {
+            case .waitingInput:
+                return aliveBlockers.lazy.compactMap { $0.summary?.nonEmptyTrimmed }.first
+                    ?? representative?.activitySummary?.nonEmptyTrimmed
+            case .error:
+                return matchingStateInstances.lazy.compactMap {
+                    $0.errorMessage?.nonEmptyTrimmed ?? $0.errorCode?.nonEmptyTrimmed
+                }.first ?? representative?.activitySummary?.nonEmptyTrimmed
+            default:
+                return rootInstance?.activitySummary?.nonEmptyTrimmed
+                    ?? representative?.activitySummary?.nonEmptyTrimmed
+            }
+        }()
+
+        let stateSince = matchingStateInstances.map(\.stateSince).max()
+            ?? rootInstance?.stateSince
+            ?? aggregate.updatedAt
+        let turnGeneration = rootInstance?.turnGeneration
+            ?? matchingStateInstances.map(\.turnGeneration).max()
+            ?? 0
+        let process = rootInstance?.process
+            ?? aggregate.instances.lazy.filter { $0.lifecycle == .alive }.compactMap(\.process).first
+
+        let watermark = SessionStateWatermark(
+            state: state,
+            stateSince: stateSince,
+            turnGeneration: turnGeneration
+        )
+        let isAcknowledged = (acknowledged == watermark)
+
+        self.sessionId = aggregate.sessionId
+        self.nativeSessionId = MonitorSessionProjector.extractNativeSessionID(
+            from: aggregate.rootInstanceId ?? aggregate.sessionId,
+            harness: aggregate.harness
+        )
+        self.harness = aggregate.harness
+        self.state = state
+        self.lifecycle = aggregate.isAlive ? .alive : .ended
+        self.reason = reason
+        self.title = title
+        self.summary = summary
+        self.cwd = cwd
+        self.workspaceRoot = workspaceRoot
+        self.project = project
+        self.model = model
+        self.harnessVersion = harnessVersion
+        self.updatedAt = aggregate.updatedAt
+        self.stateSince = stateSince
+        self.turnGeneration = turnGeneration
+        self.rootInstanceId = aggregate.rootInstanceId
+        self.groupId = aggregate.groupId
+        self.hasDegradedNodes = aggregate.hasDegradedNodes
+        self.countsByState = aggregate.countsByState
+        self.attentionInstances = aggregate.attentionInstances
+        self.pendingBlockers = aliveBlockers
+        self.process = process
+        self.instances = aggregate.instances
+        self.hasPersistentHostEntry = hasPersistentHostEntry
+        self.hasUnseenError = (state == .error) && !isAcknowledged
+        self.hasUnseenFinished = (state == .finished && reason != "exited" && reason != "cancelled") && !isAcknowledged
+        self.externalLink = externalLink
     }
 
-    /// True only when this session is currently failed, unsettled, and the user has not
-    /// visited/opened it since the failure occurred.
-    public var hasUnseenError: Bool {
-        guard !stale, state == .error, thread.settled != true else { return false }
-        guard let visited = Self.parseISO8601(thread.lastVisitedAt) else { return true }
-        guard let failedAt = Self.parseISO8601(thread.lastRunAt ?? thread.updatedAt) else { return true }
-        return visited < failedAt
+    public static func resolveProject(workspacePath: String?, projects: [DeckProject]) -> DeckProject {
+        guard let raw = workspacePath?.nonEmptyTrimmed else {
+            let fallbackPath = "未指定工作区"
+            return DeckProject(
+                id: T3Client.stableProjectID(rawID: "unspecified-workspace", normalizedPath: fallbackPath),
+                path: fallbackPath
+            )
+        }
+        let normalized = T3Client.normalizePath(raw)
+        if let exact = projects.first(where: { T3Client.normalizePath($0.path) == normalized }) {
+            return exact
+        }
+        let containing = projects
+            .filter { project in
+                let base = T3Client.normalizePath(project.path)
+                return base != "/" && normalized.hasPrefix(base + "/")
+            }
+            .max { $0.path.count < $1.path.count }
+        if let containing {
+            return containing
+        }
+        return DeckProject(
+            id: T3Client.stableProjectID(rawID: nil, normalizedPath: normalized),
+            path: normalized
+        )
     }
 
     private enum FastISO8601Result {
@@ -196,15 +380,15 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
         }
 
         guard let year = read4(),
-              nextByte() == 0x2D, // '-'
+              nextByte() == 0x2D,
               let month = read2(),
-              nextByte() == 0x2D, // '-'
+              nextByte() == 0x2D,
               let day = read2(),
-              let sep = nextByte(), (sep == 0x54 || sep == 0x74), // 'T' or 't'
+              let sep = nextByte(), (sep == 0x54 || sep == 0x74),
               let hour = read2(),
-              nextByte() == 0x3A, // ':'
+              nextByte() == 0x3A,
               let minute = read2(),
-              nextByte() == 0x3A, // ':'
+              nextByte() == 0x3A,
               let second = read2() else { return .fallback }
 
         guard (1...12).contains(month) else { return .invalid }
@@ -224,7 +408,7 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
               (0...59).contains(second) else { return .invalid }
 
         var fraction = 0.0
-        if cursor < end, utf8[cursor] == 0x2E { // '.'
+        if cursor < end, utf8[cursor] == 0x2E {
             cursor = utf8.index(after: cursor)
             var digits = 0
             var place = 0.1
@@ -243,12 +427,12 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
 
         guard let tzMarker = nextByte() else { return .invalid }
         let tzOffsetSeconds: Int
-        if tzMarker == 0x5A || tzMarker == 0x7A { // 'Z' or 'z'
+        if tzMarker == 0x5A || tzMarker == 0x7A {
             tzOffsetSeconds = 0
-        } else if tzMarker == 0x2B || tzMarker == 0x2D { // '+' or '-'
+        } else if tzMarker == 0x2B || tzMarker == 0x2D {
             let sign = tzMarker == 0x2B ? 1 : -1
             guard let tzHour = read2(), (0...23).contains(tzHour) else { return .invalid }
-            if cursor < end, utf8[cursor] == 0x3A { // optional ':'
+            if cursor < end, utf8[cursor] == 0x3A {
                 cursor = utf8.index(after: cursor)
             }
             guard let tzMinute = read2(), (0...59).contains(tzMinute) else { return .invalid }
@@ -259,7 +443,6 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
 
         guard cursor == end else { return .invalid }
 
-        // Howard Hinnant's proleptic Gregorian days-from-civil algorithm (epoch 1970-01-01).
         let adjYear = year - (month <= 2 ? 1 : 0)
         let era = (adjYear >= 0 ? adjYear : adjYear - 399) / 400
         let yoe = adjYear - era * 400
@@ -271,27 +454,10 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
     }
 }
 
-public enum DeckState: String, CaseIterable, Sendable {
-    case idle, running, waiting, done, error, unknown, empty
-    public var title: String {
-        switch self {
-        case .idle: "空闲"; case .running: "工作中"; case .waiting: "等待处理"
-        case .done: "已完成"; case .error: "失败"; case .unknown: "未知状态"; case .empty: "未分配"
-        }
-    }
-    public var hex: String {
-        switch self {
-        case .idle: "E0E3E8"; case .running: "58A7FF"; case .waiting: "FFBF58"
-        case .done: "68D99A"; case .error: "FF6E78"; case .unknown: "9BA2AD"; case .empty: "51565F"
-        }
-    }
-    public var priority: Int {
-        switch self { case .waiting: 0; case .running: 1; case .error: 2; case .idle: 3; case .done: 4; case .unknown: 5; case .empty: 6 }
-    }
-}
-
-// The only future hardware integration seam: the UI and a hardware adapter can both consume this.
 public struct DeckFrame: Codable, Equatable, Sendable {
+    public static let emptySlotColor = "51565F"
+    public static let emptySlotState = "empty"
+
     public struct Light: Codable, Equatable, Sendable {
         public let slot: Int
         public let color: String
@@ -311,7 +477,6 @@ public struct DeckFrame: Codable, Equatable, Sendable {
         self.ambient = ambient
     }
 
-    /// Canonical zero-allocation validator/normalizer for 6-digit RGB hex strings.
     public static func normalizedHex(_ raw: String) -> String? {
         let utf8 = raw.utf8
         var start = utf8.startIndex
@@ -329,7 +494,7 @@ public struct DeckFrame: Codable, Equatable, Sendable {
             var cursor = start
             for i in 0..<6 {
                 var byte = utf8[cursor]
-                if byte >= 97 && byte <= 102 { byte -= 32 } // a-f -> A-F
+                if byte >= 97 && byte <= 102 { byte -= 32 }
                 guard (48...57).contains(byte) || (65...70).contains(byte) else { return nil }
                 buffer[i] = byte
                 cursor = utf8.index(after: cursor)
@@ -379,9 +544,16 @@ public struct DeckFrame: Codable, Equatable, Sendable {
     }
 
     public static func make(_ sessions: [DeckSession?], follow: Int, colors: [String: String]) -> Self {
-        let lights = sessions.enumerated().map { index, session in
-            let status: DeckState = session?.stale == true ? .unknown : session?.state ?? .empty
-            return Light(slot: index + 1, color: colors[status.rawValue] ?? status.hex, state: status.rawValue)
+        let lights = sessions.enumerated().map { index, session -> Light in
+            guard let session else {
+                return Light(slot: index + 1, color: Self.emptySlotColor, state: Self.emptySlotState)
+            }
+            let status = session.state
+            return Light(
+                slot: index + 1,
+                color: colors[status.rawValue] ?? status.hex,
+                state: status.rawValue
+            )
         }
         return Self(slots: lights, ambient: lights.indices.contains(follow) ? lights[follow].color : nil)
     }
@@ -406,6 +578,16 @@ public struct ActionIntent: Identifiable, Sendable {
     }
 
     public var title: String {
-        switch target { case let .existing(_, title, _): "发送给：\(title)"; case let .new(project): "新建会话：\(project.name)" }
+        switch target {
+        case let .existing(_, title, _): "发送给：\(title)"
+        case let .new(project): "新建会话：\(project.name)"
+        }
+    }
+}
+
+extension String {
+    var nonEmptyTrimmed: String? {
+        let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 }

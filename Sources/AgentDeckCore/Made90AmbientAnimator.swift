@@ -30,8 +30,8 @@ public struct Made90AmbientEngine: Sendable {
     private struct ObservedSignature: Equatable, Sendable {
         let id: String
         let state: DeckState
-        let stale: Bool
         let hasUnseenError: Bool
+        let hasUnseenFinished: Bool
     }
 
     private struct PreviewState: Sendable {
@@ -47,11 +47,13 @@ public struct Made90AmbientEngine: Sendable {
     private var hasObserved = false
     private var seenErrorIDs: Set<String> = []
     private var seenWaitingIDs: Set<String> = []
-    private var seenRunningIDs: Set<String> = []
+    private var seenWorkingIDs: Set<String> = []
+    private var seenFinishedIDs: Set<String> = []
     private var burstStarts: [AmbientStateKey: Double] = [:]
     private var hasActiveError = false
     private var hasWaiting = false
-    private var hasRunning = false
+    private var hasWorking = false
+    private var hasFinished = false
     private var preview: PreviewState?
 
     private var displayedState: AmbientStateKey?
@@ -71,11 +73,13 @@ public struct Made90AmbientEngine: Sendable {
         hasObserved = false
         seenErrorIDs.removeAll()
         seenWaitingIDs.removeAll()
-        seenRunningIDs.removeAll()
+        seenWorkingIDs.removeAll()
+        seenFinishedIDs.removeAll()
         burstStarts.removeAll()
         hasActiveError = false
         hasWaiting = false
-        hasRunning = false
+        hasWorking = false
+        hasFinished = false
         preview = nil
         displayedState = nil
         outgoingState = nil
@@ -84,8 +88,6 @@ public struct Made90AmbientEngine: Sendable {
         transitionStart = nil
     }
 
-    /// Diff-gated observation shared by hardware & local preview renderers.
-    /// Tracks `hasUnseenError` explicitly so viewing a failed thread in T3 clears red ambient lighting immediately.
     @discardableResult
     public mutating func observeIfChanged(sessions: [DeckSession], now: Double) -> Bool {
         var changed = !hasObserved || sessions.count != lastObserved.count
@@ -93,11 +95,12 @@ public struct Made90AmbientEngine: Sendable {
             for (index, session) in sessions.enumerated() {
                 let prev = lastObserved[index]
                 let state = session.state
-                let unseenErr = (!session.stale && state == .error) ? session.hasUnseenError : false
+                let unseenErr = (state == .error) ? session.hasUnseenError : false
+                let unseenFin = (state == .finished) ? session.hasUnseenFinished : false
                 if prev.id != session.id
                     || prev.state != state
-                    || prev.stale != session.stale
-                    || prev.hasUnseenError != unseenErr {
+                    || prev.hasUnseenError != unseenErr
+                    || prev.hasUnseenFinished != unseenFin {
                     changed = true
                     break
                 }
@@ -109,27 +112,36 @@ public struct Made90AmbientEngine: Sendable {
         lastObserved.reserveCapacity(sessions.count)
         for session in sessions {
             let state = session.state
-            let unseenErr = (!session.stale && state == .error) ? session.hasUnseenError : false
-            lastObserved.append(ObservedSignature(id: session.id, state: state, stale: session.stale, hasUnseenError: unseenErr))
+            let unseenErr = (state == .error) ? session.hasUnseenError : false
+            let unseenFin = (state == .finished) ? session.hasUnseenFinished : false
+            lastObserved.append(
+                ObservedSignature(
+                    id: session.id,
+                    state: state,
+                    hasUnseenError: unseenErr,
+                    hasUnseenFinished: unseenFin
+                )
+            )
         }
         observe(sessions: sessions, now: now)
         return true
     }
 
-    /// Observes the latest session list and records newly triggered states.
-    /// Ignores settled or already-visited failures so old errors do not flash on startup.
     public mutating func observe(sessions: [DeckSession], now: Double) {
         var currentErrors = Set<String>()
         var currentWaiting = Set<String>()
-        var currentRunning = Set<String>()
-        for session in sessions where !session.stale {
+        var currentWorking = Set<String>()
+        var currentFinished = Set<String>()
+        for session in sessions where !session.isStale {
             switch session.state {
             case .error where session.hasUnseenError:
                 currentErrors.insert(session.id)
-            case .waiting:
+            case .waitingInput:
                 currentWaiting.insert(session.id)
-            case .running:
-                currentRunning.insert(session.id)
+            case .working:
+                currentWorking.insert(session.id)
+            case .finished where session.hasUnseenFinished:
+                currentFinished.insert(session.id)
             default:
                 break
             }
@@ -141,22 +153,29 @@ public struct Made90AmbientEngine: Sendable {
             burstStarts[.error] = now
         }
         if currentWaiting.isEmpty {
-            burstStarts.removeValue(forKey: .waiting)
+            burstStarts.removeValue(forKey: .waitingInput)
         } else if !currentWaiting.isSubset(of: seenWaitingIDs) {
-            burstStarts[.waiting] = now
+            burstStarts[.waitingInput] = now
         }
-        if currentRunning.isEmpty {
-            burstStarts.removeValue(forKey: .running)
-        } else if !currentRunning.isSubset(of: seenRunningIDs) {
-            burstStarts[.running] = now
+        if currentWorking.isEmpty {
+            burstStarts.removeValue(forKey: .working)
+        } else if !currentWorking.isSubset(of: seenWorkingIDs) {
+            burstStarts[.working] = now
+        }
+        if currentFinished.isEmpty {
+            burstStarts.removeValue(forKey: .finished)
+        } else if !currentFinished.isSubset(of: seenFinishedIDs) {
+            burstStarts[.finished] = now
         }
 
         seenErrorIDs = currentErrors
         seenWaitingIDs = currentWaiting
-        seenRunningIDs = currentRunning
+        seenWorkingIDs = currentWorking
+        seenFinishedIDs = currentFinished
         hasActiveError = !currentErrors.isEmpty
         hasWaiting = !currentWaiting.isEmpty
-        hasRunning = !currentRunning.isEmpty
+        hasWorking = !currentWorking.isEmpty
+        hasFinished = !currentFinished.isEmpty
     }
 
     public mutating func startPreview(_ request: AmbientPreviewRequest, at now: Double, config: AmbientLightingConfig) {
@@ -192,8 +211,8 @@ public struct Made90AmbientEngine: Sendable {
             let t4 = t3 + errorDuration
             let t5 = t4 + 1.2
             if elapsed < t1 { return (.idle, elapsed) }
-            if elapsed < t2 { return (.running, elapsed - t1) }
-            if elapsed < t3 { return (.waiting, elapsed - t2) }
+            if elapsed < t2 { return (.working, elapsed - t1) }
+            if elapsed < t3 { return (.waitingInput, elapsed - t2) }
             if elapsed < t4 { return (.error, elapsed - t3) }
             if elapsed < t5 { return (.idle, elapsed - t4) }
             return nil
@@ -237,21 +256,29 @@ public struct Made90AmbientEngine: Sendable {
                 } else if hasActiveError {
                     return .error
                 }
-            case .waiting:
+            case .waitingInput:
                 if rule.style == .flash {
-                    if let start = burstStarts[.waiting], now >= start, (now - start) < rule.flashBurstDuration {
-                        return .waiting
+                    if let start = burstStarts[.waitingInput], now >= start, (now - start) < rule.flashBurstDuration {
+                        return .waitingInput
                     }
                 } else if hasWaiting {
-                    return .waiting
+                    return .waitingInput
                 }
-            case .running:
+            case .working:
                 if rule.style == .flash {
-                    if let start = burstStarts[.running], now >= start, (now - start) < rule.flashBurstDuration {
-                        return .running
+                    if let start = burstStarts[.working], now >= start, (now - start) < rule.flashBurstDuration {
+                        return .working
                     }
-                } else if hasRunning {
-                    return .running
+                } else if hasWorking {
+                    return .working
+                }
+            case .finished:
+                if rule.style == .flash {
+                    if let start = burstStarts[.finished], now >= start, (now - start) < rule.flashBurstDuration {
+                        return .finished
+                    }
+                } else if hasFinished {
+                    return .finished
                 }
             case .idle:
                 return .idle

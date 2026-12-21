@@ -201,7 +201,7 @@ struct DashboardView: View {
                     let lightHex = currentFrame.slots[index].color
                     let selected = session != nil && session?.id == store.selectedID
                     let boundProject = store.page == 0 ? store.preferences.slotProject(at: index) : nil
-                    let isFavorite = session.map { store.preferences.favorites.contains($0.id) || $0.thread.pinned == true } ?? false
+                    let isFavorite = session.map { store.preferences.favorites.contains($0.id) } ?? false
 
                     SlotPadCard(
                         index: index,
@@ -275,7 +275,7 @@ struct DashboardView: View {
                 Spacer()
             }
 
-            let commandsDisabled = store.selection == nil || store.selection?.stale == true || store.isSending
+            let commandsDisabled = store.selection == nil || store.selection?.isStale == true || store.isSending
             LazyVGrid(columns: commandColumns, spacing: 9) {
                 ForEach(Array(store.preferences.commands.enumerated()), id: \.element.id) { index, command in
                     CommandMacroPad(
@@ -421,17 +421,17 @@ struct DashboardView: View {
 
     private func selectedSessionCard(_ session: DeckSession) -> some View {
         let isFav = store.preferences.favorites.contains(session.id)
-        let pending = session.thread.pendingRequestCount ?? 0
-        let isWaiting = session.state == .waiting && !session.stale
-        let isFailed = (session.hasUnseenError || session.state == .error) && !session.stale
+        let pending = session.pendingBlockers.count
+        let isWaiting = session.state == .waitingInput
+        let isFailed = session.hasUnseenError || session.state == .error
         let signal = DeckSessionSignal(session: session)
 
         let metaItems: [String] = {
-            var parts = [session.project.name]
-            if let model = session.thread.model, !model.isEmpty {
+            var parts = [session.harness.shortLabel, session.project.name]
+            if let model = session.model, !model.isEmpty {
                 parts.append(model)
             }
-            if let rel = DeckTimeFormatter.shortRelative(session.thread.updatedAt) {
+            if let rel = DeckTimeFormatter.shortRelative(session.updatedAt) {
                 parts.append(rel)
             }
             return parts
@@ -474,7 +474,7 @@ struct DashboardView: View {
 
             // Title + Compact Inline Metadata
             VStack(alignment: .leading, spacing: 5) {
-                Text(session.thread.title)
+                Text(session.title)
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(DeckPalette.textPrimary)
                     .lineSpacing(2)
@@ -485,7 +485,7 @@ struct DashboardView: View {
                     .font(.system(size: 11.5))
                     .foregroundStyle(DeckPalette.textSecondary)
                     .lineLimit(2)
-                    .help("最近更新：\(DeckTimeFormatter.compact(session.thread.updatedAt))")
+                    .help("最近更新：\(DeckTimeFormatter.compact(session.updatedAt))")
             }
 
             // Critical-Moment Contextual Banner (hidden when session is calm/running normally)
@@ -493,22 +493,22 @@ struct DashboardView: View {
                 inspectorCallout(
                     icon: "exclamationmark.triangle.fill",
                     iconColor: DeckPalette.signalAmber,
-                    title: pending > 0 ? "有 \(pending) 项待审批请求" : "等待你的回复",
-                    detail: "请在 T3 原始会话中核对并处理，AgentDeck 不会自动批准。"
+                    title: pending > 0 ? "有 \(pending) 项待审批 / 输入请求" : "等待你的回复",
+                    detail: session.summary ?? "请在原始会话宿主中核对并处理，AgentDeck 不会自动批准。"
                 )
             } else if isFailed {
                 inspectorCallout(
                     icon: "exclamationmark.octagon.fill",
                     iconColor: DeckPalette.signalRed,
-                    title: "会话执行失败",
-                    detail: "建议在 T3 Code 中查看运行日志并决定重试或调整指令。"
+                    title: "会话执行异常",
+                    detail: session.summary ?? "建议打开会话宿主查看错误详情并决定重试或调整指令。"
                 )
-            } else if session.stale {
+            } else if session.isStale {
                 inspectorCallout(
                     icon: "wifi.exclamationmark",
                     iconColor: DeckPalette.textSecondary,
-                    title: "连接已断开",
-                    detail: "刷新同步恢复连接后再发送新指令。"
+                    title: "观测信号已丢失",
+                    detail: "进程心跳或观测通道暂时中断。"
                 )
             }
 
@@ -645,7 +645,7 @@ struct DashboardView: View {
             && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && (newMode
                 ? store.allProjects.contains(where: { $0.id == newProject })
-                : (store.selection != nil && store.selection?.stale != true))
+                : (store.selection != nil && store.selection?.isStale != true))
 
         return VStack(alignment: .leading, spacing: 9) {
             HStack {
@@ -803,7 +803,7 @@ private struct SlotPadCard: View {
                             .padding(.horizontal, 5.5)
                             .padding(.vertical, 2)
                             .background(DeckPalette.surfaceRecessed, in: Capsule())
-                    } else if let rel = DeckTimeFormatter.shortRelative(session?.thread.updatedAt) {
+                    } else if let rel = DeckTimeFormatter.shortRelative(session?.updatedAt) {
                         Text(rel)
                             .font(.system(size: 10, weight: .medium, design: .monospaced))
                             .foregroundStyle(DeckPalette.textTertiary)
@@ -825,14 +825,14 @@ private struct SlotPadCard: View {
                 // Title & Project
                 if let session {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(session.thread.title)
+                        Text(session.title)
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(DeckPalette.textPrimary)
                             .lineLimit(2)
                             .lineSpacing(1.5)
                             .frame(height: 34, alignment: .topLeading)
 
-                        Text(session.project.name)
+                        Text("\(session.harness.shortLabel) · \(session.project.name)")
                             .font(.system(size: 11))
                             .foregroundStyle(DeckPalette.textSecondary)
                             .lineLimit(1)
@@ -929,7 +929,7 @@ private struct SlotPadCard: View {
         .buttonStyle(TactilePadStyle())
         .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: .command)
         .onHover { isHovered = $0 }
-        .accessibilityLabel("槽位 \(index + 1)：\(session?.thread.title ?? boundProject?.name ?? "未分配")")
+        .accessibilityLabel("槽位 \(index + 1)：\(session?.title ?? boundProject?.name ?? "未分配")")
     }
 
     @ViewBuilder

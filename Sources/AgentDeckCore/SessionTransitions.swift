@@ -1,34 +1,37 @@
 import Foundation
 
-/// Tracks observed state independently of the display board. A missing detail must
-/// not turn a known waiting session into a running -> waiting notification loop.
-struct SessionTransitions {
-    private var known: [String: Observation] = [:]
-    private struct Observation {
-        let projectID: UUID
-        let state: DeckState
-    }
+/// Deduplicates canonical 6-state transitions across Harnesses so initial baseline snapshots,
+/// `stale` hiccups, and terminal exits (`exited` / `cancelled`) never spam notifications.
+public struct SessionTransitions: Sendable {
+    private var known: [String: DeckState] = [:]
 
-    mutating func discardProject(_ id: UUID) {
-        known = known.filter { $0.value.projectID != id }
-    }
+    public init() {}
 
-    /// First observations establish a baseline; stale and ambiguous rows do not
-    /// modify it. Missing sessions are forgotten, so rediscovery is not an alert.
-    mutating func observe(_ sessions: [DeckSession]) -> [DeckSession] {
-        let ids = Set(sessions.map(\.id))
-        known = known.filter { ids.contains($0.key) }
+    public mutating func observe(_ sessions: [DeckSession]) -> [DeckSession] {
+        let activeIDs = Set(sessions.map(\.id))
+        known = known.filter { activeIDs.contains($0.key) }
+
         var changes: [DeckSession] = []
-        for session in sessions where !session.stale {
+        for session in sessions {
             let state = session.state
-            if state == .unknown || state == .empty { continue }
-            // A running list row without request details may actually be waiting.
-            if state == .running && session.thread.pendingRequestCount == nil { continue }
-            let old = known[session.id]
-            known[session.id] = Observation(projectID: session.project.id, state: state)
-            if let old, old.projectID == session.project.id, old.state != state,
-               [.waiting, .done, .error].contains(state) {
+            if state == .stale {
+                // Keep previous non-stale baseline intact so waiting_input -> stale -> waiting_input never spams.
+                continue
+            }
+            let previous = known[session.id]
+            known[session.id] = state
+            guard let previous, previous != state else {
+                continue
+            }
+            switch state {
+            case .waitingInput:
                 changes.append(session)
+            case .error where session.hasUnseenError:
+                changes.append(session)
+            case .finished where session.isAlive && session.reason != "exited" && session.reason != "cancelled":
+                changes.append(session)
+            default:
+                break
             }
         }
         return changes

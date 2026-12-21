@@ -471,23 +471,12 @@ public enum Made90AmbientCheck {
         FileHandle.standardError.write(Data((message + "\n").utf8))
     }
 
-    private static func demoSession(id: String, status: String, pending: Int? = nil) -> DeckSession {
+    private static func demoSession(id: String, state: DeckState) -> DeckSession {
         DeckSession(
-            thread: T3Thread(
-                threadId: id,
-                projectId: "demo",
-                title: id,
-                link: nil,
-                status: status,
-                model: nil,
-                providerInstanceId: nil,
-                updatedAt: nil,
-                pinned: false,
-                settled: false,
-                blockedOnThreadWait: false,
-                pendingRequestCount: pending,
-                archived: false
-            ),
+            sessionId: "claude:\(id)",
+            harness: .claude,
+            state: state,
+            title: id,
             project: DeckProject(path: "/tmp/demo")
         )
     }
@@ -511,21 +500,21 @@ public enum Made90AmbientCheck {
         await controller.syncAndSendNow()
         await stepSleep(.milliseconds(stepMs))
 
-        sessions = [demoSession(id: "run-1", status: "running", pending: 0)]
+        sessions = [demoSession(id: "run-1", state: .working)]
         await controller.syncAndSendNow()
         await stepSleep(.milliseconds(stepMs))
 
         sessions = [
-            demoSession(id: "run-1", status: "running", pending: 0),
-            demoSession(id: "wait-1", status: "running", pending: 1)
+            demoSession(id: "run-1", state: .working),
+            demoSession(id: "wait-1", state: .waitingInput)
         ]
         await controller.syncAndSendNow()
         await stepSleep(.milliseconds(stepMs))
 
         sessions = [
-            demoSession(id: "run-1", status: "running", pending: 0),
-            demoSession(id: "wait-1", status: "running", pending: 1),
-            demoSession(id: "err-1", status: "failed", pending: 0)
+            demoSession(id: "run-1", state: .working),
+            demoSession(id: "wait-1", state: .waitingInput),
+            demoSession(id: "err-1", state: .error)
         ]
         await controller.syncAndSendNow()
         await stepSleep(.milliseconds(max(4400, stepMs)))

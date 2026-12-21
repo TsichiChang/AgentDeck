@@ -1,11 +1,31 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
-mkdir -p dist/AgentDeck.app/Contents/MacOS
+mkdir -p dist/AgentDeck.app/Contents/MacOS dist/AgentDeck.app/Contents/Resources
+for required in \
+  "Vendor/agent-monitor/package.json" \
+  "Vendor/agent-monitor/bin/agent-monitor.js" \
+  "Vendor/agent-monitor/src/validators.cjs" \
+  "Vendor/agent-monitor/agentdeck-monitor-host.mjs"; do
+  if [ ! -f "$required" ]; then
+    echo "Missing embedded agent-monitor runtime file: $required" >&2
+    exit 1
+  fi
+done
+if [ ! -d "Vendor/agent-monitor/node_modules" ]; then
+  echo "Missing embedded agent-monitor node_modules directory" >&2
+  exit 1
+fi
+
 swift build -c release --product AgentDeck
 bin_path="$(swift build -c release --show-bin-path)/AgentDeck"
 cp "$bin_path" dist/AgentDeck.app/Contents/MacOS/AgentDeck
 cp Info.plist dist/AgentDeck.app/Contents/Info.plist
+rm -rf dist/AgentDeck.app/Contents/Resources/agent-monitor
+cp -R Vendor/agent-monitor dist/AgentDeck.app/Contents/Resources/agent-monitor
+chmod 0755 \
+  dist/AgentDeck.app/Contents/Resources/agent-monitor/bin/agent-monitor.js \
+  dist/AgentDeck.app/Contents/Resources/agent-monitor/agentdeck-monitor-host.mjs
 
 sign_identity="${AGENTDECK_CODESIGN_IDENTITY:-}"
 sign_label=""

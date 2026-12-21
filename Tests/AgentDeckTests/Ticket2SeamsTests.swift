@@ -112,22 +112,12 @@ final class Ticket2SeamsTests: XCTestCase {
 
         let project = DeckProject(path: "/tmp/project")
         let runningSession = DeckSession(
-            thread: T3Thread(
-                threadId: "run-1",
-                projectId: "p",
-                title: "Running",
-                link: nil,
-                status: "running",
-                model: nil,
-                providerInstanceId: nil,
-                updatedAt: "2026-12-21T00:00:00Z",
-                pinned: false,
-                settled: false,
-                blockedOnThreadWait: false,
-                pendingRequestCount: 0,
-                archived: false
-            ),
-            project: project
+            sessionId: "claude:run-1",
+            harness: .claude,
+            state: .working,
+            title: "Running",
+            project: project,
+            updatedAt: "2026-12-21T00:00:00Z"
         )
 
         var currentSource: Made90AmbientSource = .dynamic(sessions: [runningSession], config: .focus)
@@ -302,7 +292,7 @@ final class Ticket2SeamsTests: XCTestCase {
         XCTAssertFalse(allEntryIDs.contains("made90-hid"))
         XCTAssertFalse(allEntryIDs.contains("made90-commands"))
         XCTAssertFalse(allEntryIDs.contains("perm-input"))
-        XCTAssertTrue(SettingsSearchIndex.search("codex").isEmpty)
+        XCTAssertTrue(SettingsSearchIndex.search("codex micro").isEmpty)
         XCTAssertTrue(SettingsSearchIndex.search("输入监控").isEmpty)
 
         let activeSig = MenuBarStatusSignature(
