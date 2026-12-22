@@ -1,4 +1,7 @@
-# MADE90 Codex 报告级离线适配与验收
+# MADE90 Codex 报告级离线适配与验收（历史存档）
+
+> [!IMPORTANT]
+> **历史研究存档（已被 ADR 取代）**：本文档记录 2026-12-09 早期对 MADE90 Codex 模式（`0xFF00/0x01`、`v.oai.thstatus` 6 槽模型与 `--replay-codex-reports`）的离线协议验证。当前生产架构已彻底移除 `0xFF00` Codex HID 通道与回放入口，统一采用键盘**普通模式**下的 `0xFF60/0x61` Raw HID 灯控（[`Made90Lighting`](https://github.com/TsichiChang/Made90Lighting)）、内置 `agent-monitor` 四端 Harness 规范六态流与 `0…N` 空间锚点（**Anchor**）。现行架构决策请以 [`adr/0001-drop-codex-hid-for-raw-lighting-and-global-hotkeys.md`](adr/0001-drop-codex-hid-for-raw-lighting-and-global-hotkeys.md)、[`adr/0002-delegate-observation-to-agent-monitor-and-route-by-host.md`](adr/0002-delegate-observation-to-agent-monitor-and-route-by-host.md)、[`adr/0003-extract-made90-raw-lighting-as-standalone-package.md`](adr/0003-extract-made90-raw-lighting-as-standalone-package.md)、[`adr/0004-replace-six-slot-paging-with-attention-queue-anchors-and-layered-surfaces.md`](adr/0004-replace-six-slot-paging-with-attention-queue-anchors-and-layered-surfaces.md) 及最新 [`made90-hardware-setup.md`](made90-hardware-setup.md) 为准。
 
 2026-12-09。以 [官方固件 Codex 接口证据](made90-firmware-codex.md) 和 [原版 Micro 实测接口](https://github.com/eliBenven/freemicro/blob/64258eb6cc3312a43f9f9f86d87e55e0b609ccc5/docs/PROTOCOL.md) 为契约来源。目标是在没有实体 MADE90 的情况下，将模拟推进至完整的双向报告边界，而不把模拟当成官方 HIVE 或实体设备验收。
 

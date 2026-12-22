@@ -1,0 +1,504 @@
+import Foundation
+import Made90Lighting
+
+public struct DeckCommand: Codable, Identifiable, Hashable, Sendable {
+    public var id: UUID = UUID()
+    public var title: String
+    public var prompt: String
+
+    public init(id: UUID = UUID(), title: String, prompt: String) {
+        self.id = id
+        self.title = title
+        self.prompt = prompt
+    }
+
+    public static let defaults = [
+        DeckCommand(title: "Code Review", prompt: "Review the current changes. Report correctness issues and suggested fixes; do not modify files."),
+        DeckCommand(title: "运行测试", prompt: "Run the project's relevant existing tests and report the results."),
+        DeckCommand(title: "解释代码", prompt: "Explain the current implementation and any important trade-offs."),
+        DeckCommand(title: "总结进度", prompt: "Summarize the current progress, blockers, and next steps."),
+        DeckCommand(title: "检查差异", prompt: "Summarize the current code changes and any missing verification without modifying files."),
+        DeckCommand(title: "诊断问题", prompt: "Investigate the current issue and explain the likely cause. Ask before making consequential changes."),
+        DeckCommand(title: "整理计划", prompt: "Propose a concise implementation plan for the current task. Do not execute it yet.")
+    ]
+}
+
+public struct DeckProfile: Codable, Identifiable, Sendable {
+    public var id = UUID()
+    public var name: String
+    public var commands: [DeckCommand]
+    public var colors: [String: String]
+    public var ambientEnabled: Bool = true
+    public var lighting: AmbientLightingConfig?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, commands, colors, ambientEnabled, lighting
+    }
+
+    private enum LegacyCodingKeys: String, CodingKey {
+        case followSlot
+    }
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        commands: [DeckCommand],
+        colors: [String: String],
+        ambientEnabled: Bool = true,
+        lighting: AmbientLightingConfig?
+    ) {
+        self.id = id
+        self.name = name
+        self.commands = commands
+        self.colors = colors
+        self.ambientEnabled = ambientEnabled
+        self.lighting = lighting
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try values.decode(String.self, forKey: .name)
+        commands = try values.decodeIfPresent([DeckCommand].self, forKey: .commands) ?? DeckCommand.defaults
+        colors = try values.decodeIfPresent([String: String].self, forKey: .colors) ?? [:]
+        if let explicitAmbient = try values.decodeIfPresent(Bool.self, forKey: .ambientEnabled) {
+            ambientEnabled = explicitAmbient
+        } else {
+            let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
+            if let legacySlot = try legacy.decodeIfPresent(Int.self, forKey: .followSlot) {
+                ambientEnabled = (legacySlot != -1)
+            } else {
+                ambientEnabled = true
+            }
+        }
+        lighting = try values.decodeIfPresent(AmbientLightingConfig.self, forKey: .lighting)
+    }
+
+    public func matches(_ preferences: DeckPreferences) -> Bool {
+        guard colors == preferences.colors,
+              ambientEnabled == preferences.ambientEnabled,
+              commands.count == preferences.commands.count else { return false }
+        for (lhs, rhs) in zip(commands, preferences.commands) {
+            if lhs.title != rhs.title || lhs.prompt != rhs.prompt { return false }
+        }
+        return (lighting ?? .standard).normalized() == preferences.lighting.normalized()
+    }
+}
+
+public enum MenuBarDisplayStyle: String, Codable, CaseIterable, Identifiable, Sendable {
+    case smartCount
+    case statusDot
+    case iconOnly
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .smartCount: "图标与计数"
+        case .statusDot: "图标与光点"
+        case .iconOnly: "极简图标"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .smartCount: "状态光点与活跃数量"
+        case .statusDot: "仅显示状态光点"
+        case .iconOnly: "纯单色图标，最省空间"
+        }
+    }
+}
+
+public struct DeckPreferences: Codable, Sendable {
+    public var projects: [DeckProject]
+    /// `nil` = auto-detect local T3 installation; `true` / `false` = manual user override.
+    public var t3IntegrationEnabled: Bool? = nil
+    public var watchAllT3Projects: Bool = true
+    public var commands: [DeckCommand] = DeckCommand.defaults
+    public var favorites: Set<String> = []
+    public var ambientEnabled: Bool = true
+    public var globalHotkeys: Bool = false
+    public var hotkeyBindings: DeckHotkeyBindings = .init()
+    public var anchors: [DeckAnchor] = []
+    public var notifications: Bool = false
+    public var nativeAmbient: Bool = false
+    public var menuBarStyle: MenuBarDisplayStyle = .smartCount
+    public var openWindowOnLaunch: Bool = true
+    public var colors: [String: String] = [:]
+    public var lighting: AmbientLightingConfig = .standard
+    public var profiles: [DeckProfile] = []
+    public static func initial(project: String?) -> Self { .init(projects: project.map { [DeckProject(path: $0)] } ?? []) }
+
+    public init(projects: [DeckProject]) {
+        self.projects = projects
+    }
+
+    public func isT3Enabled(detectedAvailable: Bool) -> Bool {
+        t3IntegrationEnabled ?? detectedAvailable
+    }
+
+    public func shortcut(for target: DeckHotkeyTarget) -> HotkeyShortcut? {
+        switch target {
+        case .attentionQueue: hotkeyBindings.attentionQueue
+        case .quickSwitcher: hotkeyBindings.quickSwitcher
+        case .toggleDashboard: hotkeyBindings.toggleDashboard
+        case .anchor(let id): anchors.first(where: { $0.id == id })?.shortcut
+        case .t3Sidebar(digit: let digit): hotkeyBindings.t3Sidebar[digit]
+        case .t3HostCommand(let id): hotkeyBindings.t3Commands[id]
+        }
+    }
+
+    public func configuredShortcuts(includeT3: Bool) -> [(DeckHotkeyTarget, HotkeyShortcut)] {
+        var list: [(DeckHotkeyTarget, HotkeyShortcut)] = []
+        if let s = hotkeyBindings.attentionQueue { list.append((.attentionQueue, s)) }
+        if let s = hotkeyBindings.quickSwitcher { list.append((.quickSwitcher, s)) }
+        if let s = hotkeyBindings.toggleDashboard { list.append((.toggleDashboard, s)) }
+        for anchor in anchors {
+            if let s = anchor.shortcut {
+                list.append((.anchor(anchor.id), s))
+            }
+        }
+        if includeT3 {
+            for digit in 1...9 {
+                if let s = hotkeyBindings.t3Sidebar[digit] {
+                    list.append((.t3Sidebar(digit: digit), s))
+                }
+            }
+            let validCommandIDs = Set(commands.map(\.id))
+            for cmd in commands where validCommandIDs.contains(cmd.id) {
+                if let s = hotkeyBindings.t3Commands[cmd.id] {
+                    list.append((.t3HostCommand(cmd.id), s))
+                }
+            }
+        }
+        return list
+    }
+}
+
+// Older settings files may omit subsequently introduced fields or carry retired keys such as `followSlot`.
+extension DeckPreferences {
+    private enum PersistedCodingKeys: String, CodingKey {
+        case projects
+        case t3IntegrationEnabled
+        case watchAllT3Projects
+        case commands
+        case favorites
+        case ambientEnabled
+        case globalHotkeys
+        case hotkeyBindings
+        case anchors
+        case notifications
+        case nativeAmbient
+        case menuBarStyle
+        case openWindowOnLaunch
+        case colors
+        case lighting
+        case profiles
+    }
+
+    private enum LegacyCodingKeys: String, CodingKey {
+        case followSlot
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: PersistedCodingKeys.self)
+        projects = try values.decodeIfPresent([DeckProject].self, forKey: .projects) ?? []
+        t3IntegrationEnabled = try values.decodeIfPresent(Bool.self, forKey: .t3IntegrationEnabled)
+        watchAllT3Projects = try values.decodeIfPresent(Bool.self, forKey: .watchAllT3Projects) ?? true
+        commands = try values.decodeIfPresent([DeckCommand].self, forKey: .commands) ?? DeckCommand.defaults
+        favorites = try values.decodeIfPresent(Set<String>.self, forKey: .favorites) ?? []
+        if let explicitAmbient = try values.decodeIfPresent(Bool.self, forKey: .ambientEnabled) {
+            ambientEnabled = explicitAmbient
+        } else {
+            let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
+            if let legacySlot = try legacy.decodeIfPresent(Int.self, forKey: .followSlot) {
+                ambientEnabled = (legacySlot != -1)
+            } else {
+                ambientEnabled = true
+            }
+        }
+        globalHotkeys = try values.decodeIfPresent(Bool.self, forKey: .globalHotkeys) ?? false
+        hotkeyBindings = try values.decodeIfPresent(DeckHotkeyBindings.self, forKey: .hotkeyBindings) ?? .init()
+        anchors = try values.decodeIfPresent([DeckAnchor].self, forKey: .anchors) ?? []
+        notifications = try values.decodeIfPresent(Bool.self, forKey: .notifications) ?? false
+        nativeAmbient = try values.decodeIfPresent(Bool.self, forKey: .nativeAmbient) ?? false
+        menuBarStyle = try values.decodeIfPresent(MenuBarDisplayStyle.self, forKey: .menuBarStyle) ?? .smartCount
+        openWindowOnLaunch = try values.decodeIfPresent(Bool.self, forKey: .openWindowOnLaunch) ?? true
+        colors = try values.decodeIfPresent([String: String].self, forKey: .colors) ?? [:]
+        lighting = try values.decodeIfPresent(AmbientLightingConfig.self, forKey: .lighting) ?? .standard
+        profiles = try values.decodeIfPresent([DeckProfile].self, forKey: .profiles) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: PersistedCodingKeys.self)
+        try container.encode(projects, forKey: .projects)
+        try container.encodeIfPresent(t3IntegrationEnabled, forKey: .t3IntegrationEnabled)
+        try container.encode(watchAllT3Projects, forKey: .watchAllT3Projects)
+        try container.encode(commands, forKey: .commands)
+        try container.encode(favorites, forKey: .favorites)
+        try container.encode(ambientEnabled, forKey: .ambientEnabled)
+        try container.encode(globalHotkeys, forKey: .globalHotkeys)
+        try container.encode(hotkeyBindings, forKey: .hotkeyBindings)
+        try container.encode(anchors, forKey: .anchors)
+        try container.encode(notifications, forKey: .notifications)
+        try container.encode(nativeAmbient, forKey: .nativeAmbient)
+        try container.encode(menuBarStyle, forKey: .menuBarStyle)
+        try container.encode(openWindowOnLaunch, forKey: .openWindowOnLaunch)
+        try container.encode(colors, forKey: .colors)
+        try container.encode(lighting, forKey: .lighting)
+        try container.encode(profiles, forKey: .profiles)
+    }
+}
+
+public enum PreferenceEdit {
+    case addProject(String), removeProject(UUID), toggleFavorite(String)
+    case t3IntegrationEnabled(Bool?)
+    case watchAllT3Projects(Bool)
+    case commandTitle(UUID, String), commandPrompt(UUID, String), resetCommands
+    case hotkeys(Bool), notifications(Bool), nativeAmbient(Bool)
+    case setHotkey(DeckHotkeyTarget, HotkeyShortcut?)
+    case setAttentionIndicatorMode(Made90KeyIndicatorMode)
+    case upsertAnchor(DeckAnchor), removeAnchor(UUID), clearAnchors
+    case clearAllHotkeys
+    case menuBarStyle(MenuBarDisplayStyle), openWindowOnLaunch(Bool)
+    case ambientEnabled(Bool), color(DeckState, String), resetColors
+    case keyMatrixEnabled(Bool), keyMatrixBackgroundColor(String)
+    case updateLighting(AmbientLightingConfig), applyLightingPreset(AmbientLightingConfig), resetLighting
+    case saveProfile(String), updateProfile(UUID), applyProfile(UUID), removeProfile(UUID)
+}
+
+public struct LoadedPreferences {
+    public var value: DeckPreferences
+    public var warning: String?
+}
+
+/// The preference module owns validation, old-file normalization, profiles, and atomic persistence.
+/// Edits publish a new value only after it has been saved; callers cannot bypass these rules.
+public struct PreferenceStore {
+    public let url: URL
+    public struct Rejection: LocalizedError {
+        public let message: String
+        public var errorDescription: String? { message }
+    }
+    public init(url: URL) {
+        self.url = url
+    }
+    public static func standard() -> Self {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("AgentDeck", isDirectory: true)
+        return Self(url: dir.appendingPathComponent("preferences.json"))
+    }
+    public func load(defaultProject: String?) -> LoadedPreferences {
+        do {
+            let data = try Data(contentsOf: url)
+            return LoadedPreferences(value: Self.normalize(try JSONDecoder().decode(DeckPreferences.self, from: data)))
+        } catch {
+            let missing = Self.isMissing(error)
+            return LoadedPreferences(value: Self.normalize(.initial(project: defaultProject)), warning: missing ? nil : "配置无法读取；已使用默认值。请先备份或修复原文件，再修改配置。")
+        }
+    }
+    public func apply(_ edit: PreferenceEdit, to current: DeckPreferences) throws -> DeckPreferences {
+        var next = current
+        switch edit {
+        case .addProject(let path):
+            let normalized = Self.normalizedPath(path)
+            var directory: ObjCBool = false
+            guard !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, FileManager.default.fileExists(atPath: normalized, isDirectory: &directory), directory.boolValue else { throw Rejection(message: "请选择存在的项目目录。") }
+            guard !next.projects.contains(where: { $0.path == normalized }) else { throw Rejection(message: "这个项目已经添加。") }
+            next.projects.append(DeckProject(path: normalized))
+        case .removeProject(let id):
+            next.projects.removeAll { $0.id == id }
+        case .toggleFavorite(let id):
+            if next.favorites.contains(id) { next.favorites.remove(id) } else { next.favorites.insert(id) }
+        case .t3IntegrationEnabled(let value):
+            next.t3IntegrationEnabled = value
+        case .watchAllT3Projects(let value):
+            next.watchAllT3Projects = value
+        case .commandTitle(let id, let title):
+            guard let i = next.commands.firstIndex(where: { $0.id == id }) else { throw Rejection(message: "该命令已被替换。") }; next.commands[i].title = title
+        case .commandPrompt(let id, let prompt):
+            guard let i = next.commands.firstIndex(where: { $0.id == id }) else { throw Rejection(message: "该命令已被替换。") }; next.commands[i].prompt = prompt
+        case .resetCommands:
+            next.commands = Self.freshCommands(DeckCommand.defaults)
+            next.hotkeyBindings.t3Commands.removeAll()
+        case .hotkeys(let value): next.globalHotkeys = value
+        case .setHotkey(let target, let shortcut):
+            switch target {
+            case .attentionQueue:
+                next.hotkeyBindings.attentionQueue = shortcut
+            case .quickSwitcher:
+                next.hotkeyBindings.quickSwitcher = shortcut
+            case .toggleDashboard:
+                next.hotkeyBindings.toggleDashboard = shortcut
+            case .anchor(let id):
+                guard let idx = next.anchors.firstIndex(where: { $0.id == id }) else {
+                    throw Rejection(message: "目标 Anchor 不存在。")
+                }
+                next.anchors[idx].shortcut = shortcut
+            case .t3Sidebar(digit: let digit):
+                guard (1...9).contains(digit) else { throw Rejection(message: "T3 侧边栏快切编号需在 1–9 之间。") }
+                if let shortcut {
+                    next.hotkeyBindings.t3Sidebar[digit] = shortcut
+                } else {
+                    next.hotkeyBindings.t3Sidebar.removeValue(forKey: digit)
+                }
+            case .t3HostCommand(let id):
+                guard next.commands.contains(where: { $0.id == id }) else {
+                    throw Rejection(message: "目标 T3 预设动作不存在。")
+                }
+                if let shortcut {
+                    next.hotkeyBindings.t3Commands[id] = shortcut
+                } else {
+                    next.hotkeyBindings.t3Commands.removeValue(forKey: id)
+                }
+            }
+        case .setAttentionIndicatorMode(let mode):
+            next.hotkeyBindings.attentionQueueIndicatorMode = mode
+        case .upsertAnchor(let anchor):
+            var normalizedAnchor = anchor
+            if case .workspace(let rawPath, let preferredHost) = anchor.target {
+                let clean = Self.normalizedPath(rawPath)
+                guard !rawPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw Rejection(message: "Anchor 工作区路径不能为空。")
+                }
+                normalizedAnchor.target = .workspace(path: clean, preferredHost: preferredHost)
+            }
+            if let existingIndex = next.anchors.firstIndex(where: { $0.id == normalizedAnchor.id }) {
+                next.anchors[existingIndex] = normalizedAnchor
+            } else {
+                next.anchors.append(normalizedAnchor)
+            }
+        case .removeAnchor(let id):
+            next.anchors.removeAll { $0.id == id }
+        case .clearAnchors:
+            next.anchors.removeAll()
+        case .clearAllHotkeys:
+            next.hotkeyBindings.attentionQueue = nil
+            next.hotkeyBindings.quickSwitcher = nil
+            next.hotkeyBindings.toggleDashboard = nil
+            next.hotkeyBindings.t3Sidebar.removeAll()
+            next.hotkeyBindings.t3Commands.removeAll()
+            for idx in next.anchors.indices {
+                next.anchors[idx].shortcut = nil
+            }
+        case .notifications(let value): next.notifications = value
+        case .nativeAmbient(let value): next.nativeAmbient = value
+        case .menuBarStyle(let style): next.menuBarStyle = style
+        case .openWindowOnLaunch(let value): next.openWindowOnLaunch = value
+        case .ambientEnabled(let value): next.ambientEnabled = value
+        case .color(let state, let raw):
+            guard let color = Self.validColor(raw) else { throw Rejection(message: "颜色必须为六位 RGB HEX。") }; next.colors[state.rawValue] = color
+        case .resetColors: next.colors.removeAll()
+        case .keyMatrixEnabled(let value):
+            next.lighting.keyMatrixEnabled = value
+        case .keyMatrixBackgroundColor(let raw):
+            guard let color = Self.validColor(raw) else { throw Rejection(message: "底色必须为六位 RGB HEX。") }
+            next.lighting.keyMatrixBackgroundColor = color
+        case .updateLighting(let config): next.lighting = config.normalized()
+        case .applyLightingPreset(let config):
+            next.ambientEnabled = true
+            var merged = config.normalized()
+            merged.keyMatrixEnabled = next.lighting.keyMatrixEnabled
+            merged.keyMatrixBackgroundColor = next.lighting.keyMatrixBackgroundColor
+            next.lighting = merged
+        case .resetLighting: next.lighting = .standard
+        case .saveProfile(let raw):
+            let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { throw Rejection(message: "请输入配置档名称。") }
+            next.profiles.append(DeckProfile(name: name, commands: Self.freshCommands(next.commands), colors: next.colors, ambientEnabled: next.ambientEnabled, lighting: next.lighting.normalized()))
+        case .updateProfile(let id):
+            guard let i = next.profiles.firstIndex(where: { $0.id == id }) else { throw Rejection(message: "该配置档不存在。") }
+            next.profiles[i].commands = Self.freshCommands(next.commands)
+            next.profiles[i].colors = next.colors
+            next.profiles[i].ambientEnabled = next.ambientEnabled
+            next.profiles[i].lighting = next.lighting.normalized()
+        case .applyProfile(let id):
+            guard let profile = next.profiles.first(where: { $0.id == id }) else { throw Rejection(message: "该配置档不存在。") }
+            next.commands = Self.freshCommands(profile.commands); next.colors = profile.colors; next.ambientEnabled = profile.ambientEnabled
+            if let savedLighting = profile.lighting { next.lighting = savedLighting.normalized() }
+        case .removeProfile(let id): next.profiles.removeAll { $0.id == id }
+        }
+        next = Self.normalize(next)
+        try persist(next)
+        return next
+    }
+    private static func isMissing(_ error: Error) -> Bool {
+        let cocoa = error as NSError
+        return cocoa.domain == NSCocoaErrorDomain && cocoa.code == NSFileReadNoSuchFileError
+    }
+    private func persist(_ preferences: DeckPreferences) throws {
+        // Never overwrite a file that this version cannot read.
+        do {
+            _ = try JSONDecoder().decode(DeckPreferences.self, from: Data(contentsOf: url))
+        } catch where Self.isMissing(error) {
+            // First save.
+        } catch {
+            throw Rejection(message: "原配置无法读取，未覆盖。请先备份或修复 preferences.json。")
+        }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(preferences).write(to: url, options: .atomic)
+    }
+    private static func normalizedPath(_ path: String) -> String { URL(fileURLWithPath: (path as NSString).expandingTildeInPath).standardizedFileURL.path }
+    private static func validColor(_ raw: String) -> String? {
+        DeckColorHex.normalizedHex(raw)
+    }
+    private static func normalizedColors(_ colors: [String: String]) -> [String: String] {
+        var migrated: [String: String] = [:]
+        for (rawKey, rawColor) in colors {
+            guard let state = DeckState.migrateLegacyKey(rawKey),
+                  let valid = validColor(rawColor) else { continue }
+            if rawKey == state.rawValue || migrated[state.rawValue] == nil {
+                migrated[state.rawValue] = valid
+            }
+        }
+        return migrated
+    }
+    private static func freshCommands(_ commands: [DeckCommand]) -> [DeckCommand] {
+        commands.map { DeckCommand(title: $0.title, prompt: $0.prompt) }
+    }
+    private static func normalizedCommands(_ commands: [DeckCommand]) -> [DeckCommand] {
+        var result = Array(commands.prefix(DeckCommand.defaults.count))
+        if result.count < DeckCommand.defaults.count { result += DeckCommand.defaults.dropFirst(result.count) }
+        var ids = Set<UUID>()
+        return result.map { command in
+            var copy = command; if !ids.insert(copy.id).inserted { copy.id = UUID(); ids.insert(copy.id) }; return copy
+        }
+    }
+    private static func normalize(_ value: DeckPreferences) -> DeckPreferences {
+        var next = value, paths = Set<String>(), projectIDs = Set<UUID>(), profileIDs = Set<UUID>()
+        next.projects = value.projects.compactMap { project in
+            guard !project.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            var copy = project; copy.path = normalizedPath(copy.path)
+            guard paths.insert(copy.path).inserted else { return nil }
+            if !projectIDs.insert(copy.id).inserted { copy.id = UUID(); projectIDs.insert(copy.id) }
+            return copy
+        }
+        next.commands = normalizedCommands(value.commands)
+        next.colors = normalizedColors(value.colors)
+        next.lighting = value.lighting.normalized()
+        let validCommandIDs = Set(next.commands.map(\.id))
+        next.hotkeyBindings.t3Commands = next.hotkeyBindings.t3Commands.filter { validCommandIDs.contains($0.key) }
+        next.hotkeyBindings.t3Sidebar = next.hotkeyBindings.t3Sidebar.filter { (1...9).contains($0.key) }
+        var anchorIDs = Set<UUID>()
+        next.anchors = value.anchors.map { anchor in
+            var copy = anchor
+            if !anchorIDs.insert(copy.id).inserted {
+                copy.id = UUID()
+                anchorIDs.insert(copy.id)
+            }
+            if case .workspace(let path, let host) = copy.target {
+                copy.target = .workspace(path: normalizedPath(path), preferredHost: host)
+            }
+            return copy
+        }
+        next.profiles = value.profiles.compactMap { profile in
+            var copy = profile
+            copy.name = copy.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !copy.name.isEmpty else { return nil }
+            if !profileIDs.insert(copy.id).inserted { copy.id = UUID(); profileIDs.insert(copy.id) }
+            copy.commands = normalizedCommands(copy.commands); copy.colors = normalizedColors(copy.colors)
+            return copy
+        }
+        return next
+    }
+}
