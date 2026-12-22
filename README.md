@@ -96,7 +96,7 @@ swift test
 | [`Sources/AgentDeckCore/DeckView.swift`](Sources/AgentDeckCore/DeckView.swift) | 主窗口自适应标签导航（控制台 / 可选预设动作 / 灯光）、实时遥测计数、状态栏重连与 `ConfirmationSheet` |
 | [`Sources/AgentDeckCore/DashboardView.swift`](Sources/AgentDeckCore/DashboardView.swift) | 无上限并发活跃会话舞台、多维 Harness/Host/工作区筛选、快捷预设动作面板与右侧会话检视器 |
 | [`Sources/AgentDeckCore/LightingView.swift`](Sources/AgentDeckCore/LightingView.swift) | 201-LED 实时光学预览台、状态优先级拖拽排序、过渡微调与共享 `Made90KeyMatrixSectionCard` |
-| [`Sources/AgentDeckCore/MenuBarController.swift`](Sources/AgentDeckCore/MenuBarController.swift) | 动态菜单栏图标绘制（`StatusBarIconRenderer`）、非抢焦浮窗定位、键盘监听与右键快捷菜单 |
+| [`Sources/AgentDeckCore/MenuBarController.swift`](Sources/AgentDeckCore/MenuBarController.swift) | 动态菜单栏图标表面（`StatusBarIconSurface`）、非抢焦浮窗定位、键盘监听与右键快捷菜单 |
 | [`Sources/AgentDeckCore/MenuBarPopoverView.swift`](Sources/AgentDeckCore/MenuBarPopoverView.swift) | 菜单栏双层会话视图（`PopoverInteractionModel`：顶部待处理队列 + 并发会话列表）与内联指令抽屉 |
 | [`Sources/AgentDeckCore/SettingsWindowController.swift`](Sources/AgentDeckCore/SettingsWindowController.swift) | 独立 macOS 设置窗口控制器、全文搜索索引 `SettingsSearchIndex` 与 `SMAppService` 开机自启管理 |
 | [`Sources/AgentDeckCore/SettingsView.swift`](Sources/AgentDeckCore/SettingsView.swift) | 预设动作编辑器（`CommandsView`）与七分区原生设置界面（含四端 Harness 接入向导、Anchor 工作台与自由热键录制器） |

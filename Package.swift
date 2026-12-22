@@ -17,7 +17,7 @@ let package = Package(
         )
     ],
     dependencies: [
-        .package(url: "https://github.com/TsichiChang/Made90Lighting.git", from: "0.1.0")
+        .package(url: "https://github.com/TsichiChang/Made90Lighting.git", from: "0.1.1")
     ],
     targets: [
         .target(

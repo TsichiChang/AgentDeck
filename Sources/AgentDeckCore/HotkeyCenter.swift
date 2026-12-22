@@ -206,6 +206,60 @@ public enum HotkeyBindOutcome: Equatable, Sendable {
     case rejected(HotkeyConflictKind)
 }
 
+/// Manages macOS `PushSymbolicHotKeyMode(kHIHotKeyModeAllDisabled)` / `PopSymbolicHotKeyMode` cleanly
+/// across interactive shortcut recording sessions so closing or minimizing Settings can never leak
+/// disabled system symbolic hotkeys (Spotlight, Screenshots, Mission Control).
+@MainActor
+public protocol SymbolicHotKeyModeManaging: AnyObject {
+    func suspendSystemSymbolicHotKeys()
+    func resumeSystemSymbolicHotKeys()
+}
+
+@MainActor
+public final class NoopSymbolicHotKeyModeManager: SymbolicHotKeyModeManaging {
+    public private(set) var isSuspended: Bool = false
+    public private(set) var suspendCount: Int = 0
+    public private(set) var resumeCount: Int = 0
+
+    public init() {}
+
+    public func suspendSystemSymbolicHotKeys() {
+        guard !isSuspended else { return }
+        isSuspended = true
+        suspendCount += 1
+    }
+
+    public func resumeSystemSymbolicHotKeys() {
+        guard isSuspended else { return }
+        isSuspended = false
+        resumeCount += 1
+    }
+}
+
+@MainActor
+public final class MacSymbolicHotKeyModeManager: SymbolicHotKeyModeManaging {
+    nonisolated(unsafe) private var token: UnsafeMutableRawPointer?
+
+    public init() {}
+
+    public func suspendSystemSymbolicHotKeys() {
+        guard token == nil else { return }
+        token = PushSymbolicHotKeyMode(OptionBits(kHIHotKeyModeAllDisabled))
+    }
+
+    public func resumeSystemSymbolicHotKeys() {
+        guard let current = token else { return }
+        token = nil
+        PopSymbolicHotKeyMode(current)
+    }
+
+    deinit {
+        if let token {
+            PopSymbolicHotKeyMode(token)
+        }
+    }
+}
+
 /// Manages 3-layer global hotkey validation, Carbon registration lifecycle, recorder suspension, and silent action dispatch.
 @MainActor
 public final class HotkeyCenter: ObservableObject {
@@ -218,6 +272,8 @@ public final class HotkeyCenter: ObservableObject {
     public let store: DeckStore
     private let registrar: any CarbonHotkeyRegistering
     private let symbolicProvider: any SymbolicHotKeyProviding
+    private let symbolicModeManager: any SymbolicHotKeyModeManaging
+    private var activeRecorderCleanup: (() -> Void)?
     private var tokenByTarget: [DeckHotkeyTarget: HotkeyRegistrationToken] = [:]
     private var comboByToken: [HotkeyRegistrationToken: HotkeyKeyCombo] = [:]
     private var nextToken: HotkeyRegistrationToken = 1
@@ -250,26 +306,34 @@ public final class HotkeyCenter: ObservableObject {
     public init(
         store: DeckStore,
         registrar: any CarbonHotkeyRegistering = NoopCarbonHotkeyRegistrar(),
-        symbolicProvider: any SymbolicHotKeyProviding = NoopSymbolicHotKeyProvider()
+        symbolicProvider: any SymbolicHotKeyProviding = NoopSymbolicHotKeyProvider(),
+        symbolicModeManager: any SymbolicHotKeyModeManaging = NoopSymbolicHotKeyModeManager()
     ) {
         self.store = store
         self.registrar = registrar
         self.symbolicProvider = symbolicProvider
+        self.symbolicModeManager = symbolicModeManager
         self.registrar.onHotKeyPressed = { [weak self] token in
             self?.handlePressed(token: token)
         }
     }
 
-    /// Temporarily unregisters active Carbon `EventHotKeyRef`s during interactive key recording so pressing an
-    /// already-bound shortcut reaches the recorder's local event monitor (for Layer-1 conflict feedback) instead
-    /// of firing the active hotkey action, restoring registrations when recording finishes or cancels.
+    /// Temporarily unregisters active Carbon `EventHotKeyRef`s and suspends macOS system symbolic hotkeys
+    /// during interactive key recording so pressing an already-bound shortcut reaches the recorder's local
+    /// event monitor (for Layer-1 conflict feedback) instead of firing the active hotkey action, restoring
+    /// registrations and system symbolic hotkeys when recording finishes, cancels, or the Settings window closes.
     public func setRecordingSuspended(_ suspended: Bool) {
         guard isRecordingSuspended != suspended else { return }
         isRecordingSuspended = suspended
         if suspended {
             unregisterAll()
+            symbolicModeManager.suspendSystemSymbolicHotKeys()
         } else {
+            let cleanup = activeRecorderCleanup
+            activeRecorderCleanup = nil
+            cleanup?()
             activeRecordingTarget = nil
+            symbolicModeManager.resumeSystemSymbolicHotKeys()
             let existingIssues = issuesByTarget
             sync()
             if !existingIssues.isEmpty {
@@ -282,22 +346,31 @@ public final class HotkeyCenter: ObservableObject {
         }
     }
 
-    /// Coordinates a single active `ShortcutRecorderButton` across Settings while suspending Carbon hotkeys.
-    public func beginRecording(for target: DeckHotkeyTarget) {
+    /// Coordinates a single active `ShortcutRecorderButton` across Settings while suspending Carbon and symbolic hotkeys.
+    public func beginRecording(for target: DeckHotkeyTarget, onCleanup: (() -> Void)? = nil) {
+        let previousCleanup = activeRecorderCleanup
+        activeRecorderCleanup = nil
+        previousCleanup?()
         activeRecordingTarget = target
+        activeRecorderCleanup = onCleanup
         if !isRecordingSuspended {
             setRecordingSuspended(true)
         }
     }
 
-    /// Ends recording for `target` (or unconditionally if `target == nil`) and restores active Carbon hotkeys.
+    /// Ends recording for `target` (or unconditionally if `target == nil`) and restores active Carbon and symbolic hotkeys.
     public func endRecording(for target: DeckHotkeyTarget? = nil) {
         if let target, let active = activeRecordingTarget, active != target {
             return
         }
+        let cleanup = activeRecorderCleanup
+        activeRecorderCleanup = nil
+        cleanup?()
         activeRecordingTarget = nil
         if isRecordingSuspended {
             setRecordingSuspended(false)
+        } else {
+            symbolicModeManager.resumeSystemSymbolicHotKeys()
         }
     }
 

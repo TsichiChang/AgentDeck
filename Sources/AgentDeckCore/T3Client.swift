@@ -43,29 +43,56 @@ public struct NoopT3HostActionService: T3Serving {
 public typealias NoopT3Client = NoopT3HostActionService
 
 public struct T3HostActionService: T3Serving, Sendable {
-    public let executable: String
+    private let pinnedExecutable: String?
+    private let homeDirectory: String
+    private let environment: [String: String]?
     private let stateDatabasePath: String?
 
+    public var executable: String {
+        if let pinnedExecutable {
+            return pinnedExecutable
+        }
+        let env = environment ?? ProcessInfo.processInfo.environment
+        let candidates = T3Paths.cliCandidates(homeDirectory: homeDirectory, environment: env)
+        return T3Paths.resolveCLIExecutable(
+            homeDirectory: homeDirectory,
+            environment: env,
+            explicitCandidates: candidates
+        ) ?? candidates.first ?? "/usr/local/bin/t3"
+    }
+
     public init(executable: String, stateDatabasePath: String? = nil) {
-        self.executable = executable
+        self.pinnedExecutable = executable
+        self.homeDirectory = FileManager.default.homeDirectoryForCurrentUser.path
+        self.environment = nil
+        self.stateDatabasePath = stateDatabasePath
+    }
+
+    private init(
+        homeDirectory: String,
+        environment: [String: String]?,
+        stateDatabasePath: String?
+    ) {
+        self.pinnedExecutable = nil
+        self.homeDirectory = homeDirectory
+        self.environment = environment
         self.stateDatabasePath = stateDatabasePath
     }
 
     public static func discover(
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String]? = nil
     ) -> Self {
-        let candidates = T3Paths.cliCandidates(homeDirectory: homeDirectory, environment: environment)
-        let chosen = T3Paths.resolveCLIExecutable(
-            homeDirectory: homeDirectory,
-            environment: environment,
-            explicitCandidates: candidates
-        ) ?? candidates.first ?? "/usr/local/bin/t3"
-        let hasExplicitOverride = environment["AGENTDECK_T3"]?.nonEmptyTrimmed != nil
+        let effectiveEnv = environment ?? ProcessInfo.processInfo.environment
+        let hasExplicitOverride = effectiveEnv["AGENTDECK_T3"]?.nonEmptyTrimmed != nil
         let dbPath: String? = hasExplicitOverride
             ? nil
-            : T3Paths.stateDatabasePath(homeDirectory: homeDirectory, environment: environment)
-        return Self(executable: chosen, stateDatabasePath: dbPath)
+            : T3Paths.stateDatabasePath(homeDirectory: homeDirectory, environment: effectiveEnv)
+        return Self(
+            homeDirectory: homeDirectory,
+            environment: environment,
+            stateDatabasePath: dbPath
+        )
     }
 
     public func listProjects() async -> [DeckProject] {
@@ -98,38 +125,32 @@ public struct T3HostActionService: T3Serving, Sendable {
 
     /// Strictly read-only discovery of active T3 project folders from T3 Code's local database.
     public static func readProjects(databasePath: String) -> [DeckProject] {
-        guard FileManager.default.isReadableFile(atPath: databasePath) else { return [] }
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(databasePath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK, let db else {
-            if let db { sqlite3_close(db) }
-            return []
-        }
-        defer { sqlite3_close(db) }
-        sqlite3_busy_timeout(db, 200)
-        let sql = """
-        SELECT project_id, workspace_root
-        FROM projection_projects
-        WHERE deleted_at IS NULL AND archived_at IS NULL
-        ORDER BY updated_at DESC
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
-        defer { sqlite3_finalize(stmt) }
-        var seen = Set<String>()
-        var projects: [DeckProject] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            guard let pathPtr = sqlite3_column_text(stmt, 1) else { continue }
-            let normalized = normalizePath(String(cString: pathPtr))
-            var isDir: ObjCBool = false
-            guard !normalized.isEmpty,
-                  FileManager.default.fileExists(atPath: normalized, isDirectory: &isDir),
-                  isDir.boolValue,
-                  seen.insert(normalized).inserted else { continue }
-            let rawID = sqlite3_column_text(stmt, 0).map { String(cString: $0) }
-            let id = stableProjectID(rawID: rawID, normalizedPath: normalized)
-            projects.append(DeckProject(id: id, path: normalized))
-        }
-        return projects
+        ReadOnlySQLiteSnapshotCache<[DeckProject]>.withReadOnlyDatabase(at: databasePath, busyTimeoutMs: 200) { db in
+            let sql = """
+            SELECT project_id, workspace_root
+            FROM projection_projects
+            WHERE deleted_at IS NULL AND archived_at IS NULL
+            ORDER BY updated_at DESC
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            var seen = Set<String>()
+            var projects: [DeckProject] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let pathPtr = sqlite3_column_text(stmt, 1) else { continue }
+                let normalized = T3Paths.normalizePath(String(cString: pathPtr))
+                var isDir: ObjCBool = false
+                guard !normalized.isEmpty,
+                      FileManager.default.fileExists(atPath: normalized, isDirectory: &isDir),
+                      isDir.boolValue,
+                      seen.insert(normalized).inserted else { continue }
+                let rawID = sqlite3_column_text(stmt, 0).map { String(cString: $0) }
+                let id = stableProjectID(rawID: rawID, normalizedPath: normalized)
+                projects.append(DeckProject(id: id, path: normalized))
+            }
+            return projects
+        } ?? []
     }
 
     private struct RawThreadCommandResponse: Decodable {
@@ -166,11 +187,12 @@ public struct T3HostActionService: T3Serving, Sendable {
     }
 
     private func invoke(_ args: [String], input: String? = nil, timeout: TimeInterval = 10) async throws -> Data {
-        guard FileManager.default.isExecutableFile(atPath: executable) else {
-            throw T3Failure(message: "找不到 T3 CLI：\(executable)")
+        let resolvedExecutable = executable
+        guard FileManager.default.isExecutableFile(atPath: resolvedExecutable) else {
+            throw T3Failure(message: "找不到 T3 CLI：\(resolvedExecutable)")
         }
         let output = try await SubprocessRunner.runAsync(
-            executable: executable,
+            executable: resolvedExecutable,
             arguments: args,
             stdinData: Data((input ?? "").utf8),
             timeout: timeout,

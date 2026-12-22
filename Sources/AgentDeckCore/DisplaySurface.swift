@@ -8,12 +8,15 @@ public enum DeckColorHex {
         let utf8 = raw.utf8
         var start = utf8.startIndex
         var end = utf8.endIndex
-        while start < end && (utf8[start] == 0x23 || utf8[start] == 0x20) {
+        while start < end && utf8[start] == 0x20 {
             start = utf8.index(after: start)
         }
         while end > start {
             let prev = utf8.index(before: end)
-            if utf8[prev] == 0x23 || utf8[prev] == 0x20 { end = prev } else { break }
+            if utf8[prev] == 0x20 { end = prev } else { break }
+        }
+        if start < end && utf8[start] == 0x23 {
+            start = utf8.index(after: start)
         }
         guard utf8.distance(from: start, to: end) == 6 else { return nil }
         var storage: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0, 0, 0)
@@ -31,38 +34,8 @@ public enum DeckColorHex {
     }
 
     public static func rgbValue(_ hex: String) -> UInt32? {
-        let utf8 = hex.utf8
-        var start = utf8.startIndex
-        var end = utf8.endIndex
-        while start < end && utf8[start] == 0x20 {
-            start = utf8.index(after: start)
-        }
-        while end > start {
-            let prev = utf8.index(before: end)
-            if utf8[prev] == 0x20 { end = prev } else { break }
-        }
-        if start < end && utf8[start] == 0x23 {
-            start = utf8.index(after: start)
-        }
-        guard utf8.distance(from: start, to: end) == 6 else { return nil }
-        var value: UInt32 = 0
-        var cursor = start
-        for _ in 0..<6 {
-            let byte = utf8[cursor]
-            let nibble: UInt32
-            if byte >= 48 && byte <= 57 {
-                nibble = UInt32(byte - 48)
-            } else if byte >= 65 && byte <= 70 {
-                nibble = UInt32(byte - 55)
-            } else if byte >= 97 && byte <= 102 {
-                nibble = UInt32(byte - 87)
-            } else {
-                return nil
-            }
-            value = (value << 4) | nibble
-            cursor = utf8.index(after: cursor)
-        }
-        return value
+        guard let normalized = normalizedHex(hex) else { return nil }
+        return UInt32(normalized, radix: 16)
     }
 
     public static func rgbBytes(_ hex: String) -> (UInt8, UInt8, UInt8)? {

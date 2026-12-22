@@ -292,7 +292,10 @@ public struct NoopWorkspaceHostProbe: WorkspaceHostProbing {
 }
 
 /// Live Darwin workspace-to-Host fallback combining zero-TCC `proc_pidinfo(PROC_PIDVNODEPATHINFO)` cwd/process
-/// ancestry matching with bounded public CLI multiplexer queries (`tmux`, `wezterm`, `kitten`) and running IDEs.
+/// ancestry matching with bounded public CLI multiplexer queries (`tmux`, `wezterm`, `kitten`).
+///
+/// Refreshes asynchronously off `@MainActor` by default so snapshot ingestion never blocks the UI thread,
+/// and intentionally omits any "sole running IDE" guess so status-only terminals are never misclassified.
 public final class SystemWorkspaceHostProbe: WorkspaceHostProbing, @unchecked Sendable {
     public struct WorkspaceHostCandidate: Equatable, Sendable {
         public let workspacePath: String
@@ -307,36 +310,42 @@ public final class SystemWorkspaceHostProbe: WorkspaceHostProbing, @unchecked Se
     private let processInspector: any ProcessInspecting
     private let listProcessCWDs: @Sendable () -> [(pid: Int, cwd: String)]
     private let listMultiplexerEntries: @Sendable () -> [WorkspaceHostCandidate]
-    private let runningEditorBundles: @Sendable () -> [String]
     private let cacheTTL: Duration
     private let nowProvider: @Sendable () -> ContinuousClock.Instant
+    private let synchronousRefresh: Bool
 
     private let lock = NSLock()
     private var lastCapturedAt: ContinuousClock.Instant?
     private var cachedCandidates: [WorkspaceHostCandidate] = []
-    private var cachedEditors: [String] = []
+    private var refreshInFlight = false
+    private var onInventoryUpdatedHandler: (@Sendable () -> Void)?
+
+    public var onInventoryUpdated: (@Sendable () -> Void)? {
+        get { lock.withLock { onInventoryUpdatedHandler } }
+        set { lock.withLock { onInventoryUpdatedHandler = newValue } }
+    }
 
     public init(
         processInspector: any ProcessInspecting = SysctlProcessInspector(),
-        cacheTTL: Duration = .seconds(2),
+        cacheTTL: Duration = .seconds(5),
+        synchronousRefresh: Bool = false,
         nowProvider: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
         listProcessCWDs: (@Sendable () -> [(pid: Int, cwd: String)])? = nil,
-        listMultiplexerEntries: (@Sendable () -> [WorkspaceHostCandidate])? = nil,
-        runningEditorBundles: (@Sendable () -> [String])? = nil
+        listMultiplexerEntries: (@Sendable () -> [WorkspaceHostCandidate])? = nil
     ) {
         self.processInspector = processInspector
         self.cacheTTL = cacheTTL
+        self.synchronousRefresh = synchronousRefresh
         self.nowProvider = nowProvider
         self.listProcessCWDs = listProcessCWDs ?? Self.discoverDarwinProcessCWDs
         self.listMultiplexerEntries = listMultiplexerEntries ?? { Self.discoverMultiplexerPanes(processInspector: processInspector) }
-        self.runningEditorBundles = runningEditorBundles ?? Self.discoverRunningEditorBundles
     }
 
     public func resolveHost(forWorkspacePath workspacePath: String) -> DeckHost? {
         let target = T3Paths.normalizePath(workspacePath)
         guard !target.isEmpty, target != "/" else { return nil }
 
-        let (candidates, editors) = snapshotInventory()
+        let candidates = currentInventoryAndScheduleRefreshIfNeeded()
 
         var bestHost: DeckHost?
         var bestScore = Int.min
@@ -352,38 +361,57 @@ public final class SystemWorkspaceHostProbe: WorkspaceHostProbing, @unchecked Se
             }
         }
 
-        if let bestHost {
-            return bestHost
-        }
-
-        // Unambiguous single running editor fallback (Cursor > VS Code > Zed) when no terminal/multiplexer owns the path
-        if editors.count == 1, let soleEditor = editors.first {
-            switch soleEditor {
-            case "com.todesktop.230313mzl4w4u92":
-                return .cursor(workspacePath: target)
-            case "com.microsoft.VSCode":
-                return .vscode(workspacePath: target)
-            case "dev.zed.Zed":
-                return .zed(workspacePath: target)
-            default:
-                break
-            }
-        }
-
-        return nil
+        return bestHost
     }
 
-    private func snapshotInventory() -> ([WorkspaceHostCandidate], [String]) {
+    private func currentInventoryAndScheduleRefreshIfNeeded() -> [WorkspaceHostCandidate] {
         let now = nowProvider()
-        if let cached = lock.withLock({ () -> ([WorkspaceHostCandidate], [String])? in
-            if let last = lastCapturedAt, last.duration(to: now) < cacheTTL {
-                return (cachedCandidates, cachedEditors)
+        let state: (candidates: [WorkspaceHostCandidate], shouldRefresh: Bool) = lock.withLock {
+            let expired = lastCapturedAt.map { $0.duration(to: now) >= cacheTTL } ?? true
+            if !expired {
+                return (cachedCandidates, false)
             }
-            return nil
-        }) {
-            return cached
+            if synchronousRefresh {
+                return (cachedCandidates, true)
+            }
+            if refreshInFlight {
+                return (cachedCandidates, false)
+            }
+            refreshInFlight = true
+            return (cachedCandidates, true)
         }
 
+        guard state.shouldRefresh else {
+            return state.candidates
+        }
+
+        if synchronousRefresh {
+            let collected = collectInventory()
+            lock.withLock {
+                lastCapturedAt = nowProvider()
+                cachedCandidates = collected
+            }
+            return collected
+        }
+
+        Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            let collected = self.collectInventory()
+            let (changed, callback): (Bool, (@Sendable () -> Void)?) = self.lock.withLock {
+                let didChange = (self.cachedCandidates != collected)
+                self.cachedCandidates = collected
+                self.lastCapturedAt = self.nowProvider()
+                self.refreshInFlight = false
+                return (didChange, self.onInventoryUpdatedHandler)
+            }
+            if changed {
+                callback?()
+            }
+        }
+        return state.candidates
+    }
+
+    private func collectInventory() -> [WorkspaceHostCandidate] {
         var collected: [WorkspaceHostCandidate] = []
         let selfPID = Int(ProcessInfo.processInfo.processIdentifier)
 
@@ -395,20 +423,16 @@ public final class SystemWorkspaceHostProbe: WorkspaceHostProbing, @unchecked Se
                 workspacePath: normalizedCWD,
                 processInspector: processInspector
             )
-            if host.supportsJump && host.kind != .t3 && host.kind != .codexDesktop {
+            // Keep both jumpable non-T3/non-Codex Hosts AND explicit status-only terminals (`Ghostty`, `iTerm2`,
+            // `Terminal.app`) so a workspace owned by a status-only terminal is accurately reported instead of
+            // falling through to an unrelated editor.
+            if host.kind != .t3 && host.kind != .codexDesktop && host.kind != .unknownTerminal {
                 collected.append(WorkspaceHostCandidate(workspacePath: normalizedCWD, host: host))
             }
         }
 
         collected.append(contentsOf: listMultiplexerEntries())
-        let editors = runningEditorBundles()
-
-        lock.withLock {
-            lastCapturedAt = now
-            cachedCandidates = collected
-            cachedEditors = editors
-        }
-        return (collected, editors)
+        return collected
     }
 
     private static func pathMatchScore(target: String, candidate: String) -> Int? {
@@ -435,6 +459,7 @@ public final class SystemWorkspaceHostProbe: WorkspaceHostProbing, @unchecked Se
         case .cursor: 35
         case .vscode: 30
         case .zed: 30
+        case .statusOnly(let kind, _, _) where kind != .unknownTerminal: 10
         default: 0
         }
     }
@@ -519,8 +544,9 @@ public final class SystemWorkspaceHostProbe: WorkspaceHostProbing, @unchecked Se
         }
 
         // 2. WezTerm panes (`wezterm cli list --format json`)
-        if let wezBin = findCLI("wezterm", extras: ["/Applications/WezTerm.app/Contents/MacOS/wezterm"]),
-           NSWorkspace.shared.runningApplications.contains(where: { $0.bundleIdentifier == "com.github.wez.wezterm" }) {
+        if let wezBin = findCLI("wezterm", extras: HostRouter.weztermCandidates),
+           let wezBundle = DeckHostKind.wezterm.bundleIdentifier,
+           NSWorkspace.shared.runningApplications.contains(where: { $0.bundleIdentifier == wezBundle }) {
             if let out = try? SubprocessRunner.runSync(
                 executable: wezBin,
                 arguments: ["cli", "list", "--format", "json"],
@@ -549,8 +575,9 @@ public final class SystemWorkspaceHostProbe: WorkspaceHostProbing, @unchecked Se
         }
 
         // 3. kitty windows (`kitten @ ls`)
-        if let kittenBin = findCLI("kitten", extras: ["/Applications/kitty.app/Contents/MacOS/kitten"]),
-           NSWorkspace.shared.runningApplications.contains(where: { $0.bundleIdentifier == "net.kovidgoyal.kitty" }) {
+        if let kittenBin = findCLI("kitten", extras: HostRouter.kittyCandidates),
+           let kittyBundle = DeckHostKind.kitty.bundleIdentifier,
+           NSWorkspace.shared.runningApplications.contains(where: { $0.bundleIdentifier == kittyBundle }) {
             if let out = try? SubprocessRunner.runSync(
                 executable: kittenBin,
                 arguments: ["@", "ls"],
@@ -580,18 +607,6 @@ public final class SystemWorkspaceHostProbe: WorkspaceHostProbing, @unchecked Se
         }
 
         return entries
-    }
-
-    private static func discoverRunningEditorBundles() -> [String] {
-        let supported = [
-            "com.todesktop.230313mzl4w4u92",
-            "com.microsoft.VSCode",
-            "dev.zed.Zed"
-        ]
-        let runningIDs = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
-        return supported.filter { bundle in
-            runningIDs.contains { $0 == bundle || $0.hasPrefix(bundle + ".") }
-        }
     }
 }
 
@@ -642,6 +657,12 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
         self.codexOriginatorReader = codexOriginatorReader
         self.processInspector = processInspector
         self.workspaceHostProbe = workspaceHostProbe
+    }
+
+    public func setWorkspaceProbeUpdatedHandler(_ handler: (@Sendable () -> Void)?) {
+        if let systemProbe = workspaceHostProbe as? SystemWorkspaceHostProbe {
+            systemProbe.onInventoryUpdated = handler
+        }
     }
 
     public static func live(

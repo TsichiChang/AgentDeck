@@ -27,9 +27,9 @@ export function fingerprint(pid, shared = false) {
   if (time != null) return { pid, started_at: new Date(time).toISOString(), shared }
 }
 
-const TRANSIENT_HOOK_SHELL_RE = /^(?:\/(?:usr\/)?bin\/)?(?:sh|zsh|bash|dash)\s+-c\b/
+const TRANSIENT_HOOK_SHELL_RE = /^(?:\/usr\/bin\/env\s+(?:-\S+\s+)*)?(?:\/(?:[\w.-]+\/)*)?(?:sh|zsh|bash|dash|fish|ksh|tcsh|csh)\s+(?:(?:--login|--interactive|-l|-i)\s+)*-[a-zA-Z]*c[a-zA-Z]*\b/
 
-export function callerFingerprint(ppid = process.ppid, shared = false) {
+export function callerFingerprint(ppid = process.ppid, shared = true) {
   if (!Number.isSafeInteger(ppid) || ppid <= 1 || ppid > 0x7fffffff) return undefined
   let targetPid = ppid
   try {

@@ -1,6 +1,6 @@
 # 弃用 MADE90 Codex 专有 HID 协议，改用 Raw HID 灯控与全局快捷键输入
 
-尽管 MADE90 固件原生内置了 OpenAI Codex Micro 兼容的 `0xFF00` HID 通道（支持 `AG00–AG05` 按键上报与 `v.oai.thstatus` 六键状态灯）且已完成真机有线验收，我们决定在 AgentDeck 中彻底移除 `0xFF00` Codex 协议实现：按键输入统一改为可配置的 macOS 全局快捷键（推荐在键盘普通模式下将专属键映射为 `F13–F24` 或修饰组合键），MADE90 灯光输出统一走独立的 `0xFF60` MelGeek Raw HID 协议（支持「仅顶部 201 颗光幕」与「201 颗光幕 + 97 键整帧状态灯」两档模式）。这样用户无需开启键盘的 Codex 模式，彻底消除同时打开 ChatGPT / Codex 桌面端时的按键抢占与灯色覆写冲突。
+尽管 MADE90 固件原生内置了 OpenAI Codex Micro 兼容的 `0xFF00` HID 通道（支持 `AG00–AG05` 按键上报与 `v.oai.thstatus` 六键状态灯）且已完成真机有线验收，我们决定在 AgentDeck 中彻底移除 `0xFF00` Codex 协议实现：按键输入统一改为可配置的 macOS 全局快捷键（推荐在键盘普通模式下将专属键映射为 `F13–F20` 单键——macOS Carbon 零权限原生虚拟键码上限 `<= 0x7E`；若使用映射器将 `F21–F24` 重映射至 `<= 0x7E` 虚拟键码或使用常规修饰组合键亦完全兼容），MADE90 灯光输出统一走独立的 `0xFF60` MelGeek Raw HID 协议（支持「仅顶部 201 颗光幕」与「201 颗光幕 + 97 键整帧状态灯」两档模式）。这样用户无需开启键盘的 Codex 模式，彻底消除同时打开 ChatGPT / Codex 桌面端时的按键抢占与灯色覆写冲突。
 
 ## Considered Options
 

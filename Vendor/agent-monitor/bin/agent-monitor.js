@@ -72,7 +72,7 @@ async function forward() {
     if (!messages.length) return
     const { callerFingerprint } = await import('../src/process.js')
     const callerProcess = !isStatusLine && process.ppid > 1
-      ? callerFingerprint(process.ppid, harness === 'agy')
+      ? callerFingerprint(process.ppid, true)
       : undefined
     // Async hooks can finish loading out of order. Anchor them at process start.
     const startedAt = new Date(performance.timeOrigin).toISOString()

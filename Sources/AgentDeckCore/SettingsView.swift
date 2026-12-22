@@ -326,7 +326,7 @@ struct SettingsWindowView: View {
     }
 
     private var searchResults: [SettingsSearchEntry] {
-        SettingsSearchIndex.search(navigation.searchQuery)
+        SettingsSearchIndex.search(navigation.searchQuery, includeT3: store.isT3Enabled)
     }
 
     var body: some View {
@@ -852,11 +852,28 @@ struct SettingsWindowView: View {
                 .overlay(Capsule().strokeBorder(DeckPalette.border, lineWidth: 0.75))
 
         case .hardware:
+            let ambientOn = store.preferences.nativeAmbient
+            let keyMatrixOn = store.preferences.lighting.keyMatrixEnabled
+            let anyHardwareEnabled = ambientOn || keyMatrixOn
+            let badgeTitle: String = {
+                if !anyHardwareEnabled { return "灯控未启用" }
+                if store.isAmbientHardwareActive {
+                    if ambientOn && keyMatrixOn { return "光幕 + 97 键已接管" }
+                    return ambientOn ? "光幕已接管" : "仅 97 键已接管"
+                }
+                if ambientOn && keyMatrixOn { return "硬件待连接" }
+                return ambientOn ? "光幕待连接" : "97 键待连接"
+            }()
+            let badgeHelp: String = {
+                if ambientOn && keyMatrixOn { return "MADE90 顶部 201 颗氛围光幕与 97 键矩阵状态灯（0xFF60）" }
+                if keyMatrixOn { return "MADE90 97 键矩阵状态灯（0xFF60；顶部 201 光幕已关闭）" }
+                return "MADE90 顶部 201 颗氛围光幕（0xFF60）"
+            }()
             hardwareBadge(
-                store.isAmbientHardwareActive ? "光幕已接管" : (store.preferences.nativeAmbient ? "光幕待连接" : "光幕未启用"),
-                enabled: store.preferences.nativeAmbient,
+                badgeTitle,
+                enabled: anyHardwareEnabled,
                 active: store.isAmbientHardwareActive,
-                help: "MADE90 顶部 201 颗氛围光幕（0xFF60）"
+                help: badgeHelp
             )
 
         case .permissions:
@@ -2056,7 +2073,7 @@ struct SettingsWindowView: View {
         )
     }
 
-    // MARK: - Pane 3: MADE90 Hardware
+    // MARK: - Pane 4: MADE90 Hardware
 
     private var hardwarePane: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -2150,7 +2167,7 @@ struct SettingsWindowView: View {
         .help(help)
     }
 
-    // MARK: - Pane 4: Automation (Sync, Hotkeys & Notifications)
+    // MARK: - Pane 5: Automation (Sync, Hotkeys & Notifications)
 
     private var automationPane: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -2452,7 +2469,7 @@ struct SettingsWindowView: View {
         )
     }
 
-    // MARK: - Pane 5: Profiles
+    // MARK: - Pane 6: Profiles
 
     private var profilesPane: some View {
         StudioSectionCard(
@@ -2570,7 +2587,7 @@ struct SettingsWindowView: View {
         )
     }
 
-    // MARK: - Pane 6: Permissions & Security
+    // MARK: - Pane 7: Permissions & Security
 
     private var isTroubleshootingExpanded: Bool {
         troubleshootingExpandedOverride
@@ -2828,8 +2845,7 @@ struct ShortcutRecorderButton: View {
     var onNotice: (String) -> Void = { _ in }
 
     @State private var transientRejection: String?
-    @State private var localMonitor: Any?
-    @State private var symbolicModeToken: UnsafeMutableRawPointer?
+    @State private var localMonitorCleanup: (() -> Void)?
 
     private var isRecording: Bool {
         hotkeyCenter.activeRecordingTarget == target
@@ -2922,9 +2938,7 @@ struct ShortcutRecorderButton: View {
     private func startRecording() {
         stopRecording(notifyCenter: false)
         transientRejection = nil
-        hotkeyCenter.beginRecording(for: target)
-        symbolicModeToken = PushSymbolicHotKeyMode(OptionBits(kHIHotKeyModeAllDisabled))
-        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { event in
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { event in
             guard hotkeyCenter.activeRecordingTarget == target else { return event }
             switch HotkeyShortcut.evaluateRecording(event: event) {
             case .ignoreModifierOnly:
@@ -2956,17 +2970,21 @@ struct ShortcutRecorderButton: View {
                 return nil
             }
         }
+        var removed = false
+        let removeOnce: () -> Void = {
+            guard !removed else { return }
+            removed = true
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+            }
+        }
+        localMonitorCleanup = removeOnce
+        hotkeyCenter.beginRecording(for: target, onCleanup: removeOnce)
     }
 
     private func stopRecording(notifyCenter: Bool) {
-        if let localMonitor {
-            NSEvent.removeMonitor(localMonitor)
-            self.localMonitor = nil
-        }
-        if let symbolicModeToken {
-            PopSymbolicHotKeyMode(symbolicModeToken)
-            self.symbolicModeToken = nil
-        }
+        localMonitorCleanup?()
+        localMonitorCleanup = nil
         if notifyCenter {
             hotkeyCenter.endRecording(for: target)
         }

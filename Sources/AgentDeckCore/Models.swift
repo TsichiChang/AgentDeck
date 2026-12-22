@@ -92,7 +92,10 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
     public var lifecycle: MonitorLifecycle
     public var isAlive: Bool { lifecycle == .alive }
     public var isStale: Bool { state == .stale }
-    public var isTerminalExitReason: Bool { reason == "exited" || reason == "cancelled" }
+    public static func isTerminalExitReason(_ reason: String) -> Bool {
+        reason == "exited" || reason == "cancelled"
+    }
+    public var isTerminalExitReason: Bool { Self.isTerminalExitReason(reason) }
     public var reason: String
     public var title: String
     public var summary: String?
@@ -230,7 +233,7 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
         self.instances = instances
         self.host = host
         self.hasPersistentHostEntry = hasPersistentHostEntry
-        let terminalExit = (reason == "exited" || reason == "cancelled")
+        let terminalExit = Self.isTerminalExitReason(reason)
         self.hasUnseenError = hasUnseenError ?? (state == .error)
         self.hasUnseenFinished = hasUnseenFinished ?? (state == .finished && !terminalExit)
         self.externalLink = externalLink ?? host.deepLink
@@ -339,7 +342,7 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
         self.instances = aggregate.instances
         self.host = host
         self.hasPersistentHostEntry = hasPersistentHostEntry
-        let terminalExit = (reason == "exited" || reason == "cancelled")
+        let terminalExit = Self.isTerminalExitReason(reason)
         self.hasUnseenError = (state == .error) && !isAcknowledged
         self.hasUnseenFinished = (state == .finished && !terminalExit) && !isAcknowledged
         self.externalLink = externalLink ?? host.deepLink
@@ -349,17 +352,17 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
         guard let raw = workspacePath?.nonEmptyTrimmed else {
             let fallbackPath = "未指定工作区"
             return DeckProject(
-                id: T3Client.stableProjectID(rawID: "unspecified-workspace", normalizedPath: fallbackPath),
+                id: T3HostActionService.stableProjectID(rawID: "unspecified-workspace", normalizedPath: fallbackPath),
                 path: fallbackPath
             )
         }
-        let normalized = T3Client.normalizePath(raw)
-        if let exact = projects.first(where: { T3Client.normalizePath($0.path) == normalized }) {
+        let normalized = T3Paths.normalizePath(raw)
+        if let exact = projects.first(where: { T3Paths.normalizePath($0.path) == normalized }) {
             return exact
         }
         let containing = projects
             .filter { project in
-                let base = T3Client.normalizePath(project.path)
+                let base = T3Paths.normalizePath(project.path)
                 return base != "/" && normalized.hasPrefix(base + "/")
             }
             .max { $0.path.count < $1.path.count }
@@ -367,7 +370,7 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
             return containing
         }
         return DeckProject(
-            id: T3Client.stableProjectID(rawID: nil, normalizedPath: normalized),
+            id: T3HostActionService.stableProjectID(rawID: nil, normalizedPath: normalized),
             path: normalized
         )
     }

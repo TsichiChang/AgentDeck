@@ -633,7 +633,7 @@ final class Ticket6SeamsTests: XCTestCase {
         XCTAssertNil(f13.inferredMade90Key, "F13 has no dedicated MADE90 switch and requires explicit HIVE physical key")
 
         XCTAssertTrue(store.edit(.setHotkey(.attentionQueue, f13)))
-        XCTAssertTrue(store.edit(.setAttentionIndicatorKey(.numpad0)))
+        XCTAssertTrue(store.edit(.setAttentionIndicatorMode(.explicit(.numpad0))))
         XCTAssertTrue(store.edit(.upsertAnchor(DeckAnchor(
             label: "RepoA",
             target: .workspace(path: repoA.path, preferredHost: .t3),

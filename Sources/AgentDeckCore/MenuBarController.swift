@@ -61,7 +61,7 @@ public enum MenuBarSemanticTone: Equatable, Sendable {
     }
 }
 
-public enum StatusBarIconRenderer {
+public enum StatusBarIconSurface {
     public static func tone(for state: MenuBarStatusSignature) -> MenuBarSemanticTone {
         if state.errors > 0 { return .error }
         if state.pending > 0 { return .waiting }
@@ -256,8 +256,8 @@ final class MenuBarController: NSObject, DisplaySurface {
         lastSignature = signature
 
         guard let button = statusItem.button else { return }
-        button.image = StatusBarIconRenderer.makeIcon(for: signature)
-        let titleText = StatusBarIconRenderer.badgeTitle(for: signature)
+        button.image = StatusBarIconSurface.makeIcon(for: signature)
+        let titleText = StatusBarIconSurface.badgeTitle(for: signature)
         if titleText.isEmpty {
             button.title = ""
         } else {
@@ -267,7 +267,7 @@ final class MenuBarController: NSObject, DisplaySurface {
                 attributes: [.font: font]
             )
         }
-        let tip = StatusBarIconRenderer.tooltip(for: signature)
+        let tip = StatusBarIconSurface.tooltip(for: signature)
         button.toolTip = tip
         button.setAccessibilityTitle(tip)
     }

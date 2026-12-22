@@ -257,7 +257,6 @@ public enum PreferenceEdit {
     case commandTitle(UUID, String), commandPrompt(UUID, String), resetCommands
     case hotkeys(Bool), notifications(Bool), nativeAmbient(Bool)
     case setHotkey(DeckHotkeyTarget, HotkeyShortcut?)
-    case setAttentionIndicatorKey(Made90Key?)
     case setAttentionIndicatorMode(Made90KeyIndicatorMode)
     case upsertAnchor(DeckAnchor), removeAnchor(UUID), clearAnchors
     case clearAllHotkeys
@@ -352,8 +351,6 @@ public struct PreferenceStore {
                     next.hotkeyBindings.t3Commands.removeValue(forKey: id)
                 }
             }
-        case .setAttentionIndicatorKey(let key):
-            next.hotkeyBindings.attentionQueueIndicatorMode = key.map(Made90KeyIndicatorMode.explicit) ?? .automatic
         case .setAttentionIndicatorMode(let mode):
             next.hotkeyBindings.attentionQueueIndicatorMode = mode
         case .upsertAnchor(let anchor):

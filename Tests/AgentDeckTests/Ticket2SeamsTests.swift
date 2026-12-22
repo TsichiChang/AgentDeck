@@ -298,9 +298,9 @@ final class Ticket2SeamsTests: XCTestCase {
             style: .smartCount,
             ambientActive: true
         )
-        XCTAssertEqual(StatusBarIconRenderer.tone(for: activeSig), .waiting)
-        XCTAssertEqual(StatusBarIconRenderer.badgeTitle(for: activeSig), " 2")
-        XCTAssertTrue(StatusBarIconRenderer.tooltip(for: activeSig).contains("MADE90 光幕已接管"))
+        XCTAssertEqual(StatusBarIconSurface.tone(for: activeSig), .waiting)
+        XCTAssertEqual(StatusBarIconSurface.badgeTitle(for: activeSig), " 2")
+        XCTAssertTrue(StatusBarIconSurface.tooltip(for: activeSig).contains("MADE90 光幕已接管"))
 
         let inactiveSig = MenuBarStatusSignature(
             running: 0,
@@ -310,7 +310,7 @@ final class Ticket2SeamsTests: XCTestCase {
             style: .iconOnly,
             ambientActive: false
         )
-        XCTAssertFalse(StatusBarIconRenderer.tooltip(for: inactiveSig).contains("MADE90"))
+        XCTAssertFalse(StatusBarIconSurface.tooltip(for: inactiveSig).contains("MADE90"))
     }
 }
 

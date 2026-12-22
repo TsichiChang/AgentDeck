@@ -52,7 +52,7 @@ public final class DeckStore: ObservableObject {
     public let ambientLive = AmbientLiveState()
 
     private let monitor: any AgentMonitorStreaming
-    private let client: any T3Serving
+    private let hostActionService: any T3Serving
     private let desktop: any T3DesktopControlling
     private let hostResolver: any SessionHostResolving
     private let hostRouter: any HostRouting
@@ -78,7 +78,7 @@ public final class DeckStore: ObservableObject {
 
     public init(
         monitor: any AgentMonitorStreaming = NoopAgentMonitorStream(),
-        client: any T3Serving = NoopT3Client(),
+        client: any T3Serving = NoopT3HostActionService(),
         persistence: PreferenceStore,
         defaultProject: String?,
         desktop: any T3DesktopControlling = NoopT3DesktopController(),
@@ -87,7 +87,7 @@ public final class DeckStore: ObservableObject {
         t3AvailabilityDetector: any T3AvailabilityDetecting = StaticT3AvailabilityDetector(.available())
     ) {
         self.monitor = monitor
-        self.client = client
+        self.hostActionService = client
         self.persistence = persistence
         self.desktop = desktop
         self.hostResolver = hostResolver
@@ -100,6 +100,15 @@ public final class DeckStore: ObservableObject {
         board.setFavorites(preferences.favorites)
         surfaceSnapshot = buildSurfaceSnapshot(ambientHardwareActive: false)
         registerSurface(dashboardSurface)
+
+        if let liveResolver = hostResolver as? HostResolver {
+            liveResolver.setWorkspaceProbeUpdatedHandler { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, let snapshot = self.latestSnapshot else { return }
+                    self.ingestSnapshot(snapshot)
+                }
+            }
+        }
 
         ambientHardwareCancellable = ambientLive.$snapshot
             .map(\.hardwareActive)
@@ -372,7 +381,7 @@ public final class DeckStore: ObservableObject {
 
     public func refreshDiscoveredProjects() async {
         if isT3Enabled && preferences.watchAllT3Projects {
-            let found = await client.listProjects()
+            let found = await hostActionService.listProjects()
             guard !Task.isCancelled else { return }
             if discoveredProjects != found {
                 discoveredProjects = found
@@ -687,7 +696,7 @@ public final class DeckStore: ObservableObject {
             Task {
                 defer { commands.finish(confirmed.id) }
                 do {
-                    let receipt = try await client.perform(confirmed)
+                    let receipt = try await hostActionService.perform(confirmed)
                     let targetThreadId: String?
                     let fallbackWorkspace: String
                     switch confirmed.target {

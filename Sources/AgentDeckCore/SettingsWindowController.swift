@@ -60,14 +60,16 @@ public struct SettingsSearchEntry: Identifiable, Hashable, Sendable {
     public let title: String
     public let subtitle: String
     public let keywords: [String]
+    public let requiresT3: Bool
     private let searchableText: String
 
-    public init(id: String, pane: SettingsPane, title: String, subtitle: String, keywords: [String]) {
+    public init(id: String, pane: SettingsPane, title: String, subtitle: String, keywords: [String], requiresT3: Bool = false) {
         self.id = id
         self.pane = pane
         self.title = title
         self.subtitle = subtitle
         self.keywords = keywords
+        self.requiresT3 = requiresT3
         self.searchableText = ([title, subtitle, pane.title] + keywords).joined(separator: " ").lowercased()
     }
 
@@ -92,7 +94,7 @@ public enum SettingsSearchIndex {
         SettingsSearchEntry(id: "t3-host-integration", pane: .harnesses, title: "T3 Code 宿主集成与自动探测", subtitle: "自动探测本机 T3 CLI / 应用与只读身份关联，支持手动开关 T3 宿主跳转与 Host Action", keywords: ["t3", "t3code", "host", "deep link", "sqlite", "action", "宿主", "集成", "开关", "自动探测"]),
 
         // Workspaces & Anchors
-        SettingsSearchEntry(id: "watch-all-t3", pane: .workspaces, title: "监听全局 T3 工程", subtitle: "自动发现本机全部已注册 T3 项目", keywords: ["t3", "project", "auto", "discover", "workspace", "自动发现", "项目", "目录"]),
+        SettingsSearchEntry(id: "watch-all-t3", pane: .workspaces, title: "监听全局 T3 工程", subtitle: "自动发现本机全部已注册 T3 项目", keywords: ["t3", "project", "auto", "discover", "workspace", "自动发现", "项目", "目录"], requiresT3: true),
         SettingsSearchEntry(id: "manual-projects", pane: .workspaces, title: "手动项目目录", subtitle: "添加或移除额外监控的本地项目路径", keywords: ["folder", "path", "add", "remove", "文件夹", "路径", "添加"]),
         SettingsSearchEntry(id: "anchors", pane: .workspaces, title: "空间锚点（Anchor）工作区与会话捷径", subtitle: "配置 0…N 恒定不漂移的工作区或钉住会话快捷键及 97 键矩阵物理指示灯", keywords: ["anchor", "workspace", "session", "pin", "f13", "f20", "t3 app", "codex app", "锚点", "工作区", "钉住", "新建"]),
 
@@ -103,7 +105,7 @@ public enum SettingsSearchIndex {
         // Automation
         SettingsSearchEntry(id: "global-hotkeys", pane: .automation, title: "自由录制全局快捷键（兼容 F13–F20 单键）", subtitle: "录制 Attention Queue 下一待处理、速切浮窗、Anchor 与 T3 ⌘1–9 全局热键", keywords: ["hotkey", "shortcut", "global", "f13", "f14", "f15", "f16", "f17", "f18", "f19", "f20", "f21", "f22", "f23", "f24", "attention", "quick switcher", "快捷键", "热键", "录制", "待处理", "速切"]),
         SettingsSearchEntry(id: "quick-switcher", pane: .automation, title: "速切浮窗（Quick Switcher）快捷键", subtitle: "一键呼出键盘检索浮窗，回车静默秒跳任意活跃会话", keywords: ["quick", "switcher", "panel", "search", "jump", "速切", "浮窗", "检索", "跳转"]),
-        SettingsSearchEntry(id: "t3-sidebar-hotkeys", pane: .automation, title: "T3 侧边栏 ⌘1–9 全局快切与预设 Host Action", subtitle: "启用 T3 集成时将全局快捷键转发至 T3 ⌘1–9 或预设指令", keywords: ["t3", "cmd", "1", "9", "sidebar", "host action", "侧边栏", "转发"]),
+        SettingsSearchEntry(id: "t3-sidebar-hotkeys", pane: .automation, title: "T3 侧边栏 ⌘1–9 全局快切与预设 Host Action", subtitle: "启用 T3 集成时将全局快捷键转发至 T3 ⌘1–9 或预设指令", keywords: ["t3", "cmd", "1", "9", "sidebar", "host action", "侧边栏", "转发"], requiresT3: true),
         SettingsSearchEntry(id: "notifications", pane: .automation, title: "系统隐私通知", subtitle: "任务完成、等待处理或失败时推送安全横幅", keywords: ["notification", "alert", "banner", "privacy", "通知", "提醒", "推送"]),
 
         // Profiles
@@ -115,10 +117,12 @@ public enum SettingsSearchIndex {
         SettingsSearchEntry(id: "perm-tcc-reset", pane: .permissions, title: "签名状态与清理旧授权", subtitle: "清理旧签名残留的 TCC 缓存、访达定位与重启应用", keywords: ["tcc", "tccutil", "sign", "codesign", "relaunch", "finder", "清理", "签名", "重启", "访达"])
     ]
 
-    public static func search(_ query: String) -> [SettingsSearchEntry] {
+    public static func search(_ query: String, includeT3: Bool = true) -> [SettingsSearchEntry] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
-        return all.filter { $0.matches(trimmed) }
+        return all.filter { entry in
+            (includeT3 || !entry.requiresT3) && entry.matches(trimmed)
+        }
     }
 }
 
@@ -308,11 +312,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     func windowDidChangeOcclusionState(_ notification: Notification) { syncVisibility() }
     func windowWillClose(_ notification: Notification) {
+        hotkeyCenter.endRecording()
         let wasVisible = visibility.isVisible
         visibility.update(false)
         if wasVisible { onVisibilityChanged?(false) }
     }
     func windowDidMiniaturize(_ notification: Notification) {
+        hotkeyCenter.endRecording()
         let wasVisible = visibility.isVisible
         visibility.update(false)
         if wasVisible { onVisibilityChanged?(false) }

@@ -26,7 +26,7 @@ import SwiftUI
         let defaultProject = defaultProjectPath()
         store = DeckStore(
             monitor: SupervisedAgentMonitorService(),
-            client: T3Client.discover(),
+            client: T3HostActionService.discover(),
             persistence: .standard(),
             defaultProject: defaultProject,
             desktop: MacT3DesktopController(),
@@ -58,7 +58,8 @@ import SwiftUI
         hotkeyCenter = HotkeyCenter(
             store: store,
             registrar: MacCarbonHotkeyRegistrar(),
-            symbolicProvider: MacSymbolicHotKeyProvider()
+            symbolicProvider: MacSymbolicHotKeyProvider(),
+            symbolicModeManager: MacSymbolicHotKeyModeManager()
         )
         quickSwitcher = QuickSwitcherPanelController(store: store)
         commandConfirmationPanel = CommandConfirmationPanelController(store: store)

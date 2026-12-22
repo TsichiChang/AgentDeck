@@ -1082,6 +1082,207 @@ final class CodeReviewFixesTests: XCTestCase {
         )
     }
 
+    // MARK: - Group 9 (C10, C11, C12, C13, C14.2, SettingsSearchIndex): Re-Review Regression Fixes
+
+    @MainActor
+    func testWorkspaceHostProbeDoesNotMisclassifyStatusOnlyTerminalsOrBlockMainActor() async throws {
+        // C10: Status-only terminal process owns /tmp/repo-ghostty while no multiplexer/IDE owns /tmp/repo-unmatched.
+        // Neither workspace may ever be hijacked by an unrelated running IDE!
+        let ghosttyPID = 41001
+        let inspector = FakeCRProcessInspector(processes: [
+            ghosttyPID: .init(
+                pid: ghosttyPID,
+                ppid: 1,
+                routingEnv: ["TERM_PROGRAM": "ghostty"],
+                bundleIdentifier: "com.mitchellh.ghostty"
+            )
+        ])
+
+        let syncProbe = SystemWorkspaceHostProbe(
+            processInspector: inspector,
+            synchronousRefresh: true,
+            listProcessCWDs: { [(pid: ghosttyPID, cwd: "/tmp/repo-ghostty")] },
+            listMultiplexerEntries: { [] }
+        )
+        let ghosttyHost = syncProbe.resolveHost(forWorkspacePath: "/tmp/repo-ghostty")
+        XCTAssertEqual(ghosttyHost?.kind, .ghostty)
+        XCTAssertEqual(ghosttyHost?.supportsJump, false)
+        XCTAssertNil(
+            syncProbe.resolveHost(forWorkspacePath: "/tmp/repo-unmatched"),
+            "Unmatched workspace must remain nil (status-only), never guessed as an unrelated IDE"
+        )
+
+        // C11: Production async probe (synchronousRefresh: false) returns immediately without blocking @MainActor
+        // even when subprocess/PID scan takes 250ms, then triggers DeckStore re-projection on completion.
+        let sandbox = FileManager.default.temporaryDirectory.appendingPathComponent("ad-c11-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        let asyncProbe = SystemWorkspaceHostProbe(
+            processInspector: inspector,
+            cacheTTL: .seconds(5),
+            synchronousRefresh: false,
+            listProcessCWDs: {
+                Thread.sleep(forTimeInterval: 0.25)
+                return []
+            },
+            listMultiplexerEntries: {
+                [
+                    .init(
+                        workspacePath: "/tmp/repo-wez-async",
+                        host: .wezterm(paneId: "99", unixSocket: "/tmp/wez-async.sock")
+                    )
+                ]
+            }
+        )
+        let resolver = HostResolver(
+            t3Reader: NoopT3IdentityReader(),
+            codexOriginatorReader: NoopCodexOriginatorReader(),
+            processInspector: inspector,
+            workspaceHostProbe: asyncProbe
+        )
+        let store = DeckStore(
+            persistence: PreferenceStore(url: sandbox.appendingPathComponent("preferences.json")),
+            defaultProject: nil,
+            hostResolver: resolver,
+            t3AvailabilityDetector: StaticT3AvailabilityDetector(.unavailable)
+        )
+
+        let start = ContinuousClock.now
+        store.ingestSnapshot(MonitorSnapshot(
+            capturedAt: "2026-12-22T02:00:00Z",
+            sessions: [Self.makeProcesslessAggregate(id: "agy:async-1", harness: .agy, workspace: "/tmp/repo-wez-async")]
+        ))
+        let elapsed = start.duration(to: ContinuousClock.now)
+        XCTAssertLessThan(elapsed, .milliseconds(120), "ingestSnapshot on @MainActor must never block on workspace probe")
+
+        // Background probe completes and triggers re-projection on @MainActor
+        let expectedHost = DeckHost.wezterm(paneId: "99", unixSocket: "/tmp/wez-async.sock")
+        await Self.waitUntil(timeout: .seconds(2)) {
+            store.sessions.first(where: { $0.id == "agy:async-1" })?.host == expectedHost
+        }
+        XCTAssertEqual(
+            store.sessions.first(where: { $0.id == "agy:async-1" })?.host,
+            expectedHost
+        )
+    }
+
+    @MainActor
+    func testEndRecordingRestoresSymbolicHotKeysCarbonRegistrationsAndCleanupEvenWhenWindowCloses() async throws {
+        // C12: Closing or minimizing Settings calls hotkeyCenter.endRecording() which must synchronously
+        // run local monitor cleanup, pop symbolic hotkey mode, and restore active Carbon registrations.
+        let sandbox = FileManager.default.temporaryDirectory.appendingPathComponent("ad-c12-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        let store = DeckStore(
+            persistence: PreferenceStore(url: sandbox.appendingPathComponent("preferences.json")),
+            defaultProject: nil,
+            t3AvailabilityDetector: StaticT3AvailabilityDetector(.unavailable)
+        )
+        let registrar = FakeCRCarbonRegistrar()
+        let symbolicMode = NoopSymbolicHotKeyModeManager()
+        let center = HotkeyCenter(
+            store: store,
+            registrar: registrar,
+            symbolicProvider: NoopSymbolicHotKeyProvider(),
+            symbolicModeManager: symbolicMode
+        )
+
+        let f13 = try XCTUnwrap(HotkeyShortcut.functionKey(13))
+        XCTAssertEqual(center.bind(f13, to: .attentionQueue), HotkeyBindOutcome.bound(f13))
+        XCTAssertEqual(registrar.registeredCombos, [f13.combo])
+
+        var monitorRemovedCount = 0
+        center.beginRecording(for: .quickSwitcher) {
+            monitorRemovedCount += 1
+        }
+        XCTAssertTrue(center.isRecordingSuspended)
+        XCTAssertTrue(symbolicMode.isSuspended)
+        XCTAssertTrue(registrar.registeredCombos.isEmpty)
+
+        // Simulate windowWillClose / windowDidMiniaturize calling endRecording() unconditionally
+        center.endRecording()
+        XCTAssertFalse(center.isRecordingSuspended)
+        XCTAssertNil(center.activeRecordingTarget)
+        XCTAssertFalse(symbolicMode.isSuspended)
+        XCTAssertEqual(symbolicMode.resumeCount, 1)
+        XCTAssertEqual(monitorRemovedCount, 1)
+        XCTAssertEqual(registrar.registeredCombos, [f13.combo])
+
+        // Standards: SettingsSearchIndex gates T3-only entries when T3 is disabled
+        let disabledResults = SettingsSearchIndex.search("t3", includeT3: false).map(\.id)
+        XCTAssertFalse(disabledResults.contains("watch-all-t3"))
+        XCTAssertFalse(disabledResults.contains("t3-sidebar-hotkeys"))
+        XCTAssertTrue(disabledResults.contains("t3-host-integration"))
+    }
+
+    func testCallerFingerprintHandlesLoginShellsAndMarksHooksSharedAndDynamicT3CLIDiscoveryWorksPostLaunch() async throws {
+        // C13: Verify `callerFingerprint` unwraps `zsh -lc` / `bash -lc` / `/usr/bin/env sh -c` / `fish -c`
+        // and that `agent-monitor.js` sets `shared: true` on hook processes (e.g. claude/codex).
+        let realNode = try XCTUnwrap(NodeRuntimeResolver.resolve())
+        let vendorDir = AgentMonitorRuntimeSync.defaultBundledRuntimeDirectory()
+        let processModulePath = vendorDir.appendingPathComponent("src/process.js").path
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: realNode.executablePath)
+        proc.arguments = [
+            "--input-type=module",
+            "-e",
+            """
+            import fs from 'node:fs';
+            import { callerFingerprint } from \(Self.jsQuoted(processModulePath));
+            const src = fs.readFileSync(\(Self.jsQuoted(processModulePath)), 'utf8');
+            const m = /const TRANSIENT_HOOK_SHELL_RE = (\\/[^\\n]+\\/)/.exec(src);
+            if (!m) throw new Error('missing regex');
+            const re = eval(m[1]);
+            const cases = [
+              'sh -c foo',
+              '/bin/zsh -lc foo',
+              '/bin/bash --login -c foo',
+              '/usr/bin/env sh -c foo',
+              '/usr/bin/env -S bash -lc foo',
+              '/opt/homebrew/bin/fish -c foo'
+            ];
+            for (const c of cases) {
+              if (!re.test(c)) throw new Error('regex failed: ' + c);
+            }
+            const fp = callerFingerprint(process.ppid);
+            if (!fp || fp.shared !== true) throw new Error('expected shared: true by default');
+            console.log('OK');
+            """
+        ]
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        try proc.run()
+        proc.waitUntilExit()
+        let errText = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        XCTAssertEqual(proc.terminationStatus, 0, "C13 verification failed: \(errText)")
+
+        // C14.2: T3HostActionService.discover(...) resolves a newly installed `t3` binary post-launch without restart
+        let sandbox = FileManager.default.temporaryDirectory.appendingPathComponent("ad-c14-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        let binDir = sandbox.appendingPathComponent("custom-bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+
+        let service = T3HostActionService.discover(
+            homeDirectory: sandbox.path,
+            environment: ["PATH": binDir.path]
+        )
+        let missingPath = service.executable
+        XCTAssertFalse(FileManager.default.isExecutableFile(atPath: missingPath))
+
+        // Now install `t3` into custom-bin AFTER `discover()` was called at launch
+        let installedT3 = binDir.appendingPathComponent("t3")
+        try "#!/bin/sh\necho '{\"threadId\":\"thr-late\"}'\n".write(to: installedT3, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: installedT3.path)
+
+        XCTAssertEqual(T3Paths.normalizePath(service.executable), T3Paths.normalizePath(installedT3.path))
+    }
+
     private static func makeAggregateWithPID(
         id: String,
         harness: DeckHarness,

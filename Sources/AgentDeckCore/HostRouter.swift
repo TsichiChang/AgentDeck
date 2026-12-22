@@ -200,7 +200,7 @@ public struct HostRouter: HostRouting, Sendable {
         guard let trimmed = workspacePath.nonEmptyTrimmed else {
             return .failed(host: preferredHost, message: "工作区路径为空，无法打开。")
         }
-        let normalized = T3Client.normalizePath(trimmed)
+        let normalized = T3Paths.normalizePath(trimmed)
 
         switch preferredHost {
         case .t3:
@@ -546,7 +546,7 @@ public struct HostRouter: HostRouting, Sendable {
             }
             return .failed(host: kind, message: "缺少工作区路径，无法定位 \(kind.displayName) 窗口。")
         }
-        let normalized = T3Client.normalizePath(rawPath)
+        let normalized = T3Paths.normalizePath(rawPath)
         guard let exe = backend.resolveExecutable(named: cliName, candidates: candidates) else {
             if let bundleId = kind.bundleIdentifier,
                await backend.openURL(URL(fileURLWithPath: normalized), applicationBundleIdentifier: bundleId) {
@@ -611,13 +611,13 @@ public struct HostRouter: HostRouting, Sendable {
         "/Applications/cmux.app/Contents/MacOS/cmux"
     ]
 
-    private static let weztermCandidates = [
+    static let weztermCandidates = [
         "/opt/homebrew/bin/wezterm",
         "/usr/local/bin/wezterm",
         "/Applications/WezTerm.app/Contents/MacOS/wezterm"
     ]
 
-    private static let kittyCandidates = [
+    static let kittyCandidates = [
         "/opt/homebrew/bin/kitten",
         "/usr/local/bin/kitten",
         "/Applications/kitty.app/Contents/MacOS/kitten"
