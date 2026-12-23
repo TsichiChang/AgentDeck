@@ -14,6 +14,7 @@ export async function serve({ path, harnesses = [], scanIntervalMs, parentInput,
   const { signal } = controller
   let previous
   let blocked = false
+  let queued = false
 
   function publish() {
     if (signal.aborted || blocked || previous === core.revision) return
@@ -22,6 +23,17 @@ export async function serve({ path, harnesses = [], scanIntervalMs, parentInput,
       blocked = true
       output.once('drain', resume)
     }
+  }
+
+  // Coalesce snapshot rows decoded together, without waiting for the end
+  // of a slow or interrupted sync. Live events still publish synchronously.
+  function publishSnapshots() {
+    if (queued) return
+    queued = true
+    queueMicrotask(() => {
+      queued = false
+      publish()
+    })
   }
 
   function resume() {
@@ -47,9 +59,8 @@ export async function serve({ path, harnesses = [], scanIntervalMs, parentInput,
     endpoint = await listen({
       ingest(frame, id) {
         core.ingest(frame, id)
-        // A replay may contain many rows. Publish on sync_end, the next live
-        // event or the 100ms tick if a writer stalls before finishing its batch.
-        if (frame?.type !== 'state.snapshot' || !frame.payload?.sync_id) publish()
+        if (frame?.type === 'state.snapshot' && frame.payload?.sync_id) publishSnapshots()
+        else publish()
       },
       eof(id) { core.eof(id); publish() },
       record(counter) { core.record(counter) },

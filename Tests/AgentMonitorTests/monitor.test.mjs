@@ -81,6 +81,38 @@ for (const mode of ['serve', 'daemon']) {
   })
 }
 
+test('serve displays a confirmed session before sync_end or a timer tick', { timeout: 3000 }, async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const home = await mkdtemp('/tmp/agent-slow-scan-')
+  const path = home + '/ingest.sock'
+  const parentInput = new PassThrough()
+  const output = new PassThrough()
+  const lines = createInterface({ input: output })[Symbol.asyncIterator]()
+  const serving = serve({ path, parentInput, output })
+  t.after(async () => {
+    parentInput.end()
+    await serving
+    output.end()
+    await rm(home, { recursive: true, force: true })
+  })
+  assert.deepEqual(JSON.parse((await lines.next()).value).sessions, [])
+  const socket = createConnection(path)
+  t.after(() => socket.destroy())
+  const batch = { sync_id: 'slow', reason: 'bootstrap', scope: 'full' }
+  const frames = [
+    { type: 'adapter.sync_start', payload: batch },
+    { type: 'state.snapshot', instance_id: 'claude:first',
+      payload: { primary_state: 'idle', lifecycle: 'alive', sync_id: batch.sync_id } },
+  ]
+  for (const frame of frames) {
+    socket.write(JSON.stringify({
+      ...source, ...frame, protocol_version: '1.0', event_id: frame.type, occurred_at: new Date().toISOString(),
+    }) + '\n')
+  }
+  const { sessions } = JSON.parse((await lines.next()).value)
+  assert.equal(sessions[0].root_instance_id, 'claude:first')
+})
+
 test('embedded watcher retries startup and a failed scan without clearing live sessions', { timeout: 5000 }, async t => {
   const rows = status => JSON.stringify(['one', 'two'].map(sessionId => ({ kind: 'interactive', sessionId, status })))
   const monitor = await startMonitor(t, 'daemon', `#!/bin/sh

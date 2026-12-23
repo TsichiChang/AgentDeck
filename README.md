@@ -65,6 +65,12 @@ swift test -c release --filter ProjectionPerformanceTests
 ./dist/AgentDeck.app/Contents/MacOS/AgentDeck --made90-ambient-check --seconds 4
 ```
 
+### 同步内置 agent-monitor
+
+[agent-monitor](https://github.com/TsichiChang/agent-monitor) 是独立仓库。Agent Deck 直接跟踪 [`Vendor/agent-monitor/`](Vendor/agent-monitor/) 下的源码副本，构建时把它打进应用。两个仓库的提交和推送互相独立。
+
+当前内置副本的 `serve.js` 和 `observe.js` 与上游 [`53569aa`](https://github.com/TsichiChang/agent-monitor/commit/53569aa72dc177a6305cd9cad3781903e2123090) 一致。修改通用监控逻辑时，先在独立仓库运行 `npm test`，再同步相关文件并在 Agent Deck 运行 `./test.sh`。同步时保留 Agent Deck 的宿主入口 `agentdeck-monitor-host.mjs`、Hook 调用进程识别和无需 Python 的 Codex 扫描实现。
+
 ### 联调本地 Made90Lighting
 
 默认构建使用 `Package.resolved` 锁定的远端版本。两个仓库在同一目录下时，可用 SwiftPM 的编辑模式临时切到本地源代码。下列命令在 Agent Deck 仓库根目录运行。
