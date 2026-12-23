@@ -1,6 +1,6 @@
 # MelGeek MADE90 实体硬件设置与诊断指南（普通模式 `0xFF60` Raw HID）
 
-AgentDeck 通过独立开源 Swift Package [`Made90Lighting`](https://github.com/TsichiChang/Made90Lighting) 驱动 MelGeek MADE90 的 **`0xFF60 / 0x61` Raw HID 光学通道**，在键盘保持日常**普通模式**下提供两层互补的物理状态反馈：
+AgentDeck 通过独立开源 Swift Package [`swift-melgeek-made90`](https://github.com/TsichiChang/swift-melgeek-made90)（模块 `Made90Lighting`）驱动 MelGeek MADE90 的 **`0xFF60 / 0x61` Raw HID 光学通道**，在键盘保持日常**普通模式**下提供两层互补的物理状态反馈：
 
 1. **顶部 201 颗氛围光幕（默认主反馈面）**：将跨四端 **Harness**（Claude Code、Codex、Antigravity (AGY)、Pi）的全部活跃 **Session** 蒸馏为**单一全局最高优先级状态**（默认：`error` 红闪 > `waiting_input` 琥珀快呼吸 > `working` 蓝光往返 > `finished` 绿柔呼吸 > `idle` 白柔呼吸或归还原厂灯效）。
 2. **可选 97 键矩阵状态灯模式（默认关闭）**：日常保持关闭以保留键盘板载按键背光；按需开启后，仅为已绑定 `Attention Queue` 或空间锚点（**Anchor**）的物理指示键点亮实时状态色，其余未绑定按键铺设统一的静默暗底色。
@@ -67,7 +67,7 @@ BIN=./dist/AgentDeck.app/Contents/MacOS/AgentDeck
 "$BIN" --made90-ambient-check --seconds 4
 ```
 
-此外，底层硬件包 [`Made90Lighting`](https://github.com/TsichiChang/Made90Lighting) 还提供独立的 `made90ctl` CLI 工具（支持 `doctor`、`ambient`、`key-sweep`、`full-test`、`release` 等底层硬件调测命令）。
+此外，底层硬件包 [`swift-melgeek-made90`](https://github.com/TsichiChang/swift-melgeek-made90) 还提供独立的 `made90ctl` CLI 工具（支持 `doctor`、`list`、`keys`、`test-ambient`、`test-keys` 等底层硬件调测命令）。
 
 ### 常见排障
 

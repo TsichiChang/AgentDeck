@@ -17,13 +17,13 @@ let package = Package(
         )
     ],
     dependencies: [
-        .package(url: "https://github.com/TsichiChang/Made90Lighting.git", from: "0.1.1")
+        .package(url: "https://github.com/TsichiChang/swift-melgeek-made90.git", from: "0.1.2")
     ],
     targets: [
         .target(
             name: "AgentDeckCore",
             dependencies: [
-                .product(name: "Made90Lighting", package: "Made90Lighting")
+                .product(name: "Made90Lighting", package: "swift-melgeek-made90")
             ],
             swiftSettings: [
                 .swiftLanguageMode(.v6)
@@ -40,7 +40,7 @@ let package = Package(
             name: "AgentDeckTests",
             dependencies: [
                 "AgentDeckCore",
-                .product(name: "Made90Lighting", package: "Made90Lighting")
+                .product(name: "Made90Lighting", package: "swift-melgeek-made90")
             ],
             swiftSettings: [
                 .swiftLanguageMode(.v6)

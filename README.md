@@ -15,7 +15,7 @@
 - **分层 `DisplaySurface` 投影与 MADE90 `0xFF60` 双区光学反馈**：
   - `DeckStore` 将全量活跃 **Session**、按紧迫度排序的 **Attention Queue**、单一全局最高优灯箱状态与按键指示色统一封装为 `DeckSurfaceSnapshot`，同步广播至所有图形与硬件 **Display Surface**。
   - **菜单栏图标与 Control Center 浮窗**：单眼可辨状态光点/计数，浮窗顶部置顶待处理队列，底部承载不设槽位上限的并发活跃会话流。
-  - **MelGeek MADE90 实体灯光（[`Made90Lighting`](https://github.com/TsichiChang/Made90Lighting) `0xFF60` Raw HID）**：键盘全程保持日常**普通模式**（兼容有线 USB 与 2.4G 无线接收器，零「输入监控」权限，与 ChatGPT / Codex 桌面端及 HIVE 无冲突共存）。默认以顶部 **201 颗氛围光幕**呈现单一全局最高优状态动效；同时支持按需开启 **97 键矩阵状态灯模式**（仅点亮已绑定的功能指示键，其余按键铺设可配置的静默底色，支持关闭或空闲时独立熄灭顶部灯箱），关闭开关或退出应用时在 400ms 内同步发送 `0x85(0)` 交还键盘原厂灯效。
+  - **MelGeek MADE90 实体灯光（[`swift-melgeek-made90`](https://github.com/TsichiChang/swift-melgeek-made90) / `Made90Lighting` `0xFF60` Raw HID）**：键盘全程保持日常**普通模式**（兼容有线 USB 与 2.4G 无线接收器，零「输入监控」权限，与 ChatGPT / Codex 桌面端及 HIVE 无冲突共存）。默认以顶部 **201 颗氛围光幕**呈现单一全局最高优状态动效；同时支持按需开启 **97 键矩阵状态灯模式**（仅点亮已绑定的功能指示键，其余按键铺设可配置的静默底色，支持关闭或空闲时独立熄灭顶部灯箱），关闭开关或退出应用时在 400ms 内同步发送 `0x85(0)` 交还键盘原厂灯效。
 - **零预占自由录制全局快捷键、`Attention Queue`、`0…N` 空间锚点（Anchor）与速切浮窗（Quick Switcher）**：
   - 默认零预占任何固定全局组合键。支持在设置中自由录制修饰组合键（如 `⌥Space`）或免权限单键（macOS Carbon 原生支持 `F13–F20` 单键；经键位重映射至 `<= 0x7E` 有效虚拟键码的 `F21–F24` 亦兼容），具备应用内去重、系统符号热键预检与 Carbon 注册错误回退三层冲突校验，录制期间自动挂起已激活热键。
   - **Attention Queue 下一待处理热键**：无需打开 AgentDeck 主窗口，后台静默秒跳至最紧迫会话宿主，连续按下在多项待处理间确定性轮转。
@@ -64,7 +64,7 @@ swift test
 
 | 模块路径 | 职责与核心接口 |
 | --- | --- |
-| [`Package.swift`](Package.swift) | SwiftPM 包清单（Swift 6 严格并发：`AgentDeckCore`、`AgentDeck`、`AgentDeckTests` 及 `Made90Lighting` 0.1.1+ 依赖） |
+| [`Package.swift`](Package.swift) | SwiftPM 包清单（Swift 6 严格并发：`AgentDeckCore`、`AgentDeck`、`AgentDeckTests` 及 [`swift-melgeek-made90`](https://github.com/TsichiChang/swift-melgeek-made90) `0.1.2+` 的 `Made90Lighting` 模块） |
 | [`Vendor/agent-monitor/`](Vendor/agent-monitor) | 内置四端 Harness（Claude / Codex / AGY / Pi）观测守护运行时、Hook 转发器、无 `python3` 依赖的存量扫描与一键接入器 |
 | [`Sources/AgentDeck/AgentDeckMain.swift`](Sources/AgentDeck/AgentDeckMain.swift) | 极薄 `@main` 可执行入口，确保 `swift test` 不触发 `NSApplication.shared.run()` |
 | [`Sources/AgentDeckCore/AppRuntime.swift`](Sources/AgentDeckCore/AppRuntime.swift) | CLI 参数分发、macOS 主菜单、多窗口与浮窗协同、热键回调及退出期 400ms 同步释放 |
@@ -100,3 +100,7 @@ swift test
 | [`Sources/AgentDeckCore/MenuBarPopoverView.swift`](Sources/AgentDeckCore/MenuBarPopoverView.swift) | 菜单栏双层会话视图（`PopoverInteractionModel`：顶部待处理队列 + 并发会话列表）与内联指令抽屉 |
 | [`Sources/AgentDeckCore/SettingsWindowController.swift`](Sources/AgentDeckCore/SettingsWindowController.swift) | 独立 macOS 设置窗口控制器、全文搜索索引 `SettingsSearchIndex` 与 `SMAppService` 开机自启管理 |
 | [`Sources/AgentDeckCore/SettingsView.swift`](Sources/AgentDeckCore/SettingsView.swift) | 预设动作编辑器（`CommandsView`）与七分区原生设置界面（含四端 Harness 接入向导、Anchor 工作台与自由热键录制器） |
+
+## 许可证
+
+本项目采用 MIT License 开源，详见 [LICENSE](LICENSE)。

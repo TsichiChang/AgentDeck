@@ -1,13 +1,13 @@
 {
-  "originHash" : "cae64989c15c33ea4793099d7734f103d3ff336ba30b648719501791dda7be9e",
+  "originHash" : "a4c376563d0330904f3246b401f572c1a0fe3e7b661d786f29d75cc6bf37d1c8",
   "pins" : [
     {
-      "identity" : "made90lighting",
+      "identity" : "swift-melgeek-made90",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/TsichiChang/Made90Lighting.git",
+      "location" : "https://github.com/TsichiChang/swift-melgeek-made90.git",
       "state" : {
-        "revision" : "3e4075a5252e431025c93e53dec10d3ae4c4f355",
-        "version" : "0.1.1"
+        "revision" : "79823e81f9ff79f695ef178127fb912004d5a6b2",
+        "version" : "0.1.2"
       }
     }
   ],

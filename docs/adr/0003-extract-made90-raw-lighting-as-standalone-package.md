@@ -1,6 +1,6 @@
 # 将 MADE90 Raw HID 灯控拆分为独立开源的 `Made90Lighting` Swift Package
 
-我们将 AgentDeck 内部的呈现层抽象为设备无关的 **Display Surface** 接口（同时移除旧版仿 Codex 键位的专属软件模拟器与 `--replay-codex-reports`），并将 MADE90 硬件的 `0xFF60` MelGeek Raw HID 灯控能力单独拆分为独立 GitHub 开源仓库 `TsichiChang/Made90Lighting`（MIT 协议，含 `Made90Lighting` Swift 库与 `made90ctl` 命令行工具），同时把 AgentDeck 从平铺 `swiftc` 构建迁移至 SwiftPM 直接依赖该包。
+我们将 AgentDeck 内部的呈现层抽象为设备无关的 **Display Surface** 接口（同时移除旧版仿 Codex 键位的专属软件模拟器与 `--replay-codex-reports`），并将 MADE90 硬件的 `0xFF60` MelGeek Raw HID 灯控能力单独拆分为独立 GitHub 开源仓库 `TsichiChang/swift-melgeek-made90`（MIT 协议，提供 `Made90Lighting` Swift 库与 `made90ctl` 命令行工具），同时把 AgentDeck 从平铺 `swiftc` 构建迁移至 SwiftPM 直接依赖该包。
 
 ## Considered Options
 
