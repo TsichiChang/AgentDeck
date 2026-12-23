@@ -55,4 +55,16 @@
 
 [Swift 测试](../Tests/AgentDeckTests/DynamicHarnessTests.swift)覆盖未登记工具、筛选、与 T3 同 ID 的会话及启动路径转义。[内置监控测试](../Tests/AgentMonitorTests/monitor.test.mjs)覆盖关闭扫描时的插件上报。独立仓库的 `test/dsh.test.js` 覆盖重连、并发请求和子代理。
 
-在隔离环境中同时启动 Web 与 Desktop Host，测试进程模拟 Electron 主进程与 Host 的通信。两端使用相同目录和原生会话 ID，Web 等待审批、Desktop 等待回答时，同一份快照中有两条独立提醒。分别卸载后，两份原配置均逐字恢复。此次验证没有调用模型，也未实测 Electron 界面、物理键盘或其他版本的 DSH。
+在隔离环境中同时启动 Web 与 Desktop Host，测试进程模拟 Electron 主进程与 Host 的通信。两端使用相同目录和原生会话 ID，Web 等待审批、Desktop 等待回答时，同一份快照中有两条独立提醒。分别卸载后，两份原配置均逐字恢复。
+
+### 从客户端验证接入和移除
+
+在 macOS 上使用 DSH `0.2.3-alpha.2` 本地构建、隔离的工作区和真实模型完成以下检查。
+
+1. 在 AgentDeck 设置里接入 Web，确认 Desktop 的配置不变。启动 Web 和 Electron 桌面端，均不加 `--patch`。
+2. 在 Desktop 中让模型调用提问工具，暂不回答。在 Web 中选择「仅可查看」，让模型申请在临时项目中新建文件。确认 AgentDeck 显示两条待处理会话，审批前文件不存在。
+3. 在 Desktop 回答问题并在 Deck 点选完成的会话，确认 Web 的审批仍保留。在 Web 选择「允许一次」，核对新文件内容，再在 Deck 验收 Web 结果。
+4. 退出客户端后逐端移除、重新接入。DSH 保存设置时可能会把长路径折成多行，或把插件标记移到文末。核对两端配置都可识别，已有偏好和另一端的配置均保留。
+5. 重启两端，确认会话恢复且没有重复提醒。单独退出 Desktop 后，Web 会话仍在线。
+
+测试时通过桌面端登记共享工作区，重启 Web 后使用该目录。Web 首轮使用旧模型配置时，DSH 报告不支持推理等级 `max`，Deck 显示「异常」。在测试会话中改用 DeepSeek-V4.1-Flash 和 High 后完成审批。未覆盖 Web 原生目录选择器、正式打包的桌面客户端或物理键盘。

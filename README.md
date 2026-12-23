@@ -97,7 +97,7 @@ swift test -c release --filter ProjectionPerformanceTests
 
 [agent-monitor](https://github.com/TsichiChang/agent-monitor) 是独立仓库。Agent Deck 直接跟踪 [`Vendor/agent-monitor/`](Vendor/agent-monitor/) 下的源码副本，构建时把它打进应用。两个仓库的提交和推送互相独立。
 
-内置监控基于上游 [`5275c33`](https://github.com/TsichiChang/agent-monitor/commit/5275c3336cd0672767287903711f168cfd701492)。修改通用逻辑时，在独立仓库运行 `npm test`，同步相关文件后在 Agent Deck 运行 `./test.sh`。保留 Agent Deck 的 `agentdeck-*.mjs` 宿主入口、Hook 调用进程识别和无需 Python 的 Codex 扫描实现。
+内置监控基于上游 [`7941f4f`](https://github.com/TsichiChang/agent-monitor/commit/7941f4fc4a2252250d0d3f06521924f1b80ae1fc)。修改通用逻辑时，在独立仓库运行 `npm test`，同步相关文件后在 Agent Deck 运行 `./test.sh`。保留 Agent Deck 的 `agentdeck-*.mjs` 宿主入口、Hook 调用进程识别和无需 Python 的 Codex 扫描实现。
 
 ### 核对 T3 的工作状态
 
