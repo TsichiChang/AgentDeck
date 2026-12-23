@@ -262,8 +262,14 @@ import SwiftUI
 
     private func showDashboard(tab: Int? = nil) {
         if let tab { deckUI.tab = tab }
+        let wasVisible = window.isVisible
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
+        // AppKit focuses the first tab on open when keyboard navigation is enabled.
+        // Keep explicit focus when raising an existing window or resuming an edit.
+        if !wasVisible, !(window.firstResponder is NSTextView) {
+            window.makeFirstResponder(nil)
+        }
         syncWindowVisibility()
     }
 

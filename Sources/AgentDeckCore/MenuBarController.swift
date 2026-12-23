@@ -313,6 +313,8 @@ final class MenuBarController: NSObject, DisplaySurface {
         panel.setFrame(startFrame, display: true)
         panel.orderFrontRegardless()
         panel.makeKey()
+        // Keep panel shortcuts active without initially focusing the search button.
+        panel.makeFirstResponder(nil)
         button.highlight(true)
 
         NSAnimationContext.runAnimationGroup({ ctx in
