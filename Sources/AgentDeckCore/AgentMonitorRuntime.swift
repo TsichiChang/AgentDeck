@@ -280,6 +280,9 @@ public struct AgentMonitorRuntimeSync: Sendable {
         }
     }
 
+    // The setup panel and monitor create separate sync values, but install
+    // into the same Application Support directory in this process.
+    private static let installationLock = NSLock()
     private static let stampFilename = ".agentdeck-runtime-stamp"
     private static let requiredRelativePaths = [
         "package.json",
@@ -338,8 +341,10 @@ public struct AgentMonitorRuntimeSync: Sendable {
             throw AgentMonitorRuntimeError(message: "内置 agent-monitor 运行时缺少 node_modules 依赖。")
         }
 
-        let stamp = try computeStamp(in: sourceDirectory)
-        if isDestinationUpToDate(expectedStamp: stamp) {
+        let (stamp, files) = try runtimeManifest(in: sourceDirectory)
+        Self.installationLock.lock()
+        defer { Self.installationLock.unlock() }
+        if isDestinationUpToDate(expectedStamp: stamp, files: files) {
             return SyncResult(runtimeDirectory: destinationDirectory, didCopyFiles: false, stamp: stamp)
         }
 
@@ -350,16 +355,8 @@ public struct AgentMonitorRuntimeSync: Sendable {
         defer { try? fm.removeItem(at: stagingDir) }
 
         try fm.copyItem(at: sourceDirectory, to: stagingDir)
-        var executableRelPaths = ["bin/agent-monitor.js", "agentdeck-monitor-host.mjs"]
-        if let rootEntries = try? fm.contentsOfDirectory(atPath: stagingDir.path) {
-            for entry in rootEntries where entry.hasPrefix("agentdeck-") && entry.hasSuffix(".mjs") && !executableRelPaths.contains(entry) {
-                executableRelPaths.append(entry)
-            }
-        }
-        if fm.fileExists(atPath: stagingDir.appendingPathComponent("runtime/bin/node").path) {
-            executableRelPaths.append("runtime/bin/node")
-        }
-        for execRel in executableRelPaths {
+        let entryPoints = files.filter { $0.hasPrefix("agentdeck-") && $0.hasSuffix(".mjs") }
+        for execRel in entryPoints.union(["bin/agent-monitor.js", "runtime/bin/node"]) {
             let execPath = stagingDir.appendingPathComponent(execRel).path
             if fm.fileExists(atPath: execPath) {
                 try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: execPath)
@@ -376,17 +373,19 @@ public struct AgentMonitorRuntimeSync: Sendable {
         return SyncResult(runtimeDirectory: destinationDirectory, didCopyFiles: true, stamp: stamp)
     }
 
-    private func isDestinationUpToDate(expectedStamp: String) -> Bool {
+    private func isDestinationUpToDate(expectedStamp: String, files: Set<String>) -> Bool {
         let fm = FileManager.default
         let stampURL = destinationDirectory.appendingPathComponent(Self.stampFilename)
         guard let rawStamp = try? String(contentsOf: stampURL, encoding: .utf8),
               rawStamp.trimmingCharacters(in: .whitespacesAndNewlines) == expectedStamp else {
             return false
         }
-        for rel in Self.requiredRelativePaths {
-            if !fm.fileExists(atPath: destinationDirectory.appendingPathComponent(rel).path) {
-                return false
-            }
+        // Reuse the exact set hashed at the source, including nested scanners.
+        // A matching stamp alone cannot tell us if an installed file disappeared.
+        for rel in files {
+            var isDirectory: ObjCBool = false
+            guard fm.fileExists(atPath: destinationDirectory.appendingPathComponent(rel).path, isDirectory: &isDirectory),
+                  !isDirectory.boolValue else { return false }
         }
         let sourceBundledNode = sourceDirectory.appendingPathComponent("runtime/bin/node").path
         let destBundledNode = destinationDirectory.appendingPathComponent("runtime/bin/node").path
@@ -398,7 +397,7 @@ public struct AgentMonitorRuntimeSync: Sendable {
             && isDir.boolValue
     }
 
-    private func computeStamp(in directory: URL) throws -> String {
+    private func runtimeManifest(in directory: URL) throws -> (stamp: String, files: Set<String>) {
         let fm = FileManager.default
         let baseStandardized = directory.resolvingSymlinksInPath().standardizedFileURL
         let basePrefix = baseStandardized.path.hasSuffix("/") ? baseStandardized.path : (baseStandardized.path + "/")
@@ -460,7 +459,8 @@ public struct AgentMonitorRuntimeSync: Sendable {
             }
         }
 
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        let stamp = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return (stamp, relativeFiles)
     }
 }
 
@@ -499,70 +499,30 @@ public final class SupervisedAgentMonitorService: AgentMonitorStreaming, @unchec
         }
     }
 
-    private struct ActiveChild {
-        let process: Process
-        let stdinWrite: FileHandle
-        let stdoutRead: FileHandle
-        let stderrRead: FileHandle
-        let exitSemaphore: DispatchSemaphore
-    }
-
     private let configuration: Configuration
     private let lock = NSLock()
-    private var supervisionTask: Task<Void, Never>?
-    private var activeChild: ActiveChild?
-    private var streamContinuation: AsyncStream<AgentMonitorStreamEvent>.Continuation?
-    private var streamGeneration: UInt64 = 0
-    private var stopped = false
+    private var subscription: MonitorSubscription?
 
     public init(configuration: Configuration = .init()) {
         self.configuration = configuration
     }
 
+    deinit { stop() }
+
     public func currentChildPID() -> Int32? {
-        lock.withLock {
-            guard let proc = activeChild?.process, proc.isRunning else { return nil }
-            return proc.processIdentifier
-        }
+        lock.withLock { subscription }?.currentChildPID
     }
 
     public func events() -> AsyncStream<AgentMonitorStreamEvent> {
-        stop()
-        return AsyncStream { continuation in
-            let generation: UInt64 = lock.withLock {
-                stopped = false
-                streamGeneration &+= 1
-                streamContinuation = continuation
-                return streamGeneration
-            }
-            let task = Task.detached(priority: .utility) { [weak self] () -> Void in
-                await self?.supervisionLoop(generation: generation)
-            }
-            lock.withLock {
-                supervisionTask = task
-            }
-            continuation.onTermination = { [weak self] _ in
-                self?.stopIfCurrent(generation: generation)
-            }
+        let (stream, output) = AsyncStream<AgentMonitorStreamEvent>.makeStream()
+        let next = MonitorSubscription(configuration: configuration, output: output)
+        let previous = lock.withLock {
+            defer { subscription = next }
+            return subscription
         }
-    }
-
-    private func stopIfCurrent(generation: UInt64) {
-        let matches = lock.withLock { streamGeneration == generation && !stopped }
-        if matches {
-            stop()
-        }
-    }
-
-    private func finishStreamIfCurrent(generation: UInt64) {
-        let cont: AsyncStream<AgentMonitorStreamEvent>.Continuation? = lock.withLock {
-            guard streamGeneration == generation else { return nil }
-            let current = streamContinuation
-            streamContinuation = nil
-            supervisionTask = nil
-            return current
-        }
-        cont?.finish()
+        previous?.stop(timeoutMilliseconds: 250)
+        next.start()
+        return stream
     }
 
     public func stop() {
@@ -570,333 +530,99 @@ public final class SupervisedAgentMonitorService: AgentMonitorStreaming, @unchec
     }
 
     public func stopSynchronously(timeoutMilliseconds: Int = 400) {
-        let (task, child, cont): (
-            Task<Void, Never>?,
-            ActiveChild?,
-            AsyncStream<AgentMonitorStreamEvent>.Continuation?
-        ) = lock.withLock {
-            stopped = true
-            let t = supervisionTask
-            let c = activeChild
-            let s = streamContinuation
-            supervisionTask = nil
-            activeChild = nil
-            streamContinuation = nil
-            return (t, c, s)
+        let previous = lock.withLock {
+            defer { subscription = nil }
+            return subscription
         }
+        previous?.stop(timeoutMilliseconds: timeoutMilliseconds)
+    }
+}
 
-        task?.cancel()
-        cont?.finish()
+/// Each subscription owns its continuation and its children. A late callback
+/// can only finish or publish into the subscription that created it.
+private final class MonitorSubscription: @unchecked Sendable {
+    private let configuration: SupervisedAgentMonitorService.Configuration
+    private let output: AsyncStream<AgentMonitorStreamEvent>.Continuation
+    private let lock = NSLock()
+    private var stopped = false
+    private var task: Task<Void, Never>?
+    private var child: MonitorDaemon?
 
-        guard let child else { return }
-        child.stdoutRead.readabilityHandler = nil
-        child.stderrRead.readabilityHandler = nil
-        try? child.stdinWrite.close()
+    init(configuration: SupervisedAgentMonitorService.Configuration, output: AsyncStream<AgentMonitorStreamEvent>.Continuation) {
+        self.configuration = configuration
+        self.output = output
+    }
 
-        let proc = child.process
-        let pid = proc.processIdentifier
-        if proc.isRunning {
-            proc.terminate()
-            let waitSec = max(0.05, Double(timeoutMilliseconds) / 1000.0)
-            if child.exitSemaphore.wait(timeout: .now() + waitSec) == .timedOut, proc.isRunning, pid > 0 {
-                _ = Darwin.kill(pid, SIGKILL)
-                _ = child.exitSemaphore.wait(timeout: .now() + 0.1)
+    var currentChildPID: Int32? { lock.withLock { child?.pid } }
+
+    func start() {
+        output.onTermination = { [weak self] _ in self?.stop(timeoutMilliseconds: 250) }
+        lock.withLock {
+            guard !stopped else { return }
+            task = Task.detached(priority: .utility) { [self] in
+                await supervise()
+                output.finish()
             }
         }
-        try? child.stdoutRead.close()
-        try? child.stderrRead.close()
     }
 
-    private func isStopped() -> Bool {
-        lock.withLock { stopped || Task.isCancelled }
+    func stop(timeoutMilliseconds: Int) {
+        let active: (Task<Void, Never>?, MonitorDaemon?)? = lock.withLock {
+            guard !stopped else { return nil }
+            stopped = true
+            defer { task = nil; child = nil }
+            return (task, child)
+        }
+        guard let (task, child) = active else { return }
+        task?.cancel()
+        output.finish()
+        child?.stop(timeoutMilliseconds: timeoutMilliseconds)
     }
 
-    private func yield(_ event: AgentMonitorStreamEvent) {
-        let cont = lock.withLock { stopped ? nil : streamContinuation }
-        cont?.yield(event)
-    }
-
-    private func supervisionLoop(generation: UInt64) async {
-        defer { finishStreamIfCurrent(generation: generation) }
-
-        let synced: AgentMonitorRuntimeSync.SyncResult
+    private func supervise() async {
+        guard !Task.isCancelled else { return }
+        let runtime: URL
         do {
-            synced = try configuration.runtimeSync.syncIfNeeded()
+            runtime = try configuration.runtimeSync.syncIfNeeded().runtimeDirectory
         } catch {
-            yield(.disconnected(reason: error.localizedDescription))
+            output.yield(.disconnected(reason: error.localizedDescription))
             return
         }
-
-        let resolvedNode = configuration.nodeOverride ?? NodeRuntimeResolver.resolve(
-            runtimeDirectory: synced.runtimeDirectory,
+        guard !Task.isCancelled else { return }
+        guard let node = configuration.nodeOverride ?? NodeRuntimeResolver.resolve(
+            runtimeDirectory: runtime,
             bundledRuntimeDirectory: configuration.runtimeSync.sourceDirectory,
             homeDir: configuration.homeDir,
             probeLoginShellPath: configuration.probeLoginShellPath
-        )
-        guard let node = resolvedNode else {
-            yield(.disconnected(reason: "未检测到 Node.js (>= 22.5 / 推荐 24+)，无法启动内置 agent-monitor 观测服务。"))
+        ) else {
+            output.yield(.disconnected(reason: "未检测到 Node.js (>= 22.5 / 推荐 24+)，无法启动内置 agent-monitor 观测服务。"))
             return
         }
 
         var backoff = configuration.initialRestartBackoff
-
-        while !isStopped() {
-            let outcome = await runSingleDaemonInstance(
-                node: node,
-                runtimeDirectory: synced.runtimeDirectory
-            )
-            if isStopped() { break }
-
-            if outcome.emittedSnapshot {
-                backoff = configuration.initialRestartBackoff
-            }
-
+        while !Task.isCancelled {
+            let daemon = MonitorDaemon(configuration: configuration, node: node, runtimeDirectory: runtime, output: output)
             let reason: String
-            if outcome.exitStatus == 75 {
-                reason = "agent-monitor 观测端口已被外部进程占用（EADDRINUSE），等待重连。"
-            } else if let errText = outcome.stderrSummary, !errText.isEmpty {
-                reason = "agent-monitor 观测流中断：\(errText)"
-            } else {
-                reason = "agent-monitor 观测进程意外退出（状态码 \(outcome.exitStatus)），正在自动重启。"
-            }
-            yield(.disconnected(reason: reason))
-
             do {
-                try await Task.sleep(for: backoff)
+                // Stop cannot observe a Process before run() has succeeded.
+                let launched = try lock.withLock {
+                    guard !stopped else { return false }
+                    try daemon.start()
+                    child = daemon
+                    return true
+                }
+                guard launched else { return }
+                let result = await daemon.waitForExit()
+                lock.withLock { child = nil }
+                if result.emittedSnapshot { backoff = configuration.initialRestartBackoff }
+                reason = result.reason
             } catch {
-                break
+                reason = "无法启动 agent-monitor 观测进程，正在自动重试。\(error.localizedDescription)"
             }
-            backoff = minDuration(backoff * 2, configuration.maxRestartBackoff)
+            guard !Task.isCancelled else { return }
+            output.yield(.disconnected(reason: reason))
+            do { try await Task.sleep(for: backoff) } catch { return }
+            backoff = min(backoff * 2, configuration.maxRestartBackoff)
         }
-    }
-
-    private struct DaemonRunOutcome {
-        let exitStatus: Int32
-        let emittedSnapshot: Bool
-        let stderrSummary: String?
-    }
-
-    private func runSingleDaemonInstance(
-        node: ResolvedNodeRuntime,
-        runtimeDirectory: URL
-    ) async -> DaemonRunOutcome {
-        let hostScript = runtimeDirectory.appendingPathComponent("agentdeck-monitor-host.mjs").path
-        var args: [String] = []
-        if node.requiresNoWarningsFlag {
-            args.append("--no-warnings")
-        }
-        args.append(contentsOf: [
-            hostScript,
-            "daemon",
-            "--scan-interval-ms",
-            String(configuration.scanIntervalMilliseconds),
-            "--harnesses",
-            configuration.watchedHarnesses.isEmpty
-                ? "none"
-                : configuration.watchedHarnesses.map(\.rawValue).joined(separator: ",")
-        ])
-        if let socketPath = configuration.socketPath {
-            args.append(contentsOf: ["--socket", socketPath])
-        }
-
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: node.executablePath)
-        proc.arguments = args
-        proc.currentDirectoryURL = runtimeDirectory
-
-        var env = ProcessInfo.processInfo.environment
-        env["HOME"] = configuration.homeDir
-        env["PATH"] = node.mergedPathEnv
-        env["NO_COLOR"] = "1"
-        env["AGENT_MONITOR_DISABLED"] = nil
-        if let socketPath = configuration.socketPath {
-            env["AGENT_MONITOR_SOCKET"] = socketPath
-        }
-        proc.environment = env
-
-        let stdinPipe = Pipe()
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        proc.standardInput = stdinPipe
-        proc.standardOutput = stdoutPipe
-        proc.standardError = stderrPipe
-
-        let exitSemaphore = DispatchSemaphore(value: 0)
-        final class LineAccumulator: @unchecked Sendable {
-            private let lock = NSLock()
-            private var stdoutBuffer = Data()
-            private var stderrBuffer = Data()
-            private(set) var emittedSnapshot = false
-
-            func appendStdout(_ chunk: Data, onLine: (String) -> Void) {
-                var lines: [String] = []
-                lock.withLock {
-                    stdoutBuffer.append(chunk)
-                    while let newlineIndex = stdoutBuffer.firstIndex(of: 0x0A) {
-                        let lineData = stdoutBuffer.subdata(in: 0..<newlineIndex)
-                        stdoutBuffer.removeSubrange(0...newlineIndex)
-                        if !lineData.isEmpty {
-                            lines.append(String(decoding: lineData, as: UTF8.self))
-                        }
-                    }
-                }
-                for line in lines {
-                    onLine(line)
-                }
-            }
-
-            func markSnapshotEmitted() {
-                lock.withLock { emittedSnapshot = true }
-            }
-
-            func appendStderr(_ chunk: Data) {
-                lock.withLock {
-                    if stderrBuffer.count < 4096 {
-                        stderrBuffer.append(chunk.prefix(4096 - stderrBuffer.count))
-                    }
-                }
-            }
-
-            func snapshotState() -> (emitted: Bool, stderr: String?) {
-                lock.withLock {
-                    let text = String(decoding: stderrBuffer, as: UTF8.self)
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    return (emittedSnapshot, text.isEmpty ? nil : text)
-                }
-            }
-        }
-
-        let accumulator = LineAccumulator()
-        let stdoutRead = stdoutPipe.fileHandleForReading
-        let stderrRead = stderrPipe.fileHandleForReading
-        let stdinWrite = stdinPipe.fileHandleForWriting
-
-        stdoutRead.readabilityHandler = { [weak self] handle in
-            let chunk = handle.availableData
-            if chunk.isEmpty {
-                handle.readabilityHandler = nil
-                return
-            }
-            accumulator.appendStdout(chunk) { line in
-                guard let self, !self.isStopped() else { return }
-                if let snapshot = try? MonitorSnapshot.decodeNDJSONLine(line) {
-                    if !accumulator.emittedSnapshot {
-                        accumulator.markSnapshotEmitted()
-                        self.yield(.connected)
-                    }
-                    self.yield(.snapshot(snapshot))
-                }
-            }
-        }
-
-        stderrRead.readabilityHandler = { handle in
-            let chunk = handle.availableData
-            if chunk.isEmpty {
-                handle.readabilityHandler = nil
-                return
-            }
-            accumulator.appendStderr(chunk)
-        }
-
-        final class ResumeGate: @unchecked Sendable {
-            private let lock = NSLock()
-            private var continuation: CheckedContinuation<Void, Never>?
-
-            init(_ continuation: CheckedContinuation<Void, Never>) {
-                self.continuation = continuation
-            }
-
-            func resumeOnce() {
-                let cont: CheckedContinuation<Void, Never>? = lock.withLock {
-                    defer { continuation = nil }
-                    return continuation
-                }
-                cont?.resume()
-            }
-        }
-
-        await withCheckedContinuation { (exitContinuation: CheckedContinuation<Void, Never>) in
-            let gate = ResumeGate(exitContinuation)
-
-            proc.terminationHandler = { _ in
-                exitSemaphore.signal()
-                gate.resumeOnce()
-            }
-
-            let attached = lock.withLock { () -> Bool in
-                if stopped { return false }
-                activeChild = ActiveChild(
-                    process: proc,
-                    stdinWrite: stdinWrite,
-                    stdoutRead: stdoutRead,
-                    stderrRead: stderrRead,
-                    exitSemaphore: exitSemaphore
-                )
-                return true
-            }
-
-            guard attached else {
-                stdoutRead.readabilityHandler = nil
-                stderrRead.readabilityHandler = nil
-                try? stdinWrite.close()
-                gate.resumeOnce()
-                return
-            }
-
-            do {
-                try proc.run()
-            } catch {
-                accumulator.appendStderr(Data(error.localizedDescription.utf8))
-                lock.withLock { activeChild = nil }
-                stdoutRead.readabilityHandler = nil
-                stderrRead.readabilityHandler = nil
-                try? stdinWrite.close()
-                exitSemaphore.signal()
-                gate.resumeOnce()
-            }
-        }
-
-        stdoutRead.readabilityHandler = nil
-        stderrRead.readabilityHandler = nil
-        // Drain any final buffered bytes written right before exit
-        let trailingOut = (try? stdoutRead.readToEnd()) ?? Data()
-        if !trailingOut.isEmpty {
-            accumulator.appendStdout(trailingOut) { line in
-                guard !self.isStopped() else { return }
-                if let snapshot = try? MonitorSnapshot.decodeNDJSONLine(line) {
-                    if !accumulator.emittedSnapshot {
-                        accumulator.markSnapshotEmitted()
-                        self.yield(.connected)
-                    }
-                    self.yield(.snapshot(snapshot))
-                }
-            }
-        }
-        let trailingErr = (try? stderrRead.readToEnd()) ?? Data()
-        if !trailingErr.isEmpty {
-            accumulator.appendStderr(trailingErr)
-        }
-
-        try? stdinWrite.close()
-        try? stdoutRead.close()
-        try? stderrRead.close()
-
-        lock.withLock {
-            if activeChild?.process === proc {
-                activeChild = nil
-            }
-        }
-
-        let state = accumulator.snapshotState()
-        let status: Int32 = proc.isRunning ? -1 : proc.terminationStatus
-        return DaemonRunOutcome(
-            exitStatus: status,
-            emittedSnapshot: state.emitted,
-            stderrSummary: state.stderr
-        )
-    }
-
-    private func minDuration(_ a: Duration, _ b: Duration) -> Duration {
-        a < b ? a : b
     }
 }

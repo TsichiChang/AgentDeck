@@ -8,6 +8,7 @@ public struct SessionBoard: Equatable, Sendable {
     private var favorites: Set<String> = []
 
     public private(set) var visible: [DeckSession] = []
+    private(set) var attentionQueue: [DeckSession] = []
     public private(set) var selection: DeckSession?
     public private(set) var pendingCount = 0
     public private(set) var runningCount = 0
@@ -90,6 +91,16 @@ public struct SessionBoard: Equatable, Sendable {
         }
     }
 
+    /// The sidebar order depends on the canonical state, which acknowledgment leaves intact.
+    mutating func acknowledge(_ id: String) -> SessionStateWatermark? {
+        guard let index = sessions.firstIndex(where: { $0.id == id }),
+              sessions[index].hasUnseenError || sessions[index].hasUnseenFinished else { return nil }
+        sessions[index].hasUnseenError = false
+        sessions[index].hasUnseenFinished = false
+        rebuildAll()
+        return sessions[index].watermark
+    }
+
     public func bestSession(forProject projectID: UUID, favorites: Set<String>) -> DeckSession? {
         var best: DeckSession?
         for session in sessions where session.project.id == projectID && !session.isStale {
@@ -105,8 +116,8 @@ public struct SessionBoard: Equatable, Sendable {
     }
 
     public mutating func removeProject(_ id: UUID) {
-        if filter == id { filter = nil }
-        rebuildAll()
+        guard filter == id else { return }
+        setFilter(nil)
     }
 
     private mutating func rebuildAll() {
@@ -114,6 +125,7 @@ public struct SessionBoard: Equatable, Sendable {
         var working = 0
         var finished = 0
         var errors = 0
+        var queue: [DeckSession] = []
         for session in sessions where !session.isStale {
             switch session.effectiveAttentionState {
             case .waitingInput:
@@ -125,9 +137,11 @@ public struct SessionBoard: Equatable, Sendable {
             case .error:
                 errors += 1
             case .idle, .stale:
-                break
+                continue
             }
+            if session.requiresAttention { queue.append(session) }
         }
+        attentionQueue = queue.sorted(by: Self.attentionEarlier)
         pendingCount = pending
         runningCount = working
         finishedCount = finished
@@ -155,6 +169,16 @@ public struct SessionBoard: Equatable, Sendable {
             selectedID = nil
             selection = nil
         }
+    }
+
+    // The Attention Queue is global. Sidebar filters and favorites never reorder it.
+    private static func attentionEarlier(_ lhs: DeckSession, _ rhs: DeckSession) -> Bool {
+        if lhs.state != rhs.state { return lhs.state.priority < rhs.state.priority }
+        if lhs.state == .waitingInput && lhs.pendingBlockers.count != rhs.pendingBlockers.count {
+            return lhs.pendingBlockers.count > rhs.pendingBlockers.count
+        }
+        let order = DeckSession.compareUpdatedAtDescending(lhs, rhs)
+        return order == .orderedSame ? lhs.id < rhs.id : order == .orderedAscending
     }
 
     private static func sidebarEarlier(_ lhs: DeckSession, _ rhs: DeckSession, favorites: Set<String>) -> Bool {

@@ -146,14 +146,7 @@ final class Ticket4SeamsTests: XCTestCase {
 
     // MARK: - Seam 2: MADE90 201-LED Single-Hue Global Priority Ambient Lightbox Surface
 
-    @MainActor
-    func testMade90AmbientDisplaySurfaceProjectsSingleGlobalPriorityStateAndConfigurableFinishedRule() async throws {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("agentdeck-t4-seam2-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
-        let clock = SeamTestClock()
+    private static func wiredTransport() -> SeamFakeMade90Transport {
         let wiredInterface = Made90HIDInterfaceInfo(
             locationID: 0x1420_0000,
             vendorID: 0x3854,
@@ -172,7 +165,40 @@ final class Ticket4SeamsTests: XCTestCase {
             interface: wiredInterface,
             identity: Made90DeviceIdentity(interface: wiredInterface)
         )
-        let transport = SeamFakeMade90Transport(devices: [descriptor])
+        return SeamFakeMade90Transport(devices: [descriptor])
+    }
+
+    @MainActor
+    func testTransitionDemoAdvancesFromNativeIdleWithoutAnOpenKeyboardConnection() async {
+        let clock = SeamTestClock()
+        let transport = Self.wiredTransport()
+        let adapter = Made90LightingAdapter(transport: transport, nowProvider: clock.now)
+        defer { adapter.stopSynchronously() }
+        adapter.start(source: { .dynamic(sessions: [], config: .focus) }, status: { _ in })
+        await adapter.syncAndSendNow()
+        XCTAssertNil(transport.currentConnection(), "Idle should preserve onboard lighting without opening HID")
+        adapter.triggerPreview(.transitionDemo(), config: .focus)
+        clock.advance(by: .milliseconds(1300))
+        // No monitor event or explicit sync is needed to move from idle to the working preview.
+        await Ticket3SeamsTests.waitUntil(timeout: .seconds(1)) { adapter.snapshot().active }
+        XCTAssertTrue(adapter.snapshot().active)
+        XCTAssertTrue(adapter.snapshot().currentMode?.contains("预览") == true)
+        clock.advance(by: .seconds(12))
+        await Ticket3SeamsTests.waitUntil(timeout: .seconds(1)) { !adapter.snapshot().active }
+        XCTAssertFalse(adapter.snapshot().active)
+        XCTAssertEqual(transport.currentConnection()?.snapshotWrites().last,
+                       Made90Protocol.takeoverPacket(enabled: false, target: .wired))
+    }
+
+    @MainActor
+    func testMade90AmbientDisplaySurfaceProjectsSingleGlobalPriorityStateAndConfigurableFinishedRule() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("agentdeck-t4-seam2-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let clock = SeamTestClock()
+        let transport = Self.wiredTransport()
         let adapter = Made90LightingAdapter(
             transport: transport,
             keepaliveInterval: .milliseconds(600),
@@ -248,6 +274,13 @@ final class Ticket4SeamsTests: XCTestCase {
             waitingAmbientColors.allSatisfy { $0 == Made90Color(r: 0xFF, g: 0xAA, b: 0x00) },
             "All 201 ambient LEDs must render the single highest-priority waiting_input hue without mixing working/finished colors"
         )
+
+        // A steady color edit does not change the mode label or schedule a future animation tick.
+        var updated = config.rule(for: .waitingInput)
+        updated.color = "00AAFF"
+        config.setRule(updated, for: .waitingInput)
+        XCTAssertTrue(store.edit(.updateLighting(config)))
+        XCTAssertEqual(store.ambientLive.snapshot.rgb.map { Array($0.prefix(3)) }, [0x00, 0xAA, 0xFF])
 
         // 2. When waiting_input resolves, working (2 sessions) wins over unseen finished (2 sessions):
         //    Spatial ping-pong varies brightness across the 201 LEDs while keeping 100% single-hue #0088FF (r == 0).
@@ -449,6 +482,8 @@ final class Ticket4SeamsTests: XCTestCase {
         XCTAssertEqual(adapter.snapshot().activeZone, .full)
 
         adapter.stopSynchronously(timeoutMilliseconds: 400)
+        XCTAssertFalse(store.registeredSurfaceIDs.contains(adapter.surfaceID))
+        XCTAssertFalse(store.isAmbientHardwareActive)
         XCTAssertTrue(conn.closedState())
         XCTAssertEqual(conn.snapshotWrites().last, Made90Protocol.takeoverPacket(enabled: false, target: .wired))
 

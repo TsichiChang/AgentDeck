@@ -2095,10 +2095,7 @@ struct SettingsWindowView: View {
                     if store.preferences.nativeAmbient {
                         AmbientLightBarView(
                             live: store.ambientLive,
-                            lightingConfig: store.preferences.lighting,
-                            sessions: store.sessions,
-                            ambientEnabled: store.preferences.ambientEnabled,
-                            fallbackHex: store.surfaceSnapshot.macroColorHex,
+                            snapshot: store.surfaceSnapshot,
                             height: 14,
                             showBezel: true
                         )

@@ -351,6 +351,14 @@ public struct MonitorSessionAggregate: Codable, Equatable, Hashable, Sendable {
         self.instances = instances
     }
 
+    var nativeSessionID: String {
+        MonitorSessionProjector.extractNativeSessionID(from: rootInstanceId ?? sessionId, harness: harness)
+    }
+
+    fileprivate func hasPersistentHost(in ids: Set<String>) -> Bool {
+        ids.contains(sessionId) || ids.contains(nativeSessionID)
+    }
+
     public var isAlive: Bool {
         instances.contains { $0.lifecycle == .alive }
     }
@@ -439,8 +447,12 @@ public struct MonitorSnapshot: Codable, Equatable, Sendable {
 
     public static func decodeNDJSONLine(_ line: String) throws -> MonitorSnapshot? {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        return try JSONDecoder().decode(MonitorSnapshot.self, from: Data(trimmed.utf8))
+        return try decodeNDJSONLine(Data(trimmed.utf8))
+    }
+
+    static func decodeNDJSONLine(_ bytes: Data) throws -> MonitorSnapshot? {
+        guard !bytes.isEmpty else { return nil }
+        return try JSONDecoder().decode(MonitorSnapshot.self, from: bytes)
     }
 }
 
@@ -487,17 +499,29 @@ public enum MonitorSessionProjector {
         from snapshot: MonitorSnapshot,
         persistentHostSessionIDs: Set<String> = []
     ) -> [MonitorSessionAggregate] {
-        snapshot.sessions.filter { aggregate in
-            guard !aggregate.archived else { return false }
-            if aggregate.isAlive {
-                return true
-            }
-            let nativeID = extractNativeSessionID(
-                from: aggregate.rootInstanceId ?? aggregate.sessionId,
-                harness: aggregate.harness
+        snapshot.sessions.filter {
+            !$0.archived && ($0.isAlive || $0.hasPersistentHost(in: persistentHostSessionIDs))
+        }
+    }
+
+    static func project(
+        _ snapshot: MonitorSnapshot,
+        hosts: ResolvedSnapshotHosts,
+        projects: [DeckProject],
+        acknowledged: [String: SessionStateWatermark]
+    ) -> [DeckSession] {
+        let persistent = hosts.persistentHostSessionIDs
+        let projectIndex = DeckProjectIndex(projects)
+        return filterActiveAggregates(from: snapshot, persistentHostSessionIDs: persistent).map { aggregate in
+            let id = aggregate.sessionId
+            return DeckSession(
+                aggregate: aggregate,
+                projectIndex: projectIndex,
+                acknowledged: acknowledged[id],
+                host: hosts.hostsBySessionID[id] ?? .statusOnly(kind: .unknownTerminal),
+                hasPersistentHostEntry: aggregate.hasPersistentHost(in: persistent),
+                externalLink: hosts.externalLinksBySessionID[id]
             )
-            return persistentHostSessionIDs.contains(aggregate.sessionId)
-                || persistentHostSessionIDs.contains(nativeID)
         }
     }
 }

@@ -15,7 +15,7 @@
 - **分层 `DisplaySurface` 投影与 MADE90 `0xFF60` 双区光学反馈**：
   - `DeckStore` 将全量活跃 **Session**、按紧迫度排序的 **Attention Queue**、单一全局最高优灯箱状态与按键指示色统一封装为 `DeckSurfaceSnapshot`，同步广播至所有图形与硬件 **Display Surface**。
   - **菜单栏图标与 Control Center 浮窗**：单眼可辨状态光点/计数，浮窗顶部置顶待处理队列，底部承载不设槽位上限的并发活跃会话流。
-  - **MelGeek MADE90 实体灯光（[`swift-melgeek-made90`](https://github.com/TsichiChang/swift-melgeek-made90) / `Made90Lighting` `0xFF60` Raw HID）**：键盘全程保持日常**普通模式**（兼容有线 USB 与 2.4G 无线接收器，零「输入监控」权限，与 ChatGPT / Codex 桌面端及 HIVE 无冲突共存）。默认以顶部 **201 颗氛围光幕**呈现单一全局最高优状态动效；同时支持按需开启 **97 键矩阵状态灯模式**（仅点亮已绑定的功能指示键，其余按键铺设可配置的静默底色，支持关闭或空闲时独立熄灭顶部灯箱），关闭开关或退出应用时在 400ms 内同步发送 `0x85(0)` 交还键盘原厂灯效。
+  - **MelGeek MADE90 实体灯光（[`swift-melgeek-made90`](https://github.com/TsichiChang/swift-melgeek-made90) / `Made90Lighting` `0xFF60` Raw HID）**：键盘全程保持日常**普通模式**（兼容有线 USB 与 2.4G 无线接收器，零「输入监控」权限，与 ChatGPT / Codex 桌面端及 HIVE 无冲突共存）。默认以顶部 **201 颗氛围光幕**呈现单一全局最高优状态动效；同时支持按需开启 **97 键矩阵状态灯模式**（仅点亮已绑定的功能指示键，其余按键铺设可配置的静默底色，支持关闭或空闲时独立熄灭顶部灯箱），关闭硬件灯控时发送 `0x85(0)` 交还键盘原厂灯效。退出应用时最多同步等待 400 毫秒。
 - **零预占自由录制全局快捷键、`Attention Queue`、`0…N` 空间锚点（Anchor）与速切浮窗（Quick Switcher）**：
   - 默认零预占任何固定全局组合键。支持在设置中自由录制修饰组合键（如 `⌥Space`）或免权限单键（macOS Carbon 原生支持 `F13–F20` 单键；经键位重映射至 `<= 0x7E` 有效虚拟键码的 `F21–F24` 亦兼容），具备应用内去重、系统符号热键预检与 Carbon 注册错误回退三层冲突校验，录制期间自动挂起已激活热键。
   - **Attention Queue 下一待处理热键**：无需打开 AgentDeck 主窗口，后台静默秒跳至最紧迫会话宿主，连续按下在多项待处理间确定性轮转。
@@ -46,9 +46,14 @@ open -a "$PWD/dist/AgentDeck.app" --args --project /path/to/workspace
 ## 验证与命令行诊断
 
 ```sh
-# 运行 SwiftPM 全量单元与集成契约测试
-swift test
+# 运行 Swift 测试和 agent-monitor 的 Node 集成测试
 ./test.sh
+
+# 单独检查守护进程、CLI 扫描、慢速读取和父进程退出
+node --test Tests/AgentMonitorTests/*.test.mjs
+
+# 用 160 个会话、64 个项目和 12 个 Anchor 回放 30 次更新，输出主线程耗时中位数
+swift test -c release --filter ProjectionPerformanceTests
 
 # 只读列出当前 macOS 可见的 HID 接口元数据（0 设备打开）
 ./dist/AgentDeck.app/Contents/MacOS/AgentDeck --list-hid
@@ -60,16 +65,32 @@ swift test
 ./dist/AgentDeck.app/Contents/MacOS/AgentDeck --made90-ambient-check --seconds 4
 ```
 
+### 联调本地 Made90Lighting
+
+默认构建使用 `Package.resolved` 锁定的远端版本。两个仓库在同一目录下时，可用 SwiftPM 的编辑模式临时切到本地源代码。下列命令在 Agent Deck 仓库根目录运行。
+
+```sh
+swift test --package-path ../swift-melgeek-made90
+swift package resolve
+swift package edit swift-melgeek-made90 --path "$(cd ../swift-melgeek-made90 && pwd)"
+./test.sh
+./build.sh
+swift package unedit swift-melgeek-made90
+```
+
+编辑模式会在 `Packages/` 下创建指向本地仓库的链接，并可能暂时移除依赖锁文件。结束联调后运行 `unedit`，用 `git diff -- Package.resolved` 检查依赖版本。键盘测试通过模拟连接验证报文顺序。上面的 `--made90-ambient-check` 会实际改灯，需连接键盘后单独执行。
+
 ## 架构与模块清单
 
 | 模块路径 | 职责与核心接口 |
 | --- | --- |
 | [`Package.swift`](Package.swift) | SwiftPM 包清单（Swift 6 严格并发：`AgentDeckCore`、`AgentDeck`、`AgentDeckTests` 及 [`swift-melgeek-made90`](https://github.com/TsichiChang/swift-melgeek-made90) `0.1.2+` 的 `Made90Lighting` 模块） |
-| [`Vendor/agent-monitor/`](Vendor/agent-monitor) | 内置四端 Harness（Claude / Codex / AGY / Pi）观测守护运行时、Hook 转发器、无 `python3` 依赖的存量扫描与一键接入器 |
+| [`Vendor/agent-monitor/`](Vendor/agent-monitor) | `src/serve.js` 统一处理 CLI 与内置进程的快照推送和关闭。`src/observe.js` 负责扫描、失败重试和停止扫描 |
 | [`Sources/AgentDeck/AgentDeckMain.swift`](Sources/AgentDeck/AgentDeckMain.swift) | 极薄 `@main` 可执行入口，确保 `swift test` 不触发 `NSApplication.shared.run()` |
 | [`Sources/AgentDeckCore/AppRuntime.swift`](Sources/AgentDeckCore/AppRuntime.swift) | CLI 参数分发、macOS 主菜单、多窗口与浮窗协同、热键回调及退出期 400ms 同步释放 |
 | [`Sources/AgentDeckCore/SubprocessRunner.swift`](Sources/AgentDeckCore/SubprocessRunner.swift) | 统一有界子进程执行器（无管道死锁、结构化取消 `SIGTERM→SIGKILL`）、`T3Paths` 路径发现与只读 WAL SQLite 快照缓存 |
-| [`Sources/AgentDeckCore/AgentMonitorRuntime.swift`](Sources/AgentDeckCore/AgentMonitorRuntime.swift) | 内嵌/系统 Node 运行时解析、全目录递归哈希资源同步（`AgentMonitorRuntimeSync`）与 Unix Socket 推送流督导服务 |
+| [`Sources/AgentDeckCore/AgentMonitorRuntime.swift`](Sources/AgentDeckCore/AgentMonitorRuntime.swift) | 选择 Node，检查并同步运行文件。每次订阅分别管理进程启动、停止和异常重启 |
+| [`Sources/AgentDeckCore/MonitorDaemon.swift`](Sources/AgentDeckCore/MonitorDaemon.swift) | 读取单个子进程的输出，按行解码快照，读完剩余输出再报告断开 |
 | [`Sources/AgentDeckCore/AgentMonitorSetup.swift`](Sources/AgentDeckCore/AgentMonitorSetup.swift) | 四端 Harness 接入健康检测、变更计划预览（dry-run）、自动备份、一键写入与无损卸载模型 |
 | [`Sources/AgentDeckCore/MonitorModels.swift`](Sources/AgentDeckCore/MonitorModels.swift) | `agent-monitor` NDJSON 协议模型、规范六态聚合结构 `MonitorSessionAggregate` 与活跃会话投影器 |
 | [`Sources/AgentDeckCore/Models.swift`](Sources/AgentDeckCore/Models.swift) | 跨端领域模型 `DeckSession`、确认水位线、跨时区 RFC 3339 时间戳比较与 `ActionIntent` |
@@ -80,16 +101,18 @@ swift test
 | [`Sources/AgentDeckCore/T3Client.swift`](Sources/AgentDeckCore/T3Client.swift) | 可选 T3 **Host Action** 执行器 `T3HostActionService`（`t3 thread send` / `t3 thread start`）与只读项目目录发现 |
 | [`Sources/AgentDeckCore/T3DesktopBridge.swift`](Sources/AgentDeckCore/T3DesktopBridge.swift) | T3 Code 桌面端激活与非连续 ANSI 键码 `⌘1…⌘9` 侧边栏快切事件合成 |
 | [`Sources/AgentDeckCore/CommandGate.swift`](Sources/AgentDeckCore/CommandGate.swift) | 单次确认令牌状态机，锁定目标 **Session** / 工作区与指令正文，杜绝焦点漂移误发 |
-| [`Sources/AgentDeckCore/SessionBoard.swift`](Sources/AgentDeckCore/SessionBoard.swift) | 不设槽位上限的会话集合、多维过滤、收藏置顶与紧迫度稳定排序 |
+| [`Sources/AgentDeckCore/SessionBoard.swift`](Sources/AgentDeckCore/SessionBoard.swift) | 按会话状态更新计数和全局 Attention Queue，单独维护侧栏筛选、收藏和选择 |
 | [`Sources/AgentDeckCore/SessionTransitions.swift`](Sources/AgentDeckCore/SessionTransitions.swift) | 跨快照规范六态边沿检测器（过滤初始基线、`stale` 抖动与正常退出，驱动隐私安全系统通知） |
 | [`Sources/AgentDeckCore/DisplaySurface.swift`](Sources/AgentDeckCore/DisplaySurface.swift) | `DisplaySurface` 协议、统一广播快照 `DeckSurfaceSnapshot`、全局最高优灯箱蒸馏与 `DashboardSurfaceModel` |
-| [`Sources/AgentDeckCore/DeckStore.swift`](Sources/AgentDeckCore/DeckStore.swift) | `@MainActor` 核心状态协调器：汇聚观测流、管理 **Attention Queue** 与 **Anchor** 路由并广播至所有 `DisplaySurface` |
+| [`Sources/AgentDeckCore/DeckStore.swift`](Sources/AgentDeckCore/DeckStore.swift) | 接收会话快照，处理已读、Attention Queue 与 Anchor 跳转，向所有 `DisplaySurface` 广播变化 |
 | [`Sources/AgentDeckCore/Preferences.swift`](Sources/AgentDeckCore/Preferences.swift) | `DeckPreferences`、`PreferenceEdit`、旧版配置向后兼容迁移、场景配置档与原子持久化 |
 | [`Sources/AgentDeckCore/HotkeyModels.swift`](Sources/AgentDeckCore/HotkeyModels.swift) | `HotkeyShortcut`（修饰键与 `F13–F24` 单键录制判定）、`Made90KeyIndicatorMode` 三态灯位策略、`DeckAnchor` 与 `DeckHotkeyBindings` |
 | [`Sources/AgentDeckCore/HotkeyCenter.swift`](Sources/AgentDeckCore/HotkeyCenter.swift) | 三层热键冲突校验、Carbon `RegisterEventHotKey` 生命周期、录制期热键挂起与静默动作分发 |
 | [`Sources/AgentDeckCore/QuickSwitcher.swift`](Sources/AgentDeckCore/QuickSwitcher.swift) | 非抢焦 Spotlight 风格速切浮窗（`QuickSwitcherModel` / `QuickSwitcherPanelController`）与独立指令确认面板 |
 | [`Sources/AgentDeckCore/DeckPermissions.swift`](Sources/AgentDeckCore/DeckPermissions.swift) | 事件驱动按需系统权限中心（仅「辅助功能」与「系统通知」两项）、签名检查与 `tccutil` 排障工具 |
 | [`Sources/AgentDeckCore/LightingConfig.swift`](Sources/AgentDeckCore/LightingConfig.swift) | 201-LED 光幕预设（默认 / 专注 / 极简）、五态规则、缓动曲线、97 键静默底色与实时预览状态 `AmbientLiveState` |
+| [`Sources/AgentDeckCore/AmbientActivity.swift`](Sources/AgentDeckCore/AmbientActivity.swift) | 汇总当前状态及对应的会话轮次，让界面预览与硬件共用优先级和提醒规则 |
+| [`Sources/AgentDeckCore/Made90SurfaceLighting.swift`](Sources/AgentDeckCore/Made90SurfaceLighting.swift) | 在快照变化时准备键盘底色和按键颜色，逐帧组合灯箱与按键输出 |
 | [`Sources/AgentDeckCore/Made90AmbientAnimator.swift`](Sources/AgentDeckCore/Made90AmbientAnimator.swift) | 纯确定性 201-LED 空间波形计算与跨状态平滑过渡引擎（几何委托 `Made90Geometry`） |
 | [`Sources/AgentDeckCore/Made90LightingAdapter.swift`](Sources/AgentDeckCore/Made90LightingAdapter.swift) | MADE90 `0xFF60` 硬件 `DisplaySurface` 适配器（201-LED 灯箱 + 可选 97 键状态灯）、`--made90-ambient-check` 与 `AgentDeckCLI` |
 | [`Sources/AgentDeckCore/DeckTheme.swift`](Sources/AgentDeckCore/DeckTheme.swift) | 自适应色彩系统、光学高光边框、GPU 脉冲光晕、`DeckSessionSignal` 与通用 Studio 控件库 |

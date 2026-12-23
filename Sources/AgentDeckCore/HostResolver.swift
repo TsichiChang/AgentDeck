@@ -687,11 +687,7 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
 
         for aggregate in snapshot.sessions where !aggregate.archived {
             let candidateNativeIDs = Self.candidateNativeSessionIDs(for: aggregate)
-            let primaryNativeID = candidateNativeIDs.first
-                ?? MonitorSessionProjector.extractNativeSessionID(
-                    from: aggregate.rootInstanceId ?? aggregate.sessionId,
-                    harness: aggregate.harness
-                )
+            let primaryNativeID = candidateNativeIDs.first ?? aggregate.nativeSessionID
             let workspacePath = aggregate.preferredWorkspacePath
 
             // 1. Primary T3 read-only SQLite join (ONLY active non-archived, non-deleted T3 threads claim the session!)

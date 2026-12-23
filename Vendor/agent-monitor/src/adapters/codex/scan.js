@@ -53,7 +53,7 @@ function parseLsofWriters(stdout, realLocksDir, validLockFiles) {
   return active
 }
 
-async function listDarwinWritersWithLsof(realLocksDir, validLockFiles) {
+async function listDarwinWritersWithLsof(realLocksDir, validLockFiles, signal) {
   let lastError
   for (const lsofBin of DARWIN_LSOF_CANDIDATES) {
     if (lsofBin.startsWith('/') && !existsSync(lsofBin)) continue
@@ -63,6 +63,7 @@ async function listDarwinWritersWithLsof(realLocksDir, validLockFiles) {
         ['-w', '-F', 'pafnl', '+d', realLocksDir],
         {
           env: { PATH: '/usr/sbin:/usr/bin:/bin', LC_ALL: 'C' },
+          signal,
           timeout: 5000,
           maxBuffer: 8 * 1024 * 1024,
         },
@@ -109,7 +110,7 @@ async function listLinuxWritersFromProcLocks(realLocksDir, validLockFiles) {
   return active
 }
 
-async function listActiveWriters(home) {
+async function listActiveWriters(home, signal) {
   const locksDir = join(home, 'thread-writer-locks')
   try {
     const realLocksDir = await realpath(locksDir)
@@ -122,7 +123,7 @@ async function listActiveWriters(home) {
     }
     if (validLockFiles.size === 0) return new Map()
     if (process.platform === 'darwin') {
-      return await listDarwinWritersWithLsof(realLocksDir, validLockFiles)
+      return await listDarwinWritersWithLsof(realLocksDir, validLockFiles, signal)
     }
     if (process.platform === 'linux') {
       return await listLinuxWritersFromProcLocks(realLocksDir, validLockFiles)
@@ -296,9 +297,9 @@ async function scanWriters(writers, stateDb, historyDb, scannedAt) {
   return snapshots
 }
 
-export async function scan({ home = profileDirectory('codex') } = {}) {
+export async function scan({ home = profileDirectory('codex'), signal } = {}) {
   const scannedAt = new Date().toISOString()
-  const writers = await listActiveWriters(home)
+  const writers = await listActiveWriters(home, signal)
   const stateDb = openReadOnlyDatabase(join(home, 'state_5.sqlite'))
   let historyDb
   try {

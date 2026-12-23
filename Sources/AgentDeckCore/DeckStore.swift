@@ -140,6 +140,10 @@ public final class DeckStore: ObservableObject {
         surfaces.removeAll { $0.surface == nil || $0.id == id }
     }
 
+    func unregisterSurface(_ surface: any DisplaySurface) {
+        surfaces.removeAll { $0.surface == nil || $0.surface === surface }
+    }
+
     public func setKeyIndicators(_ indicators: [Made90Key: DeckKeyIndicator]) {
         guard keyIndicators != indicators else { return }
         keyIndicators = indicators
@@ -169,12 +173,10 @@ public final class DeckStore: ObservableObject {
             indicators[key] = .state(candidate)
         }
 
+        let matcher = DeckAnchorMatcher()
         for anchor in preferences.anchors {
-            guard let physicalKey = anchor.resolvedMade90Key else { continue }
-            let matches = Self.sortForAnchorPriority(
-                sessions.filter { !$0.isStale && anchor.matches($0) }
-            )
-            guard let top = matches.first else { continue }
+            guard let physicalKey = anchor.resolvedMade90Key,
+                  let top = Self.primarySession(for: anchor, in: sessions, matcher: matcher) else { continue }
             mergeState(top.effectiveAttentionState, for: physicalKey)
         }
 
@@ -278,7 +280,7 @@ public final class DeckStore: ObservableObject {
         didUpdate?()
     }
 
-    public var allProjects: [DeckProject] {
+    private var configuredProjects: [DeckProject] {
         var result = preferences.projects
         var seen = Set(result.map(\.path))
         if isT3Enabled && preferences.watchAllT3Projects {
@@ -286,6 +288,12 @@ public final class DeckStore: ObservableObject {
                 result.append(project)
             }
         }
+        return result
+    }
+
+    public var allProjects: [DeckProject] {
+        var result = configuredProjects
+        var seen = Set(result.map(\.path))
         for session in sessions where seen.insert(session.project.path).inserted {
             result.append(session.project)
         }
@@ -310,32 +318,7 @@ public final class DeckStore: ObservableObject {
     }
 
     /// Ordered Attention Queue (`waiting_input` > unseen `error` > unseen `finished`).
-    public var attentionQueue: [DeckSession] {
-        sessions
-            .filter(\.requiresAttention)
-            .sorted { lhs, rhs in
-                let lTier = Self.attentionTier(for: lhs)
-                let rTier = Self.attentionTier(for: rhs)
-                if lTier != rTier { return lTier < rTier }
-                if lTier == 0 && lhs.pendingBlockers.count != rhs.pendingBlockers.count {
-                    return lhs.pendingBlockers.count > rhs.pendingBlockers.count
-                }
-                let cmp = DeckSession.compareUpdatedAtDescending(lhs, rhs)
-                if cmp != .orderedSame {
-                    return cmp == .orderedAscending
-                }
-                return lhs.id < rhs.id
-            }
-    }
-
-    private static func attentionTier(for session: DeckSession) -> Int {
-        switch session.effectiveAttentionState {
-        case .waitingInput: 0
-        case .error: 1
-        case .finished: 2
-        default: 3
-        }
-    }
+    public var attentionQueue: [DeckSession] { board.attentionQueue }
 
     public func startMonitoring() {
         monitoringRequested = true
@@ -405,7 +388,7 @@ public final class DeckStore: ObservableObject {
             if !errors.isEmpty { errors = [] }
             if changed { publishBoardUpdate() }
         case .snapshot(let snapshot):
-            isMonitorConnected = true
+            if !isMonitorConnected { isMonitorConnected = true }
             if !errors.isEmpty { errors = [] }
             ingestSnapshot(snapshot)
         case .disconnected(let reason):
@@ -422,47 +405,17 @@ public final class DeckStore: ObservableObject {
         let isFirstSnapshot = (latestSnapshot == nil)
         latestSnapshot = snapshot
 
-        let snapshotIDs = Set(snapshot.sessions.map(\.sessionId))
         if !acknowledgedWatermarks.isEmpty {
+            let snapshotIDs = Set(snapshot.sessions.map(\.sessionId))
             acknowledgedWatermarks = acknowledgedWatermarks.filter { snapshotIDs.contains($0.key) }
         }
 
-        var configuredProjects = preferences.projects
-        if isT3Enabled && preferences.watchAllT3Projects {
-            var seenPaths = Set(configuredProjects.map(\.path))
-            for project in discoveredProjects where seenPaths.insert(project.path).inserted {
-                configuredProjects.append(project)
-            }
-        }
-
-        let resolvedHosts = hostResolver.resolveHosts(for: snapshot, t3Enabled: isT3Enabled)
-        let effectivePersistentIDs = resolvedHosts.persistentHostSessionIDs
-
-        let activeAggregates = MonitorSessionProjector.filterActiveAggregates(
-            from: snapshot,
-            persistentHostSessionIDs: effectivePersistentIDs
+        let projected = MonitorSessionProjector.project(
+            snapshot,
+            hosts: hostResolver.resolveHosts(for: snapshot, t3Enabled: isT3Enabled),
+            projects: configuredProjects,
+            acknowledged: acknowledgedWatermarks
         )
-        let projected: [DeckSession] = activeAggregates.map { aggregate in
-            let nativeID = MonitorSessionProjector.extractNativeSessionID(
-                from: aggregate.rootInstanceId ?? aggregate.sessionId,
-                harness: aggregate.harness
-            )
-            let isPersistent = effectivePersistentIDs.contains(aggregate.sessionId)
-                || effectivePersistentIDs.contains(nativeID)
-            let resolvedHost = resolvedHosts.hostsBySessionID[aggregate.sessionId]
-                ?? .statusOnly(kind: .unknownTerminal)
-            let link = resolvedHosts.externalLinksBySessionID[aggregate.sessionId]
-                ?? resolvedHost.deepLink
-            return DeckSession(
-                aggregate: aggregate,
-                projects: configuredProjects,
-                acknowledged: acknowledgedWatermarks[aggregate.sessionId],
-                host: resolvedHost,
-                hasPersistentHostEntry: isPersistent,
-                externalLink: link
-            )
-        }
-
         var nextBoard = board
         nextBoard.replace(projected, favorites: preferences.favorites, autoSort: true)
         let boardChanged = (nextBoard != board)
@@ -475,29 +428,18 @@ public final class DeckStore: ObservableObject {
         for transitioned in transitions.observe(board.sessions) {
             didTransition?(transitioned)
         }
-        if boardChanged || isFirstSnapshot {
+        if boardChanged || isFirstSnapshot || surfaceSnapshot.isMonitorConnected != isMonitorConnected
+            || surfaceSnapshot.monitorErrors != errors {
             publishBoardUpdate()
         }
     }
 
     public func acknowledgeSession(_ id: String) {
-        guard let target = board.sessions.first(where: { $0.id == id }) else { return }
-        guard target.state == .error || target.state == .finished else { return }
-        acknowledgedWatermarks[id] = target.watermark
-        guard target.hasUnseenError || target.hasUnseenFinished else { return }
-        let updated = board.sessions.map { session -> DeckSession in
-            guard session.id == id else { return session }
-            var copy = session
-            copy.hasUnseenError = false
-            copy.hasUnseenFinished = false
-            return copy
-        }
-        var nextBoard = board
-        nextBoard.replace(updated, favorites: preferences.favorites, autoSort: true)
-        if nextBoard != board {
-            board = nextBoard
-            publishBoardUpdate()
-        }
+        var next = board
+        guard let watermark = next.acknowledge(id) else { return }
+        acknowledgedWatermarks[id] = watermark
+        board = next
+        publishBoardUpdate()
     }
 
     @discardableResult
@@ -530,8 +472,8 @@ public final class DeckStore: ObservableObject {
             nextAttentionSuccessorIDs = []
         }
 
-        selectSession(chosen.id, acknowledge: true)
-        openSession(chosen)
+        selectSession(chosen.id)
+        Task { await openInHost(session: chosen) }
         return chosen
     }
 
@@ -558,9 +500,21 @@ public final class DeckStore: ObservableObject {
     }
 
     public func selectSession(_ id: String, acknowledge: Bool = true) {
-        board.selectSession(id)
-        if acknowledge {
-            acknowledgeSession(id)
+        var next = board
+        next.selectSession(id)
+        guard let target = next.selection, target.id == id else { return }
+        if acknowledge, let watermark = next.acknowledge(id) {
+            acknowledgedWatermarks[id] = watermark
+        }
+        board = next
+        if dashboardSurface.selectedProjectID != next.filter {
+            dashboardSurface.selectedProjectID = next.filter
+        }
+        if dashboardSurface.selectedHostKind != next.hostFilter {
+            dashboardSurface.selectedHostKind = next.hostFilter
+        }
+        if let harness = dashboardSurface.selectedHarness, harness != target.harness {
+            dashboardSurface.selectedHarness = nil
         }
         publishBoardUpdate()
     }
@@ -576,16 +530,7 @@ public final class DeckStore: ObservableObject {
         } else {
             next = matches[0]
         }
-        if let activeFilter = board.filter, activeFilter != next.project.id {
-            board.setFilter(nil)
-            dashboardSurface.selectedProjectID = nil
-        }
-        if let activeHostFilter = board.hostFilter, activeHostFilter != next.host.kind {
-            board.setHostFilter(nil)
-            dashboardSurface.selectedHostKind = nil
-        }
-        board.selectSession(next.id)
-        publishBoardUpdate()
+        selectSession(next.id, acknowledge: false)
         return next
     }
 
@@ -728,7 +673,8 @@ public final class DeckStore: ObservableObject {
     // MARK: - Variable 0…N Spatial Anchors & T3 Shortcuts
 
     public func anchors(matching session: DeckSession) -> [DeckAnchor] {
-        preferences.anchors.filter { $0.matches(session) }
+        let matcher = DeckAnchorMatcher()
+        return preferences.anchors.filter { matcher.matches($0, session) }
     }
 
     public static func anchorUrgencyTier(for session: DeckSession) -> Int {
@@ -748,32 +694,34 @@ public final class DeckStore: ObservableObject {
         }
     }
 
-    public static func sortForAnchorPriority(_ sessions: [DeckSession]) -> [DeckSession] {
-        sessions.sorted { lhs, rhs in
-            let lTier = anchorUrgencyTier(for: lhs)
-            let rTier = anchorUrgencyTier(for: rhs)
-            if lTier != rTier { return lTier < rTier }
-            if lhs.host.supportsJump != rhs.host.supportsJump {
-                return lhs.host.supportsJump && !rhs.host.supportsJump
-            }
-            if lhs.pendingBlockers.count != rhs.pendingBlockers.count {
-                return lhs.pendingBlockers.count > rhs.pendingBlockers.count
-            }
-            let cmp = DeckSession.compareUpdatedAtDescending(lhs, rhs)
-            if cmp != .orderedSame {
-                return cmp == .orderedAscending
-            }
-            return lhs.id < rhs.id
+    private static func anchorEarlier(_ lhs: DeckSession, _ rhs: DeckSession) -> Bool {
+        let lTier = anchorUrgencyTier(for: lhs)
+        let rTier = anchorUrgencyTier(for: rhs)
+        if lTier != rTier { return lTier < rTier }
+        if lhs.host.supportsJump != rhs.host.supportsJump { return lhs.host.supportsJump }
+        if lhs.pendingBlockers.count != rhs.pendingBlockers.count {
+            return lhs.pendingBlockers.count > rhs.pendingBlockers.count
         }
+        let cmp = DeckSession.compareUpdatedAtDescending(lhs, rhs)
+        return cmp == .orderedSame ? lhs.id < rhs.id : cmp == .orderedAscending
+    }
+
+    public static func sortForAnchorPriority(_ sessions: [DeckSession]) -> [DeckSession] {
+        sessions.sorted { anchorEarlier($0, $1) }
     }
 
     public func matchingSessions(for anchor: DeckAnchor) -> [DeckSession] {
-        let activeMatches = sessions.filter { !$0.isStale && anchor.matches($0) }
-        return Self.sortForAnchorPriority(activeMatches)
+        let matcher = DeckAnchorMatcher()
+        return Self.sortForAnchorPriority(sessions.filter { !$0.isStale && matcher.matches(anchor, $0) })
+    }
+
+    private static func primarySession(for anchor: DeckAnchor, in sessions: [DeckSession], matcher: DeckAnchorMatcher) -> DeckSession? {
+        sessions.lazy.filter { !$0.isStale && matcher.matches(anchor, $0) }
+            .min { anchorEarlier($0, $1) }
     }
 
     public func primarySession(for anchor: DeckAnchor) -> DeckSession? {
-        matchingSessions(for: anchor).first
+        Self.primarySession(for: anchor, in: sessions, matcher: DeckAnchorMatcher())
     }
 
     @discardableResult

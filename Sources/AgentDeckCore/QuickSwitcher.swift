@@ -155,6 +155,7 @@ public final class QuickSwitcherModel: ObservableObject, DisplaySurface {
 
     private func rebuildResults() {
         let anchors = store.preferences.anchors
+        let matcher = DeckAnchorMatcher()
         let tokens = query
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
@@ -162,11 +163,11 @@ public final class QuickSwitcherModel: ObservableObject, DisplaySurface {
             .map(String.init)
 
         var matchedItems: [Item] = []
-        matchedItems.reserveCapacity(snapshot.projectedItems.count)
+        matchedItems.reserveCapacity(snapshot.sessions.count)
 
         for projected in snapshot.projectedItems {
             let session = projected.session
-            let matchingAnchors = anchors.filter { $0.matches(session) }
+            let matchingAnchors = anchors.filter { matcher.matches($0, session) }
             if scope == .unboundOnly && !matchingAnchors.isEmpty {
                 continue
             }

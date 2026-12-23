@@ -17,15 +17,15 @@ final class LocalAmbientPreviewModel: ObservableObject {
         objectWillChange.send()
     }
 
-    func shouldAnimate(sessions: [DeckSession], config: AmbientLightingConfig) -> Bool {
+    func shouldAnimate(activity: AmbientActivity, config: AmbientLightingConfig) -> Bool {
         let now = max(0, Date().timeIntervalSince(origin))
-        engine.observeIfChanged(sessions: sessions, now: now)
+        engine.observe(activity, now: now)
         return engine.needsAnimation(at: now, config: config)
     }
 
-    func renderFrame(at date: Date, sessions: [DeckSession], config: AmbientLightingConfig) -> Made90AmbientOutput {
+    func renderFrame(at date: Date, activity: AmbientActivity, config: AmbientLightingConfig) -> Made90AmbientOutput {
         let now = max(0, date.timeIntervalSince(origin))
-        engine.observeIfChanged(sessions: sessions, now: now)
+        engine.observe(activity, now: now)
         let output = engine.render(at: now, config: config)
         let nextAnimating = engine.needsAnimation(at: now, config: config)
         if nextAnimating != isAnimating {
@@ -99,10 +99,8 @@ struct LightingView: View {
 
                 AmbientLightBarView(
                     live: store.ambientLive,
-                    lightingConfig: lighting,
-                    sessions: store.sessions,
-                    ambientEnabled: store.preferences.ambientEnabled,
-                    fallbackHex: store.surfaceSnapshot.macroColorHex,
+                    snapshot: store.surfaceSnapshot,
+                    lightingOverride: lighting,
                     localPreview: localPreview,
                     height: 36,
                     showFallbackLabel: true,
@@ -1221,10 +1219,8 @@ private struct AmbientLivePreviewHeader: View {
 struct AmbientLightBarView: View {
     @Environment(\.deckWindowVisible) private var windowVisible
     @ObservedObject var live: AmbientLiveState
-    var lightingConfig: AmbientLightingConfig? = nil
-    var sessions: [DeckSession] = []
-    var ambientEnabled: Bool = true
-    var fallbackHex: String? = nil
+    let snapshot: DeckSurfaceSnapshot
+    var lightingOverride: AmbientLightingConfig? = nil
     var localPreview: LocalAmbientPreviewModel? = nil
     var height: CGFloat = 22
     var showFallbackLabel: Bool = false
@@ -1246,15 +1242,19 @@ struct AmbientLightBarView: View {
     }
 
     var body: some View {
+        let ambientEnabled = snapshot.ambientEnabled
+        let fallbackHex = snapshot.macroColorHex
+        let config = lightingOverride ?? snapshot.lighting
+        let activity = snapshot.ambientActivity
         Group {
             if let rgb = live.snapshot.rgb, rgb.count == Made90Geometry.ambientLampCount * 3 {
                 opticalBar(rgb: rgb, overlayLabel: nil)
             } else if !windowVisible, ambientEnabled, let fallbackHex {
                 opticalBar(rgb: Self.solidRGB(fallbackHex), overlayLabel: nil)
-            } else if ambientEnabled, let config = lightingConfig {
-                let paused = !windowVisible || !(activeSimulator.isAnimating || activeSimulator.shouldAnimate(sessions: sessions, config: config))
+            } else if ambientEnabled {
+                let paused = !windowVisible || !(activeSimulator.isAnimating || activeSimulator.shouldAnimate(activity: activity, config: config))
                 TimelineView(.animation(minimumInterval: frameInterval, paused: paused)) { context in
-                    let output = activeSimulator.renderFrame(at: context.date, sessions: sessions, config: config)
+                    let output = activeSimulator.renderFrame(at: context.date, activity: activity, config: config)
                     switch output {
                     case .frame(_, _, let rgb):
                         if paused, Self.isNearlyBlack(rgb), let fallbackHex {
@@ -1266,12 +1266,8 @@ struct AmbientLightBarView: View {
                         nativeFallbackBar(label: output.statusLabel)
                     }
                 }
-            } else if !ambientEnabled {
-                nativeFallbackBar(label: "已关闭 · 交还键盘原生灯效")
-            } else if let fallbackHex {
-                opticalBar(rgb: Self.solidRGB(fallbackHex), overlayLabel: nil)
             } else {
-                nativeFallbackBar(label: live.snapshot.label)
+                nativeFallbackBar(label: "已关闭 · 交还键盘原生灯效")
             }
         }
         .accessibilityLabel("顶部 201 颗氛围灯实时状态：\(live.snapshot.label)")

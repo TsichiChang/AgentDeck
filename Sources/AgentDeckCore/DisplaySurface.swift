@@ -69,6 +69,7 @@ public enum DeckKeyIndicator: Equatable, Hashable, Sendable {
 public struct DeckSurfaceSnapshot: Equatable, Sendable {
     public let sessions: [DeckSession]
     public let attentionQueue: [DeckSession]
+    let ambientActivity: AmbientActivity
     public let macroState: AmbientStateKey?
     public let macroColorHex: String?
     public let waitingInputCount: Int
@@ -108,7 +109,8 @@ public struct DeckSurfaceSnapshot: Equatable, Sendable {
     ) {
         let normalizedLighting = lighting.normalized()
         let resolvedStateColors = normalizedLighting.effectiveKeyColors(overrides: colorOverrides)
-        let distilledMacro = Self.resolveMacroState(sessions: sessions, lighting: normalizedLighting)
+        let activity = AmbientActivity(sessions)
+        let distilledMacro = activity.highestPriority(in: normalizedLighting)
         let resolvedMacroHex: String? = {
             guard ambientEnabled, let distilledMacro else { return nil }
             let rule = normalizedLighting.rule(for: distilledMacro)
@@ -123,6 +125,7 @@ public struct DeckSurfaceSnapshot: Equatable, Sendable {
 
         self.sessions = sessions
         self.attentionQueue = attentionQueue
+        self.ambientActivity = activity
         self.macroState = distilledMacro
         self.macroColorHex = resolvedMacroHex
         self.waitingInputCount = waitingInputCount
@@ -197,45 +200,7 @@ public struct DeckSurfaceSnapshot: Equatable, Sendable {
         sessions: [DeckSession],
         lighting: AmbientLightingConfig = .standard
     ) -> AmbientStateKey? {
-        let normalized = lighting.normalized()
-        var hasUnseenError = false
-        var hasWaitingInput = false
-        var hasWorking = false
-        var hasUnseenFinished = false
-
-        for session in sessions where !session.isStale {
-            switch session.effectiveAttentionState {
-            case .error:
-                hasUnseenError = true
-            case .waitingInput:
-                hasWaitingInput = true
-            case .working:
-                hasWorking = true
-            case .finished:
-                hasUnseenFinished = true
-            case .idle, .stale:
-                break
-            }
-        }
-
-        for candidate in normalized.priorityOrder {
-            guard normalized.rule(for: candidate).enabled else { continue }
-            switch candidate {
-            case .error where hasUnseenError:
-                return .error
-            case .waitingInput where hasWaitingInput:
-                return .waitingInput
-            case .working where hasWorking:
-                return .working
-            case .finished where hasUnseenFinished:
-                return .finished
-            case .idle:
-                return .idle
-            default:
-                continue
-            }
-        }
-        return nil
+        AmbientActivity(sessions).highestPriority(in: lighting.normalized())
     }
 }
 

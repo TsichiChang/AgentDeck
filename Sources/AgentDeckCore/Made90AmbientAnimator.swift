@@ -27,11 +27,10 @@ public struct Made90AmbientEngine: Sendable {
     /// (lamp IDs 97...297), delegated directly to `Made90Geometry.ambientHorizontalPositions`.
     public static let horizontalPositions: [Double] = Made90Geometry.ambientHorizontalPositions
 
-    private struct ObservedSignature: Equatable, Sendable {
-        let id: String
-        let state: DeckState
-        let hasUnseenError: Bool
-        let hasUnseenFinished: Bool
+    // Precompute the byte offsets once. The package owns gaps and row ordering.
+    private static let columnBytes: [Int] = horizontalPositions.flatMap { position in
+        let start = Int((position * Double(Made90Geometry.ambientColumnCount - 1)).rounded()) * 3
+        return start..<(start + 3)
     }
 
     private struct PreviewState: Sendable {
@@ -43,17 +42,8 @@ public struct Made90AmbientEngine: Sendable {
         let startedAt: Double
     }
 
-    private var lastObserved: [ObservedSignature] = []
-    private var hasObserved = false
-    private var seenErrorIDs: Set<String> = []
-    private var seenWaitingIDs: Set<String> = []
-    private var seenWorkingIDs: Set<String> = []
-    private var seenFinishedIDs: Set<String> = []
+    private var activity: AmbientActivity?
     private var burstStarts: [AmbientStateKey: Double] = [:]
-    private var hasActiveError = false
-    private var hasWaiting = false
-    private var hasWorking = false
-    private var hasFinished = false
     private var preview: PreviewState?
 
     private var displayedState: AmbientStateKey?
@@ -69,113 +59,32 @@ public struct Made90AmbientEngine: Sendable {
     public init() {}
 
     public mutating func reset() {
-        lastObserved.removeAll()
-        hasObserved = false
-        seenErrorIDs.removeAll()
-        seenWaitingIDs.removeAll()
-        seenWorkingIDs.removeAll()
-        seenFinishedIDs.removeAll()
-        burstStarts.removeAll()
-        hasActiveError = false
-        hasWaiting = false
-        hasWorking = false
-        hasFinished = false
-        preview = nil
-        displayedState = nil
-        outgoingState = nil
-        outgoingFrozenRGB = nil
-        lastRenderedRGB = nil
-        transitionStart = nil
+        self = Self()
     }
 
     @discardableResult
     public mutating func observeIfChanged(sessions: [DeckSession], now: Double) -> Bool {
-        var changed = !hasObserved || sessions.count != lastObserved.count
-        if !changed {
-            for (index, session) in sessions.enumerated() {
-                let prev = lastObserved[index]
-                let state = session.state
-                let unseenErr = (state == .error) ? session.hasUnseenError : false
-                let unseenFin = (state == .finished) ? session.hasUnseenFinished : false
-                if prev.id != session.id
-                    || prev.state != state
-                    || prev.hasUnseenError != unseenErr
-                    || prev.hasUnseenFinished != unseenFin {
-                    changed = true
-                    break
-                }
-            }
-        }
-        guard changed else { return false }
-        hasObserved = true
-        lastObserved.removeAll(keepingCapacity: true)
-        lastObserved.reserveCapacity(sessions.count)
-        for session in sessions {
-            let state = session.state
-            let unseenErr = (state == .error) ? session.hasUnseenError : false
-            let unseenFin = (state == .finished) ? session.hasUnseenFinished : false
-            lastObserved.append(
-                ObservedSignature(
-                    id: session.id,
-                    state: state,
-                    hasUnseenError: unseenErr,
-                    hasUnseenFinished: unseenFin
-                )
-            )
-        }
-        observe(sessions: sessions, now: now)
-        return true
+        observe(AmbientActivity(sessions), now: now)
     }
 
     public mutating func observe(sessions: [DeckSession], now: Double) {
-        var currentErrors = Set<String>()
-        var currentWaiting = Set<String>()
-        var currentWorking = Set<String>()
-        var currentFinished = Set<String>()
-        for session in sessions where !session.isStale {
-            switch session.state {
-            case .error where session.hasUnseenError:
-                currentErrors.insert(session.id)
-            case .waitingInput:
-                currentWaiting.insert(session.id)
-            case .working:
-                currentWorking.insert(session.id)
-            case .finished where session.hasUnseenFinished:
-                currentFinished.insert(session.id)
-            default:
-                break
+        observeIfChanged(sessions: sessions, now: now)
+    }
+
+    @discardableResult
+    mutating func observe(_ next: AmbientActivity, now: Double) -> Bool {
+        guard activity !== next else { return false }
+        let previous = activity
+        activity = next
+        guard previous != next else { return false }
+        for key in AmbientStateKey.allCases where key != .idle {
+            if !next.contains(key) {
+                burstStarts[key] = nil
+            } else if next.hasNewOccurrence(of: key, since: previous) {
+                burstStarts[key] = now
             }
         }
-
-        if currentErrors.isEmpty {
-            burstStarts.removeValue(forKey: .error)
-        } else if !currentErrors.isSubset(of: seenErrorIDs) {
-            burstStarts[.error] = now
-        }
-        if currentWaiting.isEmpty {
-            burstStarts.removeValue(forKey: .waitingInput)
-        } else if !currentWaiting.isSubset(of: seenWaitingIDs) {
-            burstStarts[.waitingInput] = now
-        }
-        if currentWorking.isEmpty {
-            burstStarts.removeValue(forKey: .working)
-        } else if !currentWorking.isSubset(of: seenWorkingIDs) {
-            burstStarts[.working] = now
-        }
-        if currentFinished.isEmpty {
-            burstStarts.removeValue(forKey: .finished)
-        } else if !currentFinished.isSubset(of: seenFinishedIDs) {
-            burstStarts[.finished] = now
-        }
-
-        seenErrorIDs = currentErrors
-        seenWaitingIDs = currentWaiting
-        seenWorkingIDs = currentWorking
-        seenFinishedIDs = currentFinished
-        hasActiveError = !currentErrors.isEmpty
-        hasWaiting = !currentWaiting.isEmpty
-        hasWorking = !currentWorking.isEmpty
-        hasFinished = !currentFinished.isEmpty
+        return true
     }
 
     public mutating func startPreview(_ request: AmbientPreviewRequest, at now: Double, config: AmbientLightingConfig) {
@@ -246,47 +155,10 @@ public struct Made90AmbientEngine: Sendable {
         if let activePreview = previewState(at: now) {
             return activePreview.state
         }
-        for key in normalized.priorityOrder {
-            let rule = normalized.rule(for: key)
-            guard rule.enabled else { continue }
-            switch key {
-            case .error:
-                if rule.style == .flash {
-                    if let start = burstStarts[.error], now >= start, (now - start) < rule.flashBurstDuration {
-                        return .error
-                    }
-                } else if hasActiveError {
-                    return .error
-                }
-            case .waitingInput:
-                if rule.style == .flash {
-                    if let start = burstStarts[.waitingInput], now >= start, (now - start) < rule.flashBurstDuration {
-                        return .waitingInput
-                    }
-                } else if hasWaiting {
-                    return .waitingInput
-                }
-            case .working:
-                if rule.style == .flash {
-                    if let start = burstStarts[.working], now >= start, (now - start) < rule.flashBurstDuration {
-                        return .working
-                    }
-                } else if hasWorking {
-                    return .working
-                }
-            case .finished:
-                if rule.style == .flash {
-                    if let start = burstStarts[.finished], now >= start, (now - start) < rule.flashBurstDuration {
-                        return .finished
-                    }
-                } else if hasFinished {
-                    return .finished
-                }
-            case .idle:
-                return .idle
-            }
+        return (activity ?? .empty).highestPriority(in: normalized) { key, duration in
+            guard let start = burstStarts[key] else { return false }
+            return now >= start && now - start < duration
         }
-        return nil
     }
 
     /// Returns whether the ambient output will visually change over time at `now`.
@@ -471,10 +343,10 @@ public struct Made90AmbientEngine: Sendable {
     private static func spatialGaussian(base: (UInt8, UInt8, UInt8), center: Double, sigma: Double,
                                         minL: Double, span: Double, gain: Double) -> [UInt8] {
         // pow(exp(-d^2 / 2s^2), 1.15) == exp(-1.15 * d^2 / 2s^2).
-        // Compute the 68 distinct horizontal columns once and mirror across the 3 physical rows (68 + 65 + 68).
+        // Evaluate the Gaussian once per column, then copy to the physical lamp positions.
         let invDenom = -1.15 / (2.0 * sigma * sigma)
-        var colRGB = [UInt8](repeating: 0, count: 68 * 3)
-        for col in 0..<68 {
+        var colRGB = [UInt8](repeating: 0, count: columnPositions.count * 3)
+        for col in columnPositions.indices {
             let u = columnPositions[col]
             let dist = u - center
             let shaped = exp(dist * dist * invDenom)
@@ -484,16 +356,7 @@ public struct Made90AmbientEngine: Sendable {
             colRGB[idx + 1] = Self.scaled(base.1, level)
             colRGB[idx + 2] = Self.scaled(base.2, level)
         }
-        var out = [UInt8]()
-        out.reserveCapacity(Made90Geometry.ambientLampCount * 3)
-        // Row 0: cols 0..<68
-        out.append(contentsOf: colRGB)
-        // Row 1: col 0, then cols 4..<68
-        out.append(colRGB[0]); out.append(colRGB[1]); out.append(colRGB[2])
-        out.append(contentsOf: colRGB[(4 * 3)...])
-        // Row 2: cols 0..<68
-        out.append(contentsOf: colRGB)
-        return out
+        return columnBytes.map { colRGB[$0] }
     }
 
     private static func uniform(_ rgb: (UInt8, UInt8, UInt8), scale: Double) -> [UInt8] {

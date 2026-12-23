@@ -1,0 +1,48 @@
+/// The lightbox only needs the current occurrences of each state. Share one
+/// immutable value across the snapshot, hardware and local preview timelines.
+final class AmbientActivity: Equatable, Sendable {
+    private struct Occurrence: Hashable, Sendable {
+        let id: String
+        let watermark: SessionStateWatermark
+    }
+
+    static let empty = AmbientActivity([])
+
+    private let groups: [AmbientStateKey: Set<Occurrence>]
+
+    init(_ sessions: [DeckSession]) {
+        var groups: [AmbientStateKey: Set<Occurrence>] = [:]
+        for session in sessions {
+            let state = session.effectiveAttentionState
+            guard state != .idle, let key = AmbientStateKey(rawValue: state.rawValue) else { continue }
+            groups[key, default: []].insert(Occurrence(id: session.id, watermark: session.watermark))
+        }
+        self.groups = groups
+    }
+
+    static func == (lhs: AmbientActivity, rhs: AmbientActivity) -> Bool {
+        lhs === rhs || lhs.groups == rhs.groups
+    }
+
+    func contains(_ state: AmbientStateKey) -> Bool {
+        state == .idle || groups[state] != nil
+    }
+
+    func hasNewOccurrence(of state: AmbientStateKey, since previous: AmbientActivity?) -> Bool {
+        guard let current = groups[state] else { return false }
+        guard let prior = previous?.groups[state] else { return true }
+        return !current.isSubset(of: prior)
+    }
+
+    /// Both projections use the same priorities. The timed projection can
+    /// additionally skip a flash whose burst has already ended.
+    func highestPriority(
+        in normalized: AmbientLightingConfig,
+        flashActive: (AmbientStateKey, Double) -> Bool = { _, _ in true }
+    ) -> AmbientStateKey? {
+        normalized.priorityOrder.first { key in
+            guard contains(key), let rule = normalized.rules[key.rawValue], rule.enabled else { return false }
+            return rule.style != .flash || flashActive(key, rule.flashBurstDuration)
+        }
+    }
+}

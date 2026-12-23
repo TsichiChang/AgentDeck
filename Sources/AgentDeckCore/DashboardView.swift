@@ -263,10 +263,7 @@ struct DashboardView: View {
             if snapshot.ambientEnabled {
                 AmbientLightBarView(
                     live: store.ambientLive,
-                    lightingConfig: snapshot.lighting,
-                    sessions: snapshot.sessions,
-                    ambientEnabled: snapshot.ambientEnabled,
-                    fallbackHex: snapshot.macroColorHex,
+                    snapshot: snapshot,
                     height: 9,
                     showBezel: true,
                     ambientGlow: true

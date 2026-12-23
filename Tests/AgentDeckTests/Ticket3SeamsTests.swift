@@ -369,6 +369,15 @@ final class Ticket3SeamsTests: XCTestCase {
             ["codex:err-1"],
             "Unchanged agy:fin-1 stays acknowledged across reconnect, while new turn-4 error re-enters Attention Queue"
         )
+
+        // A replacement stream can resume directly with an identical snapshot.
+        fakeStream.emit(.disconnected(reason: "reconnecting"))
+        await Self.waitUntil { !store.surfaceSnapshot.isMonitorConnected }
+        fakeStream.emit(.snapshot(nextTurnSnapshot))
+        await Self.waitUntil { store.isMonitorConnected }
+        XCTAssertTrue(store.surfaceSnapshot.isMonitorConnected)
+        XCTAssertTrue(store.surfaceSnapshot.monitorErrors.isEmpty)
+        XCTAssertTrue(store.dashboardSurface.snapshot.isMonitorConnected)
     }
 
     // MARK: - Seam 3: Cross-Harness Notification Deduplication (SessionTransitions)

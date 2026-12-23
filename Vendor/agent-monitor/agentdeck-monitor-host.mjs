@@ -1,31 +1,19 @@
 #!/usr/bin/env node
 
-import { hash } from 'node:crypto'
-import { setTimeout as delay } from 'node:timers/promises'
-import { MonitorCore } from './src/core.js'
-import { probeProcess } from './src/process.js'
-import { createPersistent, listen, socketPath } from './src/transport.js'
-import { profileDirectory } from './src/adapters/profile.js'
-import {
-  applyPlan,
-  checkRepoDependencies,
-  HARNESSES,
-  inspectAll,
-  planSetup,
-  planUninstall,
-} from './src/setup/index.js'
+import { HARNESSES } from './src/setup/constants.js'
+import { serve } from './src/serve.js'
 
 const SUPPORTED_SCAN_HARNESSES = new Set(['claude', 'codex', 'agy'])
 
 function parseDaemonArgs(args) {
-  let customSocketPath
-  let scanIntervalMs = 5000
-  let harnesses = ['claude', 'codex', 'agy']
+  let path
+  let scanIntervalMs
+  let harnesses = [...SUPPORTED_SCAN_HARNESSES]
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]
     if (arg === '--socket' && i + 1 < args.length) {
-      customSocketPath = args[++i]
+      path = args[++i]
     } else if (arg === '--scan-interval-ms' && i + 1 < args.length) {
       const parsed = Number.parseInt(args[++i], 10)
       if (Number.isFinite(parsed) && parsed >= 100) scanIntervalMs = parsed
@@ -42,169 +30,22 @@ function parseDaemonArgs(args) {
     }
   }
 
-  return { customSocketPath, scanIntervalMs, harnesses }
-}
-
-async function startResilientWatcher(harness, { path, scanIntervalMs, signal, activeConnections }) {
-  let adapter
-  try {
-    adapter = await import(`./src/adapters/${harness}.js`)
-  } catch {
-    return
-  }
-
-  let connection = null
-  let current = undefined
-
-  async function scanMessages() {
-    const started = new Date().toISOString()
-    const rows = await adapter.scan()
-    return rows.map(message => ({ ...message, occurred_at: message.occurred_at ?? started }))
-  }
-
-  async function step() {
-    if (signal.aborted) return
-    try {
-      const next = await scanMessages()
-      if (signal.aborted) return
-      current = next
-      if (!connection) {
-        const profileDir = profileDirectory(harness)
-        const source = {
-          harness,
-          adapter_id: `${harness}-watch-${hash('sha256', profileDir).slice(0, 16)}`,
-          source_kind: 'poller',
-        }
-        connection = createPersistent(source, {
-          path,
-          snapshots: () => current,
-          canHeartbeat: () => current !== undefined,
-        })
-        activeConnections.add(connection)
-      } else {
-        connection.sync(current)
-      }
-    } catch (error) {
-      if (!connection) {
-        // Initial scan failed (CLI not installed or state DB not initialized yet):
-        // do not open a persistent lease or emit a false empty full sync batch.
-        return
-      }
-      const previous = current?.find(message => message.instance_id === error?.unreadableTurn)
-      current = undefined
-      if (previous) {
-        const blind_spots = [...(previous.payload.blind_spots ?? []), 'turn_boundary']
-        const payload = { ...previous.payload, confidence: 'inferred', blind_spots }
-        connection.sync([{ ...previous, payload }], 'partial')
-      }
-    }
-  }
-
-  await step()
-  while (!signal.aborted) {
-    try {
-      await delay(scanIntervalMs, undefined, { signal })
-    } catch {
-      break
-    }
-    await step()
-  }
+  return { path, scanIntervalMs, harnesses }
 }
 
 async function runDaemon(args) {
-  const { customSocketPath, scanIntervalMs, harnesses } = parseDaemonArgs(args)
-  if (customSocketPath) {
-    process.env.AGENT_MONITOR_SOCKET = customSocketPath
-  }
-  const resolvedSocketPath = customSocketPath || socketPath()
-
-  const core = new MonitorCore({ probe: probeProcess })
-  let previous
-  let blocked = false
-
-  function publish() {
-    if (blocked || previous === core.revision) return
-    previous = core.revision
-    if (!process.stdout.write(`${JSON.stringify(core.snapshot())}\n`)) {
-      blocked = true
-      process.stdout.once('drain', () => {
-        blocked = false
-        publish()
-      })
-    }
-  }
-
-  let endpoint
   try {
-    endpoint = await listen(
-      {
-        ingest(frame, id) {
-          core.ingest(frame, id)
-          publish()
-        },
-        eof(id) {
-          core.eof(id)
-          publish()
-        },
-        record(counter) {
-          core.record(counter)
-        },
-      },
-      customSocketPath ? { path: customSocketPath } : {},
-    )
+    await serve({ ...parseDaemonArgs(args), parentInput: process.stdin })
   } catch (error) {
     const code = error?.code ?? 'LISTEN_FAILED'
     process.stderr.write(
       `${JSON.stringify({ agentdeck_error: code, message: error?.message ?? String(error) })}\n`,
     )
-    process.exit(code === 'EADDRINUSE' ? 75 : 1)
+    process.exitCode = code === 'EADDRINUSE' ? 75 : 1
+    return
   }
-
-  const tickTimer = setInterval(() => {
-    core.tick()
-    publish()
-  }, 100)
-
-  const abortController = new AbortController()
-  const activeConnections = new Set()
-
-  let closing
-  async function stop() {
-    if (closing) return closing
-    closing = (async () => {
-      abortController.abort()
-      clearInterval(tickTimer)
-      if (activeConnections.size > 0) {
-        await Promise.race([
-          Promise.allSettled(Array.from(activeConnections, conn => conn.close())),
-          delay(120),
-        ])
-      }
-      await endpoint.close()
-      process.exit(0)
-    })()
-    return closing
-  }
-
-  // Dual-layer teardown: explicit SIGTERM/SIGINT + parent stdin pipe EOF lifeline
-  process.once('SIGINT', () => void stop())
-  process.once('SIGTERM', () => void stop())
-  process.stdout.once('error', () => void stop())
-  process.stdin.resume()
-  process.stdin.once('end', () => void stop())
-  process.stdin.once('close', () => void stop())
-  process.stdin.on('error', () => void stop())
-
-  publish()
-
-  for (const harness of harnesses) {
-    void startResilientWatcher(harness, {
-      path: resolvedSocketPath,
-      scanIntervalMs,
-      signal: abortController.signal,
-      activeConnections,
-    })
-  }
+  // A slow external CLI scan must not outlive the parent pipe.
+  process.exit(0)
 }
 
 async function readStdinText() {
@@ -253,6 +94,7 @@ function buildSetupOptions(request) {
 }
 
 async function runSetupRpc() {
+  const { applyPlan, inspectAll, planSetup, planUninstall } = await import('./src/setup/index.js')
   const raw = await readStdinText()
   const request = raw.trim() ? JSON.parse(raw) : {}
   const options = buildSetupOptions(request)

@@ -556,22 +556,39 @@ public struct DeckAnchor: Codable, Identifiable, Equatable, Hashable, Sendable {
     }
 
     public func matches(_ session: DeckSession) -> Bool {
-        switch target {
-        case .workspace(let anchorPath, _):
-            let normalizedAnchor = T3Paths.normalizePath(anchorPath)
-            guard !normalizedAnchor.isEmpty else { return false }
-            var candidates: [String] = []
-            if let ws = session.workspaceRoot { candidates.append(T3Paths.normalizePath(ws)) }
-            if let cwd = session.cwd { candidates.append(T3Paths.normalizePath(cwd)) }
-            candidates.append(T3Paths.normalizePath(session.project.path))
+        DeckAnchorMatcher().matches(self, session)
+    }
+}
+
+/// One snapshot or search pass can compare many Anchors with the same paths.
+/// Keep normalization local to the pass so edits and moves take effect immediately.
+final class DeckAnchorMatcher {
+    private var paths: [String: String] = [:]
+
+    private func normalized(_ path: String) -> String {
+        if let cached = paths[path] { return cached }
+        let value = T3Paths.normalizePath(path)
+        paths[path] = value
+        return value
+    }
+
+    func matches(_ anchor: DeckAnchor, _ session: DeckSession) -> Bool {
+        switch anchor.target {
+        case .workspace(let path, _):
+            let root = normalized(path)
+            guard !root.isEmpty else { return false }
+            func contains(_ raw: String?) -> Bool {
+                guard let raw else { return false }
+                let candidate = normalized(raw)
+                return candidate == root || (root != "/" && candidate.hasPrefix(root + "/"))
+            }
+            if contains(session.workspaceRoot) || contains(session.cwd) || contains(session.project.path) {
+                return true
+            }
             if case .t3(let identity) = session.host {
-                if let root = identity.workspaceRoot { candidates.append(T3Paths.normalizePath(root)) }
-                if let wt = identity.worktreePath { candidates.append(T3Paths.normalizePath(wt)) }
+                return contains(identity.workspaceRoot) || contains(identity.worktreePath)
             }
-            return candidates.contains { candidate in
-                candidate == normalizedAnchor
-                    || (normalizedAnchor != "/" && candidate.hasPrefix(normalizedAnchor + "/"))
-            }
+            return false
         case .session(let sessionId, _):
             return session.id == sessionId || session.nativeSessionId == sessionId
         }

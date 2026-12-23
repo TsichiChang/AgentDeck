@@ -5,6 +5,8 @@ mkdir -p dist/AgentDeck.app/Contents/MacOS dist/AgentDeck.app/Contents/Resources
 for required in \
   "Vendor/agent-monitor/package.json" \
   "Vendor/agent-monitor/bin/agent-monitor.js" \
+  "Vendor/agent-monitor/src/serve.js" \
+  "Vendor/agent-monitor/src/observe.js" \
   "Vendor/agent-monitor/src/validators.cjs" \
   "Vendor/agent-monitor/agentdeck-monitor-host.mjs"; do
   if [ ! -f "$required" ]; then

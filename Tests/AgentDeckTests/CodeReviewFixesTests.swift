@@ -94,6 +94,16 @@ final class CodeReviewFixesTests: XCTestCase {
             "Editing nested schemas/v1/common.schema.json must change recursive runtime stamp and trigger resync"
         )
         XCTAssertNotEqual(afterNestedAdapterEdit.stamp, afterSchemaEdit.stamp)
+
+        // A matching stamp cannot vouch for a missing module in the installed copy.
+        for path in ["src/serve.js", "src/adapters/codex/scan.js"] {
+            let missing = destSupportDir.appendingPathComponent(path)
+            try FileManager.default.removeItem(at: missing)
+            let repaired = try sync.syncIfNeeded()
+            XCTAssertTrue(repaired.didCopyFiles)
+            XCTAssertEqual(repaired.stamp, afterSchemaEdit.stamp)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: missing.path))
+        }
     }
 
     // MARK: - Group 2 (A2 + C1): python3-Free Codex lsof Lock Probe & flock(2) Writer PID
@@ -951,6 +961,7 @@ final class CodeReviewFixesTests: XCTestCase {
             "bin/agent-monitor.js": "#!/usr/bin/env node\nconsole.log('ok')\n",
             "src/validators.cjs": "module.exports = {}\n",
             "src/core.js": "export class MonitorCore {}\n",
+            "src/serve.js": "export async function serve() {}\n",
             "src/setup/index.js": "export const HARNESSES = ['claude','codex','agy','pi']\n",
             "src/adapters/codex/scan.js": "export async function scan() { return ['v1'] }\n",
             "schemas/v1/common.schema.json": #"{"$id":"v1"}"#,

@@ -14,6 +14,40 @@ public struct DeckProject: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
+/// Normalize configured roots once for the whole monitor snapshot. Walk up
+/// path components so "/app2" cannot match "/app" and the closest root wins.
+struct DeckProjectIndex {
+    private let projects: [String: DeckProject]
+
+    init(_ projects: [DeckProject]) {
+        self.projects = Dictionary(
+            projects.map { (T3Paths.normalizePath($0.path), $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+    }
+
+    func resolve(_ workspacePath: String?) -> DeckProject {
+        guard let raw = workspacePath?.nonEmptyTrimmed else {
+            let fallbackPath = "未指定工作区"
+            return DeckProject(
+                id: T3HostActionService.stableProjectID(rawID: "unspecified-workspace", normalizedPath: fallbackPath),
+                path: fallbackPath
+            )
+        }
+        let normalized = T3Paths.normalizePath(raw)
+        var candidate = normalized
+        while true {
+            if let project = projects[candidate] { return project }
+            guard let slash = candidate.lastIndex(of: "/"), slash != candidate.startIndex else { break }
+            candidate.removeSubrange(slash...)
+        }
+        return DeckProject(
+            id: T3HostActionService.stableProjectID(rawID: nil, normalizedPath: normalized),
+            path: normalized
+        )
+    }
+}
+
 public enum DeckState: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
     case idle = "idle"
     case working = "working"
@@ -247,6 +281,24 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
         hasPersistentHostEntry: Bool = false,
         externalLink: String? = nil
     ) {
+        self.init(
+            aggregate: aggregate,
+            projectIndex: DeckProjectIndex(projects),
+            acknowledged: acknowledged,
+            host: host,
+            hasPersistentHostEntry: hasPersistentHostEntry,
+            externalLink: externalLink
+        )
+    }
+
+    init(
+        aggregate: MonitorSessionAggregate,
+        projectIndex: DeckProjectIndex,
+        acknowledged: SessionStateWatermark?,
+        host: DeckHost,
+        hasPersistentHostEntry: Bool,
+        externalLink: String?
+    ) {
         let rootInstance = aggregate.rootInstance
 
         let state = aggregate.aggregatedState
@@ -269,7 +321,7 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
             ?? aggregate.instances.lazy.compactMap { $0.metadata.cwd?.nonEmptyTrimmed }.first
         let workspaceRoot = rootInstance?.metadata.workspaceRoot?.nonEmptyTrimmed
             ?? aggregate.instances.lazy.compactMap { $0.metadata.workspaceRoot?.nonEmptyTrimmed }.first
-        let project = Self.resolveProject(workspacePath: workspaceRoot ?? cwd, projects: projects)
+        let project = projectIndex.resolve(workspaceRoot ?? cwd)
 
         let title = rootInstance?.metadata.title?.nonEmptyTrimmed
             ?? aggregate.instances.lazy.compactMap { $0.metadata.title?.nonEmptyTrimmed }.first
@@ -298,9 +350,10 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
             }
         }()
 
-        let stateSince = matchingStateInstances.map(\.stateSince).max()
-            ?? rootInstance?.stateSince
-            ?? aggregate.updatedAt
+        let stateSince = matchingStateInstances.lazy.map(\.stateSince).min { lhs, rhs in
+            let order = Self.compareTimestampsDescending(lhs, rhs)
+            return order == .orderedSame ? lhs < rhs : order == .orderedAscending
+        } ?? rootInstance?.stateSince ?? aggregate.updatedAt
         let turnGeneration = rootInstance?.turnGeneration
             ?? matchingStateInstances.map(\.turnGeneration).max()
             ?? 0
@@ -314,10 +367,7 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
         let isAcknowledged = (acknowledged == watermark)
 
         self.sessionId = aggregate.sessionId
-        self.nativeSessionId = MonitorSessionProjector.extractNativeSessionID(
-            from: aggregate.rootInstanceId ?? aggregate.sessionId,
-            harness: aggregate.harness
-        )
+        self.nativeSessionId = aggregate.nativeSessionID
         self.harness = aggregate.harness
         self.state = state
         self.lifecycle = aggregate.isAlive ? .alive : .ended
@@ -349,30 +399,7 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
     }
 
     public static func resolveProject(workspacePath: String?, projects: [DeckProject]) -> DeckProject {
-        guard let raw = workspacePath?.nonEmptyTrimmed else {
-            let fallbackPath = "未指定工作区"
-            return DeckProject(
-                id: T3HostActionService.stableProjectID(rawID: "unspecified-workspace", normalizedPath: fallbackPath),
-                path: fallbackPath
-            )
-        }
-        let normalized = T3Paths.normalizePath(raw)
-        if let exact = projects.first(where: { T3Paths.normalizePath($0.path) == normalized }) {
-            return exact
-        }
-        let containing = projects
-            .filter { project in
-                let base = T3Paths.normalizePath(project.path)
-                return base != "/" && normalized.hasPrefix(base + "/")
-            }
-            .max { $0.path.count < $1.path.count }
-        if let containing {
-            return containing
-        }
-        return DeckProject(
-            id: T3HostActionService.stableProjectID(rawID: nil, normalizedPath: normalized),
-            path: normalized
-        )
+        DeckProjectIndex(projects).resolve(workspacePath)
     }
 
     private enum FastISO8601Result {
