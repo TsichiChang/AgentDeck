@@ -249,9 +249,9 @@ public struct HotkeyShortcut: Codable, Equatable, Hashable, Sendable {
         guard keyCode <= maxSupportedCarbonKeyCode else {
             let hex = String(keyCode, radix: 16, uppercase: true)
             if let fn = specialFunctionNumber, (21...24).contains(fn) {
-                return .rejected("检测到 F\(fn)（键码 0x\(hex)）：macOS 原生免权限全局热键（Carbon <= 0x7E）仅原生支持 F13–F20 单键；请在 HIVE 普通模式改用 F13–F20，或将 F\(fn) 映射至 <= 0x7E 的有效虚拟键码。")
+                return .rejected("无法直接录制 F\(fn)。请在 HIVE 中映射为 F13–F20 后重试。")
             }
-            return .rejected("当前键码（0x\(hex)）不受 macOS 原生免权限全局热键（Carbon <= 0x7E）支持；建议在 HIVE 普通模式改键为 F13–F20 单键。")
+            return .rejected("macOS 不支持该按键（0x\(hex)），请尝试 F13–F20。")
         }
 
         let resolvedFn = specialFunctionNumber ?? functionNumber(forKeyCode: keyCode)
@@ -259,7 +259,7 @@ public struct HotkeyShortcut: Codable, Equatable, Hashable, Sendable {
 
         if !modifiers.hasCommandOrAltOrCtrl {
             guard isAllowedSingleKey else {
-                return .rejected("普通字母、数字或空格需搭配 ⌘ / ⌥ / ⌃ 修饰键，或使用 F13–F20 单键以免吞掉日常打字。")
+                return .rejected("请同时按住 ⌘、⌥ 或 ⌃，或单独使用 F13–F20。")
             }
         }
 

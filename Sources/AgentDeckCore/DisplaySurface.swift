@@ -65,9 +65,33 @@ public enum DeckKeyIndicator: Equatable, Hashable, Sendable {
     }
 }
 
+extension DeckSession {
+    var displaySummary: String? {
+        if let text = summary?.nonEmptyTrimmed, text != title { return text }
+        for blocker in pendingBlockers {
+            if let text = blocker.summary?.nonEmptyTrimmed, text != title { return text }
+        }
+        return nil
+    }
+}
+
+enum KeyboardLightStatus {
+    case disabled, factory, waiting, connected
+
+    var title: String {
+        switch self {
+        case .disabled: "灯控已关闭"
+        case .factory: "原厂灯效"
+        case .waiting: "键盘灯未就绪"
+        case .connected: "键盘灯已连接"
+        }
+    }
+}
+
 /// Unified, device-agnostic state snapshot broadcast to every registered `DisplaySurface`.
 public struct DeckSurfaceSnapshot: Equatable, Sendable {
     public let sessions: [DeckSession]
+    private let showsHostNames: Bool
     public let attentionQueue: [DeckSession]
     let ambientActivity: AmbientActivity
     public let macroState: AmbientStateKey?
@@ -85,6 +109,12 @@ public struct DeckSurfaceSnapshot: Equatable, Sendable {
     public let ambientHardwareActive: Bool
     public let lighting: AmbientLightingConfig
     public var keyMatrixEnabled: Bool { lighting.keyMatrixEnabled }
+    var keyboardLightStatus: KeyboardLightStatus {
+        guard nativeAmbientEnabled || keyMatrixEnabled else { return .disabled }
+        // A preset can deliberately release the light bar while the keys remain active.
+        if !keyMatrixEnabled && macroColorHex == nil { return .factory }
+        return ambientHardwareActive ? .connected : .waiting
+    }
     public var keyMatrixBackgroundColor: Made90Color { lighting.resolvedKeyMatrixBackgroundColor }
     public let stateColors: [String: String]
     public let keyIndicators: [Made90Key: DeckKeyIndicator]
@@ -124,6 +154,8 @@ public struct DeckSurfaceSnapshot: Equatable, Sendable {
         }
 
         self.sessions = sessions
+        let firstHost = sessions.first?.host.shortLabel
+        self.showsHostNames = sessions.dropFirst().contains { $0.host.shortLabel != firstHost }
         self.attentionQueue = attentionQueue
         self.ambientActivity = activity
         self.macroState = distilledMacro
@@ -151,18 +183,7 @@ public struct DeckSurfaceSnapshot: Equatable, Sendable {
     }
 
     public func projectItem(for session: DeckSession, attentionRanks: [String: Int]) -> DeckSurfaceSessionItem {
-        let resolvedSummary: String? = {
-            if let direct = session.summary?.trimmingCharacters(in: .whitespacesAndNewlines), !direct.isEmpty {
-                return direct
-            }
-            for blocker in session.pendingBlockers {
-                if let text = blocker.summary?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
-                    return text
-                }
-            }
-            return nil
-        }()
-        return DeckSurfaceSessionItem(
+        DeckSurfaceSessionItem(
             session: session,
             harness: session.harness,
             harnessLabel: session.harness.shortLabel,
@@ -170,8 +191,9 @@ public struct DeckSurfaceSnapshot: Equatable, Sendable {
             workspacePath: session.workspacePath ?? session.project.path,
             state: session.state,
             stateColorHex: colorHex(for: session.state),
-            blockingSummary: resolvedSummary,
-            attentionRank: attentionRanks[session.id]
+            blockingSummary: session.displaySummary,
+            attentionRank: attentionRanks[session.id],
+            showHost: showsHostNames
         )
     }
 
@@ -219,11 +241,17 @@ public struct DeckSurfaceSessionItem: Equatable, Identifiable, Sendable {
     public let harnessLabel: String
     public let workspaceName: String
     public let workspacePath: String
+    public let subtitle: String?
     public let state: DeckState
     public let stateColorHex: String
     public let blockingSummary: String?
     public let attentionRank: Int?
     public var isInAttentionQueue: Bool { attentionRank != nil }
+
+    var sessionHelp: String {
+        let path = workspacePath == DeckProject.unspecifiedPath ? nil : workspacePath
+        return [session.title, session.host.displayName, path].compactMap { $0 }.joined(separator: " · ")
+    }
 
     public init(
         session: DeckSession,
@@ -234,13 +262,17 @@ public struct DeckSurfaceSessionItem: Equatable, Identifiable, Sendable {
         state: DeckState,
         stateColorHex: String,
         blockingSummary: String?,
-        attentionRank: Int?
+        attentionRank: Int?,
+        showHost: Bool = true
     ) {
         self.session = session
         self.harness = harness
         self.harnessLabel = harnessLabel
         self.workspaceName = workspaceName
         self.workspacePath = workspacePath
+        let workspace = workspacePath == DeckProject.unspecifiedPath || workspaceName == session.title ? nil : workspaceName
+        let host = showHost ? session.host.shortLabel : nil
+        self.subtitle = [workspace, host].compactMap { $0 }.joined(separator: " · ").nonEmptyTrimmed
         self.state = state
         self.stateColorHex = stateColorHex
         self.blockingSummary = blockingSummary

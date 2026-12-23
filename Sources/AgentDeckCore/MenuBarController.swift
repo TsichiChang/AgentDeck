@@ -6,6 +6,7 @@ public struct MenuBarStatusSignature: Equatable, Sendable {
     public let pending: Int
     public let errors: Int
     public let finished: Int
+    public let unknown: Int
     public let hasSyncError: Bool
     public let style: MenuBarDisplayStyle
     public let ambientActive: Bool
@@ -15,6 +16,7 @@ public struct MenuBarStatusSignature: Equatable, Sendable {
         pending: Int,
         errors: Int,
         finished: Int = 0,
+        unknown: Int = 0,
         hasSyncError: Bool,
         style: MenuBarDisplayStyle,
         ambientActive: Bool
@@ -23,6 +25,7 @@ public struct MenuBarStatusSignature: Equatable, Sendable {
         self.pending = pending
         self.errors = errors
         self.finished = finished
+        self.unknown = unknown
         self.hasSyncError = hasSyncError
         self.style = style
         self.ambientActive = ambientActive
@@ -34,6 +37,7 @@ public struct MenuBarStatusSignature: Equatable, Sendable {
             pending: snapshot.waitingInputCount,
             errors: snapshot.unseenErrorCount,
             finished: snapshot.unseenFinishedCount,
+            unknown: snapshot.sessions.count(where: \.isStale),
             hasSyncError: snapshot.hasMonitorError,
             style: snapshot.menuBarStyle,
             ambientActive: snapshot.ambientHardwareActive
@@ -86,11 +90,11 @@ public enum StatusBarIconSurface {
         if state.pending > 0 { parts.append("\(state.pending) 个等待处理") }
         if state.running > 0 { parts.append("\(state.running) 个工作中") }
         if state.finished > 0 { parts.append("\(state.finished) 个待验收") }
-        if parts.isEmpty {
-            parts.append(state.hasSyncError ? "观测流连接异常" : "全部会话空闲")
-        }
+        if state.unknown > 0 { parts.append("\(state.unknown) 个状态未知") }
+        if state.hasSyncError { parts.append("同步异常") }
+        if parts.isEmpty { parts.append("暂无待处理会话") }
         if state.ambientActive {
-            parts.append("MADE90 光幕已接管")
+            parts.append("MADE90 键盘灯已连接")
         }
         return "AgentDeck · " + parts.joined(separator: " · ")
     }
@@ -623,11 +627,11 @@ final class MenuBarController: NSObject, DisplaySurface {
     private func showContextMenu(from button: NSStatusBarButton) {
         let menu = NSMenu()
 
-        let openItem = NSMenuItem(title: "打开 AgentDeck 控制台", action: #selector(contextOpenDashboard), keyEquivalent: "o")
+        let openItem = NSMenuItem(title: "控制台", action: #selector(contextOpenDashboard), keyEquivalent: "o")
         openItem.target = self
         menu.addItem(openItem)
 
-        let quickSwitchItem = NSMenuItem(title: "打开速切浮窗（Quick Switcher）…", action: #selector(contextOpenQuickSwitcher), keyEquivalent: "")
+        let quickSwitchItem = NSMenuItem(title: "搜索会话…", action: #selector(contextOpenQuickSwitcher), keyEquivalent: "")
         quickSwitchItem.target = self
         menu.addItem(quickSwitchItem)
 
@@ -635,7 +639,7 @@ final class MenuBarController: NSObject, DisplaySurface {
         refreshItem.target = self
         menu.addItem(refreshItem)
 
-        let pinItem = NSMenuItem(title: interaction.isPinned ? "取消钉住浮窗" : "钉住浮窗在最前", action: #selector(contextTogglePin), keyEquivalent: "")
+        let pinItem = NSMenuItem(title: interaction.isPinned ? "取消置顶浮窗" : "置顶浮窗", action: #selector(contextTogglePin), keyEquivalent: "")
         pinItem.target = self
         menu.addItem(pinItem)
 
@@ -654,7 +658,7 @@ final class MenuBarController: NSObject, DisplaySurface {
 
         if !store.preferences.profiles.isEmpty {
             menu.addItem(.separator())
-            let profilesRoot = NSMenuItem(title: "切换配置档", action: nil, keyEquivalent: "")
+            let profilesRoot = NSMenuItem(title: "切换方案", action: nil, keyEquivalent: "")
             let sub = NSMenu()
             for profile in store.preferences.profiles {
                 let item = NSMenuItem(title: profile.name, action: #selector(contextApplyProfile(_:)), keyEquivalent: "")

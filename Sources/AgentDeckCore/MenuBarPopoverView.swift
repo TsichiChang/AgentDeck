@@ -209,7 +209,7 @@ struct MenuBarPopoverView: View {
     private var activeProjectName: String {
         guard let id = interaction.effectiveProjectID(in: store),
               let project = store.allProjects.first(where: { $0.id == id }) else {
-            return "全部工程"
+            return "全部工作区"
         }
         return project.name
     }
@@ -217,9 +217,9 @@ struct MenuBarPopoverView: View {
     private var currentLightingLabel: String {
         if !store.preferences.ambientEnabled { return "已关闭" }
         let cfg = store.preferences.lighting
-        if cfg == .standard { return "默认动效" }
-        if cfg == .focus { return "静谧专注" }
-        if cfg == .minimal { return "极简纯色" }
+        if cfg.matchesPreset(.standard) { return "默认" }
+        if cfg.matchesPreset(.focus) { return "静谧专注" }
+        if cfg.matchesPreset(.minimal) { return "极简纯色" }
         return "自定义"
     }
 
@@ -243,32 +243,11 @@ struct MenuBarPopoverView: View {
         interaction.snapshot.ambientEnabled && !interaction.snapshot.sessions.isEmpty
     }
 
-    /// Contextual headline answering "what needs attention right now?" instead of static sync noise.
-    private var headerStatusSummary: (text: String, color: Color) {
-        if interaction.snapshot.hasMonitorError {
-            return ("观测流异常", DeckPalette.signalAmber)
-        }
-        var activeParts: [String] = []
-        if totalAttentionCount > 0 {
-            activeParts.append("\(totalAttentionCount) 项待处理")
-        }
-        if interaction.snapshot.workingCount > 0 {
-            activeParts.append("\(interaction.snapshot.workingCount) 个工作中")
-        }
-        if !activeParts.isEmpty {
-            return (activeParts.joined(separator: " · "), DeckPalette.textSecondary)
-        }
-        if interaction.snapshot.sessions.isEmpty {
-            return ("等待本机 Agent 会话", DeckPalette.textTertiary)
-        }
-        return ("全部空闲 · \(interaction.snapshot.sessions.count) 个会话", DeckPalette.textTertiary)
-    }
-
     private var refreshTooltip: String {
         if let last = store.lastRefresh {
             return "立即刷新（⌘R）· 上次同步 \(last.formatted(date: .omitted, time: .shortened))"
         }
-        return "立即刷新观测与工作区状态（⌘R）"
+        return "刷新会话和工作区（⌘R）"
     }
 
     var body: some View {
@@ -329,32 +308,21 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    // MARK: - Header (Single-Focus Contextual Summary)
+    // MARK: - Header
 
     private var headerSection: some View {
-        let status = headerStatusSummary
-        return HStack(spacing: 10) {
+        HStack(spacing: 10) {
             BrandEmblem(size: 26)
-
-            VStack(alignment: .leading, spacing: 1.5) {
-                HStack(spacing: 5.5) {
-                    Text("AgentDeck")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(DeckPalette.textPrimary)
-                    if store.isAmbientHardwareActive {
-                        Text("MADE90")
-                            .font(.system(size: 9, weight: .medium, design: .monospaced))
-                            .foregroundStyle(DeckPalette.textTertiary)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(neutralPillFill, in: Capsule())
-                    }
-                }
-                Text(status.text)
-                    .font(.system(size: 10.5, weight: totalAttentionCount > 0 ? .medium : .regular))
-                    .foregroundStyle(status.color)
-                    .monospacedDigit()
-                    .lineLimit(1)
+            Text("AgentDeck")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(DeckPalette.textPrimary)
+            if store.isAmbientHardwareActive {
+                Text("MADE90")
+                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                    .foregroundStyle(DeckPalette.textTertiary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(neutralPillFill, in: Capsule())
             }
 
             Spacer(minLength: 4)
@@ -362,7 +330,7 @@ struct MenuBarPopoverView: View {
             HStack(spacing: 4) {
                 popoverIconButton(
                     icon: "magnifyingglass",
-                    help: "呼出速切浮窗（Quick Switcher）"
+                    help: "搜索会话"
                 ) {
                     onOpenQuickSwitcher()
                 }
@@ -370,7 +338,7 @@ struct MenuBarPopoverView: View {
                 popoverIconButton(
                     icon: interaction.isPinned ? "pin.fill" : "pin",
                     active: interaction.isPinned,
-                    help: interaction.isPinned ? "取消钉住浮窗（⌘P）" : "钉住浮窗（⌘P）"
+                    help: interaction.isPinned ? "取消置顶浮窗（⌘P）" : "置顶浮窗（⌘P）"
                 ) {
                     withAnimation(.easeInOut(duration: 0.14)) {
                         interaction.isPinned.toggle()
@@ -405,7 +373,7 @@ struct MenuBarPopoverView: View {
             .padding(.bottom, 8)
         }
         .buttonStyle(.plain)
-        .help("点击打开 201-LED 灯光工作室")
+        .help("打开灯光设置")
     }
 
     // MARK: - Adaptive Filter Toolbar (Appears Only When Needed)
@@ -464,7 +432,7 @@ struct MenuBarPopoverView: View {
                         interaction.selectedHostKind = nil
                     } label: {
                         HStack {
-                            Text("全部宿主")
+                            Text("全部来源")
                             if interaction.selectedHostKind == nil { Image(systemName: "checkmark") }
                         }
                     }
@@ -481,7 +449,7 @@ struct MenuBarPopoverView: View {
                     }
                 } label: {
                     HStack(spacing: 3.5) {
-                        Text(interaction.selectedHostKind?.shortLabel ?? "全部宿主")
+                        Text(interaction.selectedHostKind?.shortLabel ?? "全部来源")
                             .font(.system(size: 10.5, weight: interaction.selectedHostKind != nil ? .semibold : .medium))
                             .foregroundStyle(interaction.selectedHostKind != nil ? DeckPalette.textPrimary : DeckPalette.textSecondary)
                             .lineLimit(1)
@@ -508,7 +476,7 @@ struct MenuBarPopoverView: View {
                         interaction.selectedProjectID = nil
                     } label: {
                         HStack {
-                            Text("全部工程")
+                            Text("全部工作区")
                             if interaction.selectedProjectID == nil { Image(systemName: "checkmark") }
                         }
                     }
@@ -651,41 +619,38 @@ struct MenuBarPopoverView: View {
 
         return VStack(spacing: 0) {
             if interaction.snapshot.sessions.isEmpty {
-                emptyPopoverState
+                if store.errors.isEmpty {
+                    if store.lastRefresh == nil {
+                        ProgressView("正在同步会话…")
+                            .controlSize(.small)
+                            .padding()
+                    } else {
+                        emptyPopoverState
+                    }
+                }
             } else if !hasAnyVisible {
                 filteredEmptyState
             } else {
                 ScrollView(.vertical, showsIndicators: true) {
                     VStack(alignment: .leading, spacing: 9) {
                         if !attention.isEmpty {
-                            VStack(alignment: .leading, spacing: 4) {
-                                sectionCaption(title: "需要处理", count: attention.count)
-                                VStack(spacing: 4) {
-                                    ForEach(attention) { item in
-                                        sessionItemWithDrawer(item: item, emphasized: true)
-                                    }
+                            VStack(spacing: 4) {
+                                ForEach(attention) { item in
+                                    sessionItemWithDrawer(item: item, emphasized: true)
                                 }
                             }
+                            .accessibilityElement(children: .contain)
+                            .accessibilityLabel("待处理会话，\(attention.count) 条")
                         }
 
                         if !secondary.isEmpty {
-                            VStack(alignment: .leading, spacing: 3) {
-                                if !attention.isEmpty || interaction.filter == .running {
-                                    HStack {
-                                        sectionCaption(
-                                            title: interaction.filter == .running
-                                                ? "工作中"
-                                                : (attention.isEmpty ? "会话" : "其他"),
-                                            count: secondary.count
-                                        )
-                                    }
-                                }
-                                VStack(spacing: 2) {
-                                    ForEach(secondary) { item in
-                                        sessionItemWithDrawer(item: item, emphasized: false)
-                                    }
+                            VStack(spacing: 2) {
+                                ForEach(secondary) { item in
+                                    sessionItemWithDrawer(item: item, emphasized: false)
                                 }
                             }
+                            .accessibilityElement(children: .contain)
+                            .accessibilityLabel(attention.isEmpty ? "会话，\(secondary.count) 条" : "其他会话，\(secondary.count) 条")
                         }
                     }
                     .padding(.horizontal, 12)
@@ -701,8 +666,8 @@ struct MenuBarPopoverView: View {
                     HStack(spacing: 10) {
                         if let focused = interaction.focusedSession(in: store), interaction.focusedSessionID != nil {
                             let hint = store.canSendHostAction(to: focused)
-                                ? "↩ 打开宿主 · ⌘K 指令 · Esc 返回"
-                                : "↩ 打开宿主 · Esc 返回"
+                                ? "↩ 打开会话 · ⌘K 指令 · Esc 返回"
+                                : "↩ 打开会话 · Esc 返回"
                             Text(hint)
                                 .font(.system(size: 10))
                                 .foregroundStyle(DeckPalette.textTertiary)
@@ -790,19 +755,6 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    private func sectionCaption(title: String, count: Int) -> some View {
-        HStack(spacing: 5) {
-            Text(title)
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(DeckPalette.textTertiary)
-            Text("\(count)")
-                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                .foregroundStyle(DeckPalette.textTertiary.opacity(0.75))
-            Spacer()
-        }
-        .padding(.horizontal, 6)
-    }
-
     private var filteredEmptyState: some View {
         VStack(spacing: 7) {
             Text("当前筛选下暂无会话")
@@ -827,11 +779,11 @@ struct MenuBarPopoverView: View {
                 .font(.system(size: 18, weight: .medium))
                 .foregroundStyle(DeckPalette.textTertiary)
 
-            Text("暂无活跃 Agent 会话")
+            Text("暂无活跃会话")
                 .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(DeckPalette.textPrimary)
 
-            Text("启动 Claude Code、Codex、AGY 或 Pi 会话后将实时投射至此。")
+            Text("启动 Claude Code、Codex、Antigravity 或 Pi 后即可查看。")
                 .font(.system(size: 11))
                 .foregroundStyle(DeckPalette.textSecondary)
                 .multilineTextAlignment(.center)
@@ -839,7 +791,7 @@ struct MenuBarPopoverView: View {
             HStack(spacing: 7) {
                 Button("刷新") { store.input(.refresh) }
                     .buttonStyle(DeckSecondaryButtonStyle(compact: true))
-                Button("Harness 接入…") { onOpenSettings(.harnesses) }
+                Button("接入 Agent…") { onOpenSettings(.harnesses) }
                     .buttonStyle(DeckProminentButtonStyle(compact: true))
             }
             .padding(.top, 3)
@@ -859,8 +811,8 @@ struct MenuBarPopoverView: View {
                         applyLightingPreset(.standard)
                     } label: {
                         HStack {
-                            Text("默认动效")
-                            if store.preferences.ambientEnabled && store.preferences.lighting == .standard {
+                            Text("默认")
+                            if store.preferences.ambientEnabled && store.preferences.lighting.matchesPreset(.standard) {
                                 Image(systemName: "checkmark")
                             }
                         }
@@ -870,7 +822,7 @@ struct MenuBarPopoverView: View {
                     } label: {
                         HStack {
                             Text("静谧专注")
-                            if store.preferences.ambientEnabled && store.preferences.lighting == .focus {
+                            if store.preferences.ambientEnabled && store.preferences.lighting.matchesPreset(.focus) {
                                 Image(systemName: "checkmark")
                             }
                         }
@@ -880,7 +832,7 @@ struct MenuBarPopoverView: View {
                     } label: {
                         HStack {
                             Text("极简纯色")
-                            if store.preferences.ambientEnabled && store.preferences.lighting == .minimal {
+                            if store.preferences.ambientEnabled && store.preferences.lighting.matchesPreset(.minimal) {
                                 Image(systemName: "checkmark")
                             }
                         }
@@ -890,16 +842,16 @@ struct MenuBarPopoverView: View {
                         store.edit(.ambientEnabled(false))
                     } label: {
                         HStack {
-                            Text("关闭光幕")
+                            Text("关闭灯效")
                             if !store.preferences.ambientEnabled { Image(systemName: "checkmark") }
                         }
                     }
                     Divider()
-                    Button("打开灯光工作室…") { onOpenLighting() }
+                    Button("灯光设置…") { onOpenLighting() }
                 } label: {
                     controlCenterModule(
                         icon: "sparkles",
-                        title: "氛围灯",
+                        title: "灯效",
                         value: currentLightingLabel,
                         active: store.preferences.ambientEnabled,
                         hasChevron: true
@@ -1058,7 +1010,7 @@ struct MenuBarPopoverView: View {
 
     private var footerSection: some View {
         HStack(spacing: 6) {
-            PopoverFooterButton(title: "打开控制台", shortcut: "⌘O", icon: "square.grid.2x2", action: onOpenDashboard)
+            PopoverFooterButton(title: "控制台", shortcut: "⌘O", icon: "square.grid.2x2", action: onOpenDashboard)
             Spacer()
             PopoverFooterButton(title: "设置…", shortcut: "⌘,", icon: "gearshape", badgeDot: missingPermissionCount > 0) {
                 onOpenSettings(missingPermissionCount > 0 ? .permissions : .general)
@@ -1174,13 +1126,9 @@ private struct PopoverSessionRow: View {
     private var statusText: String { signal.compactLabel }
     private var statusTextColor: Color { signal.textColor }
 
-    private var subtitleLine: String {
-        let rel = DeckTimeFormatter.shortRelative(session.updatedAt)
-        var parts: [String] = [item.harnessLabel, session.host.shortLabel, item.workspaceName]
-        if let rel {
-            parts.append(rel)
-        }
-        return parts.joined(separator: " · ")
+    private var subtitleLine: String? {
+        [item.subtitle, DeckTimeFormatter.shortRelative(session.updatedAt)]
+            .compactMap { $0 }.joined(separator: " · ").nonEmptyTrimmed
     }
 
     var body: some View {
@@ -1203,10 +1151,12 @@ private struct PopoverSessionRow: View {
                                     .padding(.vertical, 1)
                                     .background(DeckPalette.accentSoft, in: Capsule())
                             }
-                            Text("· \(item.workspaceName)")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(DeckPalette.textTertiary)
-                                .lineLimit(1)
+                            if let subtitle = item.subtitle {
+                                Text("· \(subtitle)")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(DeckPalette.textTertiary)
+                                    .lineLimit(1)
+                            }
                             if isFavorite {
                                 Image(systemName: "pin.fill")
                                     .font(.system(size: 7.5))
@@ -1251,10 +1201,12 @@ private struct PopoverSessionRow: View {
                                 }
                             }
 
-                            Text(subtitleLine)
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(DeckPalette.textSecondary)
-                                .lineLimit(1)
+                            if let subtitleLine {
+                                Text(subtitleLine)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(DeckPalette.textSecondary)
+                                    .lineLimit(1)
+                            }
 
                             if let blocking = item.blockingSummary {
                                 Text(blocking)
@@ -1278,8 +1230,8 @@ private struct PopoverSessionRow: View {
             .buttonStyle(.plain)
             .help(
                 session.host.supportsJump
-                    ? "\(session.title)（\(item.harnessLabel) · \(session.host.displayName) · \(item.workspacePath)）"
-                    : "\(session.title)（\(session.host.displayName)：\(DeckHost.statusOnlyHint)）"
+                    ? item.sessionHelp
+                    : "\(item.sessionHelp) · 仅可查看状态"
             )
 
             if showQuickCommandTrigger {
@@ -1297,7 +1249,7 @@ private struct PopoverSessionRow: View {
                 }
                 .buttonStyle(.plain)
                 .onHover { cmdHovered = $0 }
-                .help(drawerOpen ? "收起快捷指令（Esc）" : "发送快捷指令（⌘K）")
+                .help(drawerOpen ? "收起快捷命令（Esc）" : "发送快捷命令（⌘K）")
                 .transition(.opacity)
             }
         }
@@ -1332,18 +1284,18 @@ private struct PopoverSessionRow: View {
         .onHover { hovered = $0 }
         .contextMenu {
             if session.host.supportsJump {
-                Button("在 \(session.host.displayName) 中打开", action: onOpenSession)
+                Button("在 \(session.host.shortLabel) 中打开", action: onOpenSession)
             } else {
-                Button("仅状态展示（\(session.host.displayName)）", action: {}).disabled(true)
+                Button("\(session.host.displayName) 仅可查看状态", action: {}).disabled(true)
             }
             if canSendCommand {
-                Button("发送快捷指令…", action: onToggleQuickCommands)
+                Button("发送快捷命令…", action: onToggleQuickCommands)
             }
-            Button("在主控制台查看", action: onInspect)
+            Button("在控制台查看", action: onInspect)
             Divider()
-            Button(isFavorite ? "取消固定收藏" : "固定到收藏", action: onToggleFavorite)
-            Button("钉住此会话为空间锚点（Anchor）", action: onPinSessionAnchor)
-            Button("拷贝会话标题") {
+            Button(isFavorite ? "取消置顶" : "置顶会话", action: onToggleFavorite)
+            Button("添加到快捷入口", action: onPinSessionAnchor)
+            Button("复制会话标题") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(session.title, forType: .string)
             }
@@ -1402,7 +1354,7 @@ private struct QuickCommandDrawerView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack {
-                Text("快捷指令")
+                Text("快捷命令")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(DeckPalette.textSecondary)
                 Spacer()
@@ -1448,7 +1400,7 @@ private struct QuickCommandDrawerView: View {
             )
 
             HStack(spacing: 6) {
-                TextField("输入自定义指令…", text: $promptText)
+                TextField("输入指令…", text: $promptText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 11.5))
                     .foregroundStyle(DeckPalette.textPrimary)

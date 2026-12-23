@@ -107,17 +107,6 @@ struct LightingView: View {
                     showBezel: false,
                     ambientGlow: true
                 )
-
-                HStack {
-                    Text("MELGEEK MADE90 · 201-LED OPTICAL ARRAY")
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .tracking(0.8)
-                        .foregroundStyle(Color.white.opacity(0.42))
-                    Spacer()
-                    Text("亮度 \(Int((lighting.brightness * 100).rounded()))%")
-                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(Color.white.opacity(0.58))
-                }
             }
             .padding(18)
             .background(
@@ -147,21 +136,21 @@ struct LightingView: View {
             // 3 Rich Scenario Preset Cards
             HStack(spacing: 10) {
                 scenarioPresetCard(
-                    title: "默认动效",
-                    subtitle: "红闪 · 黄快呼 · 蓝往返 · 绿柔呼 · 白柔呼",
+                    title: "默认",
+                    subtitle: "工作时蓝光往返，异常时红灯闪烁",
                     dots: ["FF1E28", "FFB800", "2484FF", "30D158", "F5F8FF"],
                     preset: .standard
                 )
                 scenarioPresetCard(
                     title: "静谧专注",
-                    subtitle: "空闲归还原厂灯效 · 80% 柔亮",
+                    subtitle: lighting.keyMatrixEnabled ? "亮度 80%，空闲时灯带熄灭" : "亮度 80%，空闲时恢复原厂灯效",
                     dots: ["FF1E28", "FFB800", "2484FF", "30D158"],
                     preset: .focus,
                     nativeIdle: true
                 )
                 scenarioPresetCard(
                     title: "极简纯色",
-                    subtitle: "稳态常亮 · 0.45s 柔和渐变",
+                    subtitle: "平时常亮，异常时闪烁 3 次",
                     dots: ["FF1E28", "FFB800", "2484FF", "30D158", "F5F8FF"],
                     preset: .minimal
                 )
@@ -176,7 +165,7 @@ struct LightingView: View {
         preset: AmbientLightingConfig,
         nativeIdle: Bool = false
     ) -> some View {
-        let isActive = store.preferences.ambientEnabled && lighting == preset
+        let isActive = store.preferences.ambientEnabled && lighting.matchesPreset(preset)
         return Button {
             applyPreset(preset)
         } label: {
@@ -253,26 +242,14 @@ struct LightingView: View {
 
     private var masterSection: some View {
         StudioSectionCard(
-            "总控与工作模式",
-            subtitle: store.ambientMessage,
-            icon: "dial.medium.fill",
-            trailing: {
-                let activeHardware = store.preferences.nativeAmbient && store.ambientLive.snapshot.hardwareActive
-                QuietStatusLabel(
-                    title: store.preferences.nativeAmbient ? (activeHardware ? "光幕已接管" : "等待键盘") : "未启用",
-                    dotColor: activeHardware ? DeckPalette.signalGreen : (store.preferences.nativeAmbient ? DeckPalette.signalAmber : DeckPalette.textTertiary.opacity(0.45)),
-                    textColor: DeckPalette.textSecondary
-                )
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(DeckPalette.surfaceRecessed, in: Capsule())
-                .overlay(Capsule().strokeBorder(DeckPalette.border, lineWidth: 0.75))
-            }
+            "顶部灯带",
+            subtitle: store.surfaceSnapshot.keyboardLightStatus == .waiting ? store.ambientMessage : nil,
+            icon: "dial.medium.fill"
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 StudioToggleRow(
-                    title: "启用顶部 201 颗氛围光幕",
-                    subtitle: "仅接管顶部光学灯区，关闭或退出时自动交还原厂灯效",
+                    title: "同步到键盘",
+                    subtitle: lighting.lightBarSyncHint,
                     isOn: Binding(
                         get: { store.preferences.nativeAmbient },
                         set: { store.edit(.nativeAmbient($0)) }
@@ -283,18 +260,18 @@ struct LightingView: View {
 
                 HStack(spacing: 18) {
                     HStack(spacing: 8) {
-                        Text("灯箱模式")
+                        Text("灯效模式")
                             .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(DeckPalette.textSecondary)
                         Picker("", selection: Binding(
                             get: { store.preferences.ambientEnabled },
                             set: { store.edit(.ambientEnabled($0)) }
                         )) {
-                            Text("单一全局最高优状态动效（推荐）").tag(true)
-                            Text("关闭（还原原厂）").tag(false)
+                            Text("跟随会话状态").tag(true)
+                            Text("关闭灯效").tag(false)
                         }
                         .labelsHidden()
-                        .frame(width: 240)
+                        .frame(width: 160)
                     }
 
                     if store.preferences.ambientEnabled {
@@ -326,8 +303,8 @@ struct LightingView: View {
 
     private var stateRulesSection: some View {
         StudioSectionCard(
-            "状态优先级与灯效",
-            subtitle: "多会话同时存在时按顺序取最高优先级；点击「试看」立刻在预览条（及已连接键盘）演示。",
+            "状态优先级",
+            subtitle: "多个会话同时运行时，灯带显示排在最前的状态。用箭头调整顺序。",
             icon: "list.number"
         ) {
             VStack(spacing: 9) {
@@ -336,6 +313,7 @@ struct LightingView: View {
                         rank: rank + 1,
                         total: lighting.priorityOrder.count,
                         stateKey: key,
+                        inactiveLabel: lighting.inactiveLightBarLabel,
                         rule: lighting.rule(for: key),
                         onMoveUp: { mutateLighting { $0.movePriority(key, by: -1) } },
                         onMoveDown: { mutateLighting { $0.movePriority(key, by: 1) } },
@@ -353,8 +331,7 @@ struct LightingView: View {
 
     private var transitionSection: some View {
         StudioSectionCard(
-            "状态切换过渡",
-            subtitle: "控制不同 Agent 状态切换时的 201 颗光幕交叉淡入淡出节奏",
+            "灯效过渡",
             icon: "waveform.path.ecg",
             trailing: {
                 Button {
@@ -363,7 +340,7 @@ struct LightingView: View {
                     }
                 } label: {
                     HStack(spacing: 4) {
-                        Text(showFineTransition ? "收起微调" : "精确微调")
+                        Text(showFineTransition ? "收起微调" : "微调")
                         Image(systemName: showFineTransition ? "chevron.up" : "chevron.down")
                             .font(.system(size: 9.5, weight: .bold))
                     }
@@ -373,7 +350,7 @@ struct LightingView: View {
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
-                    transitionPresetPill(index: 0, title: "立即切换", detail: "0s")
+                    transitionPresetPill(index: 0, title: "立即", detail: "0s")
                     transitionPresetPill(index: 1, title: "轻快", detail: "0.35s")
                     transitionPresetPill(index: 2, title: "柔和", detail: "0.85s")
                     transitionPresetPill(index: 3, title: "极柔", detail: "1.40s")
@@ -383,7 +360,7 @@ struct LightingView: View {
                     StudioDivider()
                     VStack(alignment: .leading, spacing: 10) {
                         sliderRow(
-                            title: "常规切换时长",
+                            title: "切换时长",
                             value: Binding(
                                 get: { lighting.transitionSeconds },
                                 set: { value in stageLighting { $0.transitionSeconds = value } }
@@ -393,7 +370,7 @@ struct LightingView: View {
                             readout: String(format: "%.2fs", lighting.transitionSeconds)
                         )
                         sliderRow(
-                            title: "紧急闪烁切入",
+                            title: "切入闪烁时长",
                             value: Binding(
                                 get: { lighting.urgentTransitionSeconds },
                                 set: { value in stageLighting { $0.urgentTransitionSeconds = value } }
@@ -519,8 +496,7 @@ struct LightingView: View {
     private var keypadColorsSection: some View {
         let effective = lighting.effectiveKeyColors(overrides: store.preferences.colors)
         return StudioSectionCard(
-            "会话与指示键状态配色",
-            subtitle: "控制台各会话状态指示灯配色（默认与顶部 201 颗光幕同步）",
+            "状态颜色",
             icon: "square.grid.3x2.fill",
             trailing: {
                 Button {
@@ -529,7 +505,7 @@ struct LightingView: View {
                     }
                 } label: {
                     HStack(spacing: 4) {
-                        Text(showKeyColors ? "收起配色" : "自定义颜色")
+                        Text(showKeyColors ? "收起" : "调整颜色")
                         Image(systemName: showKeyColors ? "chevron.up" : "chevron.down")
                             .font(.system(size: 9.5, weight: .bold))
                     }
@@ -539,34 +515,34 @@ struct LightingView: View {
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 StudioToggleRow(
-                    title: "自动同步顶部灯箱的五态配色（推荐）",
-                    subtitle: "异常、等待输入、工作中、已完成、空闲五态自动沿用上方灯箱配置颜色。",
+                    title: "与顶部灯带同步",
+                    subtitle: "会话卡片和按键沿用灯带颜色。“状态未知”可单独设置。",
                     isOn: Binding(
                         get: { lighting.syncKeyColors },
                         set: { value in mutateLighting { $0.syncKeyColors = value } }
                     )
                 )
 
-                // Compact live swatch strip showing all states at a glance
-                HStack(spacing: 8) {
-                    ForEach([DeckState.working, .waitingInput, .finished, .error, .idle, .stale], id: \.rawValue) { state in
-                        let hex = effective[state.rawValue] ?? state.hex
-                        HStack(spacing: 5) {
-                            StatusLEDOrb(hex: hex, size: 7, active: true, pulse: false)
-                                .frame(width: 10, height: 10)
-                            Text(state.title)
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(DeckPalette.textSecondary)
+                if !showKeyColors {
+                    // Compact live swatch strip showing all states at a glance
+                    HStack(spacing: 8) {
+                        ForEach([DeckState.working, .waitingInput, .finished, .error, .idle, .stale], id: \.rawValue) { state in
+                            let hex = effective[state.rawValue] ?? state.hex
+                            HStack(spacing: 5) {
+                                StatusLEDOrb(hex: hex, size: 7, active: true, pulse: false)
+                                    .frame(width: 10, height: 10)
+                                Text(state.title)
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(DeckPalette.textSecondary)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(DeckPalette.surfaceRecessed.opacity(0.8), in: Capsule())
+                            .overlay(Capsule().strokeBorder(DeckPalette.border, lineWidth: 0.75))
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(DeckPalette.surfaceRecessed.opacity(0.8), in: Capsule())
-                        .overlay(Capsule().strokeBorder(DeckPalette.border, lineWidth: 0.75))
+                        Spacer()
                     }
-                    Spacer()
-                }
-
-                if showKeyColors {
+                } else {
                     StudioDivider()
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 8) {
                         ForEach(DeckState.allCases, id: \.rawValue) { state in
@@ -594,7 +570,7 @@ struct LightingView: View {
                                     Text(state.title)
                                         .font(.system(size: 12, weight: .medium))
                                         .foregroundStyle(DeckPalette.textPrimary)
-                                    Text(synced ? "同步光幕 · #\(hex)" : "#\(hex)")
+                                    Text("#\(hex)")
                                         .font(.system(size: 10, design: .monospaced))
                                         .foregroundStyle(DeckPalette.textTertiary)
                                 }
@@ -609,7 +585,7 @@ struct LightingView: View {
 
                     HStack {
                         Spacer()
-                        Button("恢复默认按键色") { store.edit(.resetColors) }
+                        Button("恢复默认颜色") { store.edit(.resetColors) }
                             .buttonStyle(DeckSecondaryButtonStyle(compact: true))
                     }
                 }
@@ -683,10 +659,10 @@ struct LightingView: View {
 /// Shared MADE90 97-key matrix status light card used by both `LightingView` and `SettingsWindowView`.
 struct Made90KeyMatrixSectionCard: View {
     static let backgroundPresets: [(title: String, hex: String)] = [
-        ("纯黑静默", "000000"),
-        ("微光石板", "0E1117"),
-        ("深海暗蓝", "0B1320"),
-        ("暖炭暗底", "171412")
+        ("纯黑", "000000"),
+        ("深灰", "0E1117"),
+        ("深蓝", "0B1320"),
+        ("暖灰", "171412")
     ]
 
     @Binding var isEnabled: Bool
@@ -697,12 +673,12 @@ struct Made90KeyMatrixSectionCard: View {
 
     var body: some View {
         StudioSectionCard(
-            "MADE90 97 键矩阵状态灯（可选）",
-            subtitle: "默认关闭以保留键盘原厂按键背光；开启后按实时状态色点亮已绑定的功能指示键，其余按键铺设静默底色，关闭或退出时自动恢复原厂灯效。",
+            "按键背光",
+            subtitle: "关闭按键背光控制或退出应用后，恢复原厂背光。",
             icon: "keyboard.fill",
             trailing: {
                 QuietStatusLabel(
-                    title: isEnabled ? "已开启 · \(boundKeyCount) 键绑定" : "默认关闭（原厂背光）",
+                    title: isEnabled ? "已绑定 \(boundKeyCount) 个按键" : "原厂背光",
                     dotColor: isEnabled ? DeckPalette.signalGreen : DeckPalette.textTertiary.opacity(0.45),
                     textColor: DeckPalette.textSecondary
                 )
@@ -714,15 +690,15 @@ struct Made90KeyMatrixSectionCard: View {
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 StudioToggleRow(
-                    title: "启用 MADE90 97 键矩阵状态灯模式（0xFF60 全帧）",
-                    subtitle: "需要有线 USB 或 2.4G 无线接收器连接；仅点亮已绑定的指示键，未绑定按键填充下方静默底色。",
+                    title: "用按键显示状态",
+                    subtitle: "已绑定的按键显示对应状态，其余按键使用下方底色。",
                     isOn: $isEnabled
                 )
 
                 StudioDivider()
 
                 HStack(spacing: 10) {
-                    Text("未绑定按键静默底色")
+                    Text("其他按键底色")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(DeckPalette.textSecondary)
 
@@ -778,6 +754,7 @@ private struct AmbientStateRuleCard: View {
     let rank: Int
     let total: Int
     let stateKey: AmbientStateKey
+    let inactiveLabel: String
     let rule: AmbientStateRule
     let onMoveUp: () -> Void
     let onMoveDown: () -> Void
@@ -866,9 +843,11 @@ private struct AmbientStateRuleCard: View {
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(DeckPalette.textPrimary)
                         .lineLimit(1)
-                    Text(rule.style == .releaseNative ? "交还原厂灯效" : "#\(rule.color)")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(DeckPalette.textTertiary)
+                    if rule.style != .releaseNative {
+                        Text("#\(rule.color)")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(DeckPalette.textTertiary)
+                    }
                 }
                 .frame(width: 118, alignment: .leading)
 
@@ -898,7 +877,7 @@ private struct AmbientStateRuleCard: View {
                     }
                 )) {
                     ForEach(AmbientMotionStyle.options(for: stateKey)) { style in
-                        Text(style.title).tag(style)
+                        Text(style == .releaseNative ? inactiveLabel : style.title).tag(style)
                     }
                 }
                 .labelsHidden()
@@ -913,7 +892,7 @@ private struct AmbientStateRuleCard: View {
                         HStack(spacing: 4) {
                             Image(systemName: "play.fill")
                                 .font(.system(size: 9))
-                            Text("试看")
+                            Text("预览")
                         }
                     }
                     .buttonStyle(DeckSecondaryButtonStyle(compact: true))
@@ -939,7 +918,7 @@ private struct AmbientStateRuleCard: View {
                                 )
                         }
                         .buttonStyle(.plain)
-                        .help("展开参数微调")
+                        .help("调整灯效参数")
                     }
                 }
             }
@@ -1136,22 +1115,24 @@ private struct AmbientLivePreviewHeader: View {
     let onReset: () -> Void
     let canDemo: Bool
 
+    private var mirrorsKeyboard: Bool { live.snapshot.hardwareActive && live.snapshot.rgb != nil }
+
     var body: some View {
         HStack(spacing: 10) {
             HStack(spacing: 8) {
                 StatusLEDOrb(
-                    hex: live.snapshot.hardwareActive ? "22C55E" : (localActive ? "4C8DFF" : "9BA2AD"),
+                    hex: mirrorsKeyboard ? "22C55E" : (localActive ? "4C8DFF" : "9BA2AD"),
                     size: 7.5,
-                    active: live.snapshot.hardwareActive || localActive,
-                    pulse: live.snapshot.hardwareActive
+                    active: mirrorsKeyboard || localActive,
+                    pulse: mirrorsKeyboard
                 )
                 .frame(width: 12, height: 12)
 
-                Text("光幕实时预览")
+                Text("MADE90 灯带")
                     .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(.white)
 
-                Text(live.snapshot.hardwareActive ? live.snapshot.label : (localActive ? "本地 201-LED 实时模拟" : live.snapshot.label))
+                Text(mirrorsKeyboard ? live.snapshot.label : (localActive ? "本地预览" : "已关闭"))
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(Color.white.opacity(0.75))
                     .padding(.horizontal, 8)
@@ -1165,7 +1146,7 @@ private struct AmbientLivePreviewHeader: View {
                 HStack(spacing: 5) {
                     Image(systemName: "sparkles")
                         .font(.system(size: 10.5, weight: .semibold))
-                    Text("试切换渐变")
+                    Text("预览过渡")
                         .font(.system(size: 11.5, weight: .semibold))
                 }
                 .foregroundStyle(.white)
@@ -1194,10 +1175,10 @@ private struct AmbientLivePreviewHeader: View {
             }
             .buttonStyle(TactilePadStyle(scale: 0.96))
             .disabled(!canDemo)
-            .help("在顶部光幕预览条（及已启用的 MADE90 实体键盘）上演示各状态平滑渐变")
+            .help("演示状态间的过渡。同步开启时，键盘灯带也会变化。")
 
             Button(action: onReset) {
-                Text("恢复默认")
+                Text("重置灯光")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(Color.white.opacity(0.78))
                     .padding(.horizontal, 9)
@@ -1263,14 +1244,14 @@ struct AmbientLightBarView: View {
                             opticalBar(rgb: rgb, overlayLabel: nil)
                         }
                     case .releaseNative:
-                        nativeFallbackBar(label: output.statusLabel)
+                        nativeFallbackBar(label: config.inactiveLightBarLabel)
                     }
                 }
             } else {
-                nativeFallbackBar(label: "已关闭 · 交还键盘原生灯效")
+                nativeFallbackBar(label: config.inactiveLightBarLabel)
             }
         }
-        .accessibilityLabel("顶部 201 颗氛围灯实时状态：\(live.snapshot.label)")
+        .accessibilityLabel("灯带状态 \(live.snapshot.label)")
     }
 
     private func opticalBar(rgb: [UInt8], overlayLabel: String?) -> some View {

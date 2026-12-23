@@ -113,8 +113,10 @@ struct DeckView: View {
                 .animation(.spring(response: 0.28, dampingFraction: 0.85), value: store.message)
                 .animation(.spring(response: 0.28, dampingFraction: 0.85), value: store.errors)
 
-                StudioDivider()
-                statusBar
+                if !store.errors.isEmpty || store.lastRefresh == nil || missingPermissionCount > 0 || showsKeyboardStatus {
+                    StudioDivider()
+                    statusBar
+                }
             }
             .ignoresSafeArea(.container, edges: .top)
         }
@@ -332,7 +334,7 @@ struct DeckView: View {
                 )
             }
             .buttonStyle(TactilePadStyle(scale: 0.94))
-            .help("刷新观测与工作区目录 (⌘R)")
+            .help("刷新会话和工作区（⌘R）")
 
             // Dedicated Settings Window button (⌘,)
             Button {
@@ -350,7 +352,7 @@ struct DeckView: View {
                 }
             }
             .buttonStyle(TactilePadStyle(scale: 0.94))
-            .help(missingPermissionCount > 0 ? "打开设置（有 \(missingPermissionCount) 项权限待处理 · ⌘,）" : "打开设置窗口 (⌘,)")
+            .help(missingPermissionCount > 0 ? "打开设置（有 \(missingPermissionCount) 项权限待处理 · ⌘,）" : "设置（⌘,）")
         }
     }
 
@@ -466,6 +468,11 @@ struct DeckView: View {
 
     // MARK: - Quiet Contextual Status Bar
 
+    private var showsKeyboardStatus: Bool {
+        let status = store.surfaceSnapshot.keyboardLightStatus
+        return status == .waiting || status == .connected
+    }
+
     private var statusBar: some View {
         HStack(spacing: 12) {
             HStack(spacing: 6) {
@@ -477,16 +484,14 @@ struct DeckView: View {
                             Circle()
                                 .fill(DeckPalette.signalAmber)
                                 .frame(width: 6, height: 6)
-                            Text("同步异常 · 点击重试")
+                            Text("同步失败，点击重试")
                                 .foregroundStyle(DeckPalette.signalAmber)
                         }
                     }
                     .buttonStyle(.plain)
-                } else {
-                    Text(store.lastRefresh != nil ? "已同步 · \(store.sessions.count) 个会话" : "等待首次同步")
+                } else if store.lastRefresh == nil {
+                    Text("正在同步会话…")
                         .foregroundStyle(DeckPalette.textTertiary)
-                        .monospacedDigit()
-                        .help(store.lastRefresh.map { "上次同步 \($0.formatted(date: .omitted, time: .standard))" } ?? "等待内置 agent-monitor 观测流连接")
                 }
             }
 
@@ -498,13 +503,11 @@ struct DeckView: View {
                         onOpenSettings(.permissions)
                     }
                 }
-                if store.preferences.nativeAmbient || store.preferences.lighting.keyMatrixEnabled {
-                    let ready = store.isAmbientHardwareActive
-                    let badgeTitle = store.preferences.lighting.keyMatrixEnabled
-                        ? (ready ? "201+97 LED" : "MADE90 未就绪")
-                        : (ready ? "201-LED" : "201-LED 未就绪")
+                if showsKeyboardStatus {
+                    let status = store.surfaceSnapshot.keyboardLightStatus
+                    let ready = status == .connected
                     statusBadge(
-                        badgeTitle,
+                        status.title,
                         dotColor: ready ? DeckPalette.signalGreen : DeckPalette.signalAmber,
                         prominent: !ready,
                         help: store.ambientMessage
@@ -555,8 +558,8 @@ struct ConfirmationSheet: View {
 
     private var targetProjectName: String {
         switch intent.target {
-        case .existing(_, _, let project), .new(let project):
-            return project.name
+        case .existing(_, let title, let project): return project.workspaceName ?? title
+        case .new(let project): return project.name
         }
     }
 
@@ -582,10 +585,10 @@ struct ConfirmationSheet: View {
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.8))
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(isNewSession ? "确认新建 T3 会话" : "确认发送指令到 T3")
+                    Text(isNewSession ? "在 T3 中新建会话" : "向 T3 发送指令")
                         .font(.system(size: 15.5, weight: .bold))
                         .foregroundStyle(DeckPalette.textPrimary)
-                    Text("目标已锁定，不会随焦点切换变化")
+                    Text("切换会话不会改变发送目标")
                         .font(.system(size: 11.5))
                         .foregroundStyle(DeckPalette.textSecondary)
                 }
@@ -600,7 +603,7 @@ struct ConfirmationSheet: View {
                 Text(targetProjectName)
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(DeckPalette.textPrimary)
-                if let title = targetSessionTitle {
+                if let title = targetSessionTitle, title != targetProjectName {
                     Text("/")
                         .foregroundStyle(DeckPalette.textTertiary)
                     Text(title)
@@ -639,7 +642,7 @@ struct ConfirmationSheet: View {
                     .font(.system(size: 12))
                     .foregroundStyle(DeckPalette.textSecondary)
                     .padding(.top, 1)
-                Text("发送后由 T3 按当前项目的权限和会话设置执行。若会话正在运行，消息将排队进入下一轮。")
+                Text("T3 会按工作区权限和会话设置执行。运行中的会话将在下一轮处理指令。")
                     .font(.system(size: 11.5))
                     .foregroundStyle(DeckPalette.textSecondary)
             }

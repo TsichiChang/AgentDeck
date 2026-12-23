@@ -46,7 +46,7 @@ struct DashboardView: View {
                     if !newMode && store.canUseQuickCommandsOnSelection {
                         commandDeckSection
                     }
-                    if surface.snapshot.sessions.isEmpty {
+                    if surface.snapshot.sessions.isEmpty && store.lastRefresh != nil && store.errors.isEmpty {
                         emptySessionsBanner
                     }
                 }
@@ -72,7 +72,9 @@ struct DashboardView: View {
     // MARK: - Top Filter, Attention Queue & Sort Row
 
     private var toolbarRow: some View {
-        HStack(spacing: 10) {
+        let count = surface.items.count
+        let total = surface.snapshot.sessions.count
+        return HStack(spacing: 10) {
             Menu {
                 Button {
                     store.filter = nil
@@ -104,7 +106,8 @@ struct DashboardView: View {
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(DeckPalette.textPrimary)
                         .lineLimit(1)
-                    Text("\(surface.items.count)")
+                    Text(count == total ? "\(count)" : "\(count)/\(total)")
+                        .help("显示 \(count) 个会话，共 \(total) 个")
                         .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                         .foregroundStyle(DeckPalette.textSecondary)
                         .padding(.horizontal, 5.5)
@@ -138,7 +141,7 @@ struct DashboardView: View {
                         store.hostFilter = nil
                     } label: {
                         HStack {
-                            Text("全部宿主")
+                            Text("全部来源")
                             if store.hostFilter == nil { Image(systemName: "checkmark") }
                         }
                     }
@@ -158,7 +161,7 @@ struct DashboardView: View {
                         Image(systemName: "macwindow")
                             .font(.system(size: 11))
                             .foregroundStyle(DeckPalette.textSecondary)
-                        Text(store.hostFilter?.displayName ?? "全部宿主")
+                        Text(store.hostFilter?.displayName ?? "全部来源")
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(DeckPalette.textPrimary)
                             .lineLimit(1)
@@ -210,11 +213,11 @@ struct DashboardView: View {
                         Circle()
                             .fill(surface.snapshot.unseenErrorCount > 0 ? DeckPalette.signalRed : DeckPalette.signalAmber)
                             .frame(width: 5.5, height: 5.5)
-                        Text("下一待处理 (\(surface.snapshot.attentionQueue.count))")
+                        Text("下一条待处理 (\(surface.snapshot.attentionQueue.count))")
                     }
                 }
                 .buttonStyle(DeckSecondaryButtonStyle(compact: true))
-                .help("按 Attention Queue 紧迫度依次跳转并处理下一条会话")
+                .help("打开下一条待处理会话")
             }
 
             Button {
@@ -223,7 +226,7 @@ struct DashboardView: View {
                 HStack(spacing: 5) {
                     Image(systemName: "arrow.up.arrow.down")
                         .font(.system(size: 10.5, weight: .semibold))
-                    Text("优先排序")
+                    Text("按优先级排序")
                 }
             }
             .buttonStyle(DeckSecondaryButtonStyle(compact: true))
@@ -292,6 +295,12 @@ struct DashboardView: View {
                         )
                     }
                 }
+            } else if !snapshot.sessions.isEmpty {
+                Text("当前筛选下没有会话")
+                    .font(.system(size: 12))
+                    .foregroundStyle(DeckPalette.textSecondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 16)
             }
         }
         .padding(12)
@@ -334,7 +343,7 @@ struct DashboardView: View {
     private var commandDeckSection: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .firstTextBaseline) {
-                Text("快捷预设动作")
+                Text("快捷命令")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(DeckPalette.textSecondary)
                 Spacer()
@@ -372,15 +381,15 @@ struct DashboardView: View {
             .frame(width: 36, height: 36)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("当前没有活跃的 Agent 会话")
+                Text("暂无活跃会话")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(DeckPalette.textPrimary)
-                Text("启动 Claude Code、Codex、Antigravity (AGY) 或 Pi 会话后，状态将实时汇聚至此。")
+                Text("启动 Claude Code、Codex、Antigravity 或 Pi 后，会话会出现在这里。")
                     .font(.system(size: 11.5))
                     .foregroundStyle(DeckPalette.textSecondary)
             }
             Spacer()
-            Button("配置项目…", action: openWorkspacesSettings)
+            Button("管理工作区…", action: openWorkspacesSettings)
                 .buttonStyle(DeckProminentButtonStyle(compact: true))
             Button("刷新") { store.input(.refresh) }
                 .buttonStyle(DeckSecondaryButtonStyle(compact: true))
@@ -405,7 +414,7 @@ struct DashboardView: View {
                 newSessionCard
             } else if let session = store.selection {
                 selectedSessionCard(session)
-            } else {
+            } else if !surface.items.isEmpty {
                 noSelectionCard
             }
 
@@ -431,7 +440,7 @@ struct DashboardView: View {
                 }
             }
             .keyboardShortcut("n", modifiers: .command)
-            .help("切换到新建 T3 会话模式 (⌘N)")
+            .help("新建 T3 会话（⌘N）")
         }
         .padding(3)
         .background(
@@ -497,16 +506,10 @@ struct DashboardView: View {
         let isFailed = session.hasUnseenError || session.state == .error
         let signal = DeckSessionSignal(session: session)
 
-        let metaItems: [String] = {
-            var parts = [session.harness.shortLabel, session.host.displayName, session.project.name]
-            if let model = session.model, !model.isEmpty {
-                parts.append(model)
-            }
-            if let rel = DeckTimeFormatter.shortRelative(session.updatedAt) {
-                parts.append(rel)
-            }
-            return parts
-        }()
+        let metaItems = [
+            session.model,
+            DeckTimeFormatter.shortRelative(session.updatedAt)
+        ].compactMap { $0 }
 
         return VStack(alignment: .leading, spacing: 11) {
             // Status + Harness + Constant Anchor Badges + Pin
@@ -563,11 +566,13 @@ struct DashboardView: View {
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
 
-                Text(metaItems.joined(separator: " · "))
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(DeckPalette.textSecondary)
-                    .lineLimit(2)
-                    .help("最近更新：\(DeckTimeFormatter.compact(session.updatedAt))")
+                if !metaItems.isEmpty {
+                    Text(metaItems.joined(separator: " · "))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(DeckPalette.textSecondary)
+                        .lineLimit(2)
+                        .help("上次更新 \(DeckTimeFormatter.compact(session.updatedAt))")
+                }
 
                 if let workspacePath = session.workspacePath {
                     Text(workspacePath)
@@ -584,22 +589,15 @@ struct DashboardView: View {
                 inspectorCallout(
                     icon: "exclamationmark.triangle.fill",
                     iconColor: DeckPalette.signalAmber,
-                    title: pending > 0 ? "有 \(pending) 项待审批 / 输入请求" : "等待你的回复",
-                    detail: session.summary ?? "请在原始会话宿主中核对并处理，AgentDeck 不会自动批准。"
+                    title: pending > 0 ? "\(pending) 项请求需要回复" : "等待你的回复",
+                    detail: session.displaySummary ?? "请在原会话中处理。AgentDeck 不会自动批准。"
                 )
             } else if isFailed {
                 inspectorCallout(
                     icon: "exclamationmark.octagon.fill",
                     iconColor: DeckPalette.signalRed,
-                    title: "会话执行异常",
-                    detail: session.summary ?? "建议打开会话宿主查看错误详情并决定重试或调整指令。"
-                )
-            } else if session.isStale {
-                inspectorCallout(
-                    icon: "wifi.exclamationmark",
-                    iconColor: DeckPalette.textSecondary,
-                    title: "观测信号已丢失",
-                    detail: "进程心跳或观测通道暂时中断。"
+                    title: "执行失败",
+                    detail: session.displaySummary ?? "打开原会话查看错误详情。"
                 )
             }
 
@@ -610,7 +608,7 @@ struct DashboardView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "arrow.up.right.square.fill")
                             .font(.system(size: 12.5))
-                        Text("在 \(session.host.displayName) 中打开")
+                        Text("在 \(session.host.shortLabel) 中打开")
                     }
                 }
                 .buttonStyle(DeckProminentButtonStyle(fullWidth: true, compact: true))
@@ -618,8 +616,8 @@ struct DashboardView: View {
                 inspectorCallout(
                     icon: "eye",
                     iconColor: DeckPalette.textSecondary,
-                    title: "宿主：\(session.host.displayName)",
-                    detail: DeckHost.statusOnlyHint
+                    title: "\(session.host.displayName) 仅支持查看状态",
+                    detail: "请在原应用中打开会话。"
                 )
             }
         }
@@ -667,12 +665,12 @@ struct DashboardView: View {
 
     private var newSessionCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("选择目标工程")
+            Text("目标工作区")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(DeckPalette.textSecondary)
 
             Menu {
-                Button("选择项目") { ui.newProject = nil }
+                Button("选择工作区") { ui.newProject = nil }
                 if !store.allProjects.isEmpty {
                     Divider()
                     ForEach(store.allProjects) { project in
@@ -691,7 +689,7 @@ struct DashboardView: View {
                     Image(systemName: "folder.badge.plus")
                         .font(.system(size: 12.5))
                         .foregroundStyle(DeckPalette.accent)
-                    Text(store.allProjects.first(where: { $0.id == ui.newProject })?.name ?? "请选择 T3 项目…")
+                    Text(store.allProjects.first(where: { $0.id == ui.newProject })?.name ?? "选择 T3 工作区…")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(ui.newProject == nil ? DeckPalette.textTertiary : DeckPalette.textPrimary)
                         .lineLimit(1)
@@ -718,13 +716,13 @@ struct DashboardView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "arrow.up.right.square")
                             .font(.system(size: 11.5))
-                        Text("在 T3 Code 打开工程准备新会话")
+                        Text("在 T3 中打开工作区")
                     }
                 }
                 .buttonStyle(DeckSecondaryButtonStyle(compact: true))
             }
 
-            Text("填写下方初始指令后点击创建，系统将先弹出目标确认对话框并在启动后自动跳转。")
+            Text("创建前需确认工作区和指令。")
                 .font(.system(size: 11.5))
                 .foregroundStyle(DeckPalette.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -739,10 +737,7 @@ struct DashboardView: View {
             Image(systemName: "square.grid.2x2")
                 .font(.system(size: 22))
                 .foregroundStyle(DeckPalette.textTertiary)
-            Text("未选择会话")
-                .font(.system(size: 13.5, weight: .semibold))
-                .foregroundStyle(DeckPalette.textPrimary)
-            Text("点击左侧任意活跃会话卡片以查看阻塞摘要或执行跳转。")
+            Text("选择左侧会话查看详情。")
                 .font(.system(size: 11.5))
                 .foregroundStyle(DeckPalette.textSecondary)
                 .multilineTextAlignment(.center)
@@ -762,22 +757,9 @@ struct DashboardView: View {
                 : (store.selection != nil && store.selection?.isStale != true))
 
         return VStack(alignment: .leading, spacing: 9) {
-            HStack {
-                Text(newMode ? "初始指令" : "发送指令")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(DeckPalette.textPrimary)
-                Spacer()
-                if !ui.prompt.isEmpty {
-                    Button("清空") { ui.prompt = "" }
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(DeckPalette.textSecondary)
-                        .buttonStyle(.plain)
-                }
-            }
-
             ZStack(alignment: .topLeading) {
                 if ui.prompt.isEmpty {
-                    Text(newMode ? "输入新会话的初始任务指令…" : "输入要发送给当前会话的指令…")
+                    Text(newMode ? "描述要完成的任务…" : "输入指令…")
                         .font(.system(size: 12.5))
                         .foregroundStyle(DeckPalette.textTertiary)
                         .padding(.horizontal, 11)
@@ -785,6 +767,7 @@ struct DashboardView: View {
                         .allowsHitTesting(false)
                 }
                 TextEditor(text: $ui.prompt)
+                    .accessibilityLabel(newMode ? "初始指令" : "发送指令")
                     .font(.system(size: 12.5))
                     .foregroundStyle(DeckPalette.textPrimary)
                     .scrollContentBackground(.hidden)
@@ -819,29 +802,37 @@ struct DashboardView: View {
                     )
             )
 
-            Button {
-                if newMode, let project = store.allProjects.first(where: { $0.id == newProject }) {
-                    store.prepareNew(project: project, prompt: prompt)
-                } else if !newMode {
-                    store.prepareSend(prompt)
+            HStack(spacing: 10) {
+                if !ui.prompt.isEmpty {
+                    Button("清空") { ui.prompt = "" }
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(DeckPalette.textSecondary)
+                        .buttonStyle(.plain)
                 }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: newMode ? "sparkles" : "paperplane.fill")
-                        .font(.system(size: 11.5))
-                    Text(newMode ? "创建会话…" : "发送指令…")
-                    Spacer(minLength: 4)
-                    Text("⌘↩")
-                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                        .opacity(0.75)
+                Button {
+                    if newMode, let project = store.allProjects.first(where: { $0.id == newProject }) {
+                        store.prepareNew(project: project, prompt: prompt)
+                    } else if !newMode {
+                        store.prepareSend(prompt)
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: newMode ? "sparkles" : "paperplane.fill")
+                            .font(.system(size: 11.5))
+                        Text(newMode ? "创建会话…" : "发送指令…")
+                        Spacer(minLength: 4)
+                        Text("⌘↩")
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .opacity(0.75)
+                    }
                 }
+                .buttonStyle(DeckProminentButtonStyle(
+                    tint: DeckPalette.accent,
+                    fullWidth: true
+                ))
+                .disabled(!canSend)
+                .keyboardShortcut(.return, modifiers: .command)
             }
-            .buttonStyle(DeckProminentButtonStyle(
-                tint: DeckPalette.accent,
-                fullWidth: true
-            ))
-            .disabled(!canSend)
-            .keyboardShortcut(.return, modifiers: .command)
         }
     }
 }
@@ -932,11 +923,12 @@ private struct SessionDeckCard: View {
                         .lineLimit(2)
                         .lineSpacing(1.5)
 
-                    Text("\(session.host.shortLabel) · \(item.workspaceName)")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(DeckPalette.textSecondary)
-                        .lineLimit(1)
-                        .help(item.workspacePath)
+                    if let subtitle = item.subtitle {
+                        Text(subtitle)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(DeckPalette.textSecondary)
+                            .lineLimit(1)
+                    }
 
                     if let blocking = item.blockingSummary {
                         Text(blocking)
@@ -982,7 +974,7 @@ private struct SessionDeckCard: View {
                         }
                         .buttonStyle(.plain)
                         .onHover { openHovered = $0 }
-                        .help("在 \(session.host.displayName) 中打开（\(item.workspacePath)）")
+                        .help("在 \(session.host.shortLabel) 中打开")
                         .transition(.opacity)
                     } else {
                         Color.clear.frame(width: 22, height: 22)
@@ -1031,7 +1023,9 @@ private struct SessionDeckCard: View {
         }
         .buttonStyle(TactilePadStyle())
         .onHover { isHovered = $0 }
-        .accessibilityLabel("\(item.harnessLabel) · \(session.title) · \(item.workspaceName)")
+        .help(item.sessionHelp)
+        .accessibilityLabel([item.harnessLabel, session.title, item.subtitle, signal.compactLabel]
+            .compactMap { $0 }.joined(separator: " · "))
     }
 }
 

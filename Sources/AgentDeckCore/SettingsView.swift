@@ -29,10 +29,10 @@ struct CommandsView: View {
                     .shadow(color: DeckPalette.contactShadow(for: scheme).opacity(0.5), radius: 1.5, x: 0, y: 1)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("快捷预设动作")
+                        Text("快捷命令")
                             .font(.system(size: 16.5, weight: .bold))
                             .foregroundStyle(DeckPalette.textPrimary)
-                        Text("配置 7 个高频预设动作（Host Action，C1–C7），触发后先确认草稿再发送。")
+                        Text("编辑后自动保存。发送到 T3 前，需确认目标和内容。")
                             .font(.system(size: 12))
                             .foregroundStyle(DeckPalette.textSecondary)
                     }
@@ -84,15 +84,14 @@ struct CommandsView: View {
                 Image(systemName: "keyboard")
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(DeckPalette.textSecondary)
-                Text("触发方式")
+                Text("使用快捷命令")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(DeckPalette.textPrimary)
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                guideBullet(icon: "hand.tap", text: "控制台底部预设动作区与菜单栏指令抽屉")
-                guideBullet(icon: "command", text: "可在「设置 → 快捷键与通知」按需录制自定义全局快捷键")
-                guideBullet(icon: "checkmark.shield", text: "所有方式均只准备草稿，需确认后发送")
+                guideBullet(icon: "hand.tap", text: "在控制台或菜单栏选择会话，再点击命令。")
+                guideBullet(icon: "command", text: "在「设置 → 快捷键与通知」绑定快捷键。")
             }
 
             Spacer(minLength: 0)
@@ -181,12 +180,12 @@ private struct HostActionEditorCard: View {
                     HStack(spacing: 4) {
                         Image(systemName: "paperplane")
                             .font(.system(size: 9.5, weight: .semibold))
-                        Text("测试草稿")
+                        Text("预览草稿")
                     }
                 }
                 .buttonStyle(DeckSecondaryButtonStyle(compact: true))
                 .disabled(!canDraft)
-                .help(canDraft ? "使用当前选中的会话生成确认草稿" : "请先在控制台选择一个有效会话")
+                .help(canDraft ? "预览发给当前会话的指令" : "先在控制台选择可发送指令的 T3 会话")
             }
 
             // Title input
@@ -214,13 +213,6 @@ private struct HostActionEditorCard: View {
                 .frame(height: 76)
                 .background(DeckPalette.inputWell, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 1))
-
-            HStack {
-                Spacer()
-                Text("\(draftPrompt.count) 字")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(DeckPalette.textTertiary)
-            }
         }
         .padding(14)
         .background(
@@ -357,53 +349,53 @@ struct SettingsWindowView: View {
         .onChange(of: navigation.focusSearchTrigger) { _, _ in
             searchFocused = true
         }
-        .alert("删除配置档", isPresented: Binding(
+        .alert("删除配置方案", isPresented: Binding(
             get: { pendingDeleteProfile != nil },
             set: { if !$0 { pendingDeleteProfile = nil } }
         ), presenting: pendingDeleteProfile) { profile in
             Button("取消", role: .cancel) { pendingDeleteProfile = nil }
             Button("删除", role: .destructive) {
                 if store.edit(.removeProfile(profile.id)) {
-                    navigation.showNotice("已删除配置档「\(profile.name)」")
+                    navigation.showNotice("已删除配置方案「\(profile.name)」")
                 }
                 pendingDeleteProfile = nil
             }
         } message: { profile in
-            Text("确定要删除配置档「\(profile.name)」吗？此操作无法撤销。")
+            Text("确定要删除配置方案「\(profile.name)」吗？此操作无法撤销。")
         }
-        .alert("清空全部空间锚点", isPresented: $confirmClearAnchors) {
+        .alert("清空快捷入口", isPresented: $confirmClearAnchors) {
             Button("取消", role: .cancel) {}
             Button("全部清空", role: .destructive) {
                 if store.edit(.clearAnchors) {
                     hotkeyCenter.sync()
-                    navigation.showNotice("已清空全部空间锚点（Anchor）")
+                    navigation.showNotice("已清空快捷入口")
                 }
             }
         } message: {
-            Text("将移除所有已配置的工作区与钉住会话空间锚点（Anchor）。")
+            Text("将移除所有工作区和会话的快捷入口，保留原有文件和会话。")
         }
-        .alert("解除全部全局快捷键", isPresented: $confirmClearHotkeys) {
+        .alert("清空全局快捷键", isPresented: $confirmClearHotkeys) {
             Button("取消", role: .cancel) {}
             Button("全部解除", role: .destructive) {
                 if store.edit(.clearAllHotkeys) {
                     hotkeyCenter.sync()
-                    navigation.showNotice("已解除全部全局快捷键绑定")
+                    navigation.showNotice("已清空全局快捷键")
                 }
             }
         } message: {
-            Text("所有已录制的 Attention Queue、速切浮窗、空间锚点与 T3 全局快捷键将被清除。")
+            Text("这会清除所有已录制的快捷键，包括快捷入口和 T3 快捷键。")
         }
-        .alert("清理旧版本授权缓存", isPresented: $confirmResetTCC) {
+        .alert("重置辅助功能授权", isPresented: $confirmResetTCC) {
             Button("取消", role: .cancel) {}
-            Button("清理缓存", role: .destructive) {
+            Button("重置授权", role: .destructive) {
                 permissions.resetStaleTCCEntries()
             }
         } message: {
-            Text("将通过系统 tccutil 重置 AgentDeck 的辅助功能授权记录，随后需重新勾选授权一次。")
+            Text("重置后，需要在系统设置中重新允许 AgentDeck 使用辅助功能。")
         }
     }
 
-    // MARK: - Keyboard Shortcuts (⌘1–⌘6, ⌘F)
+    // MARK: - Keyboard Shortcuts (⌘1–⌘7, ⌘F)
 
     private var keyboardShortcutHooks: some View {
         Group {
@@ -535,8 +527,8 @@ struct SettingsWindowView: View {
 
     private var sidebarNavigationGroups: some View {
         VStack(alignment: .leading, spacing: 14) {
-            sidebarGroup(title: "常规与工作区", panes: [.general, .harnesses, .workspaces, .hardware])
-            sidebarGroup(title: "自动化与系统", panes: [.automation, .profiles, .permissions])
+            sidebarGroup(title: "应用与设备", panes: [.general, .harnesses, .workspaces, .hardware])
+            sidebarGroup(title: "快捷操作与权限", panes: [.automation, .profiles, .permissions])
         }
         .padding(.horizontal, 10)
         .padding(.bottom, 12)
@@ -608,6 +600,7 @@ struct SettingsWindowView: View {
             .contentShape(RoundedRectangle(cornerRadius: 8.5, style: .continuous))
         }
         .buttonStyle(.plain)
+        .help(pane.subtitle)
         .onHover { isHovering in
             hoveredPane = isHovering ? pane : (hoveredPane == pane ? nil : hoveredPane)
         }
@@ -630,13 +623,10 @@ struct SettingsWindowView: View {
                     .foregroundStyle(DeckPalette.textTertiary)
             }
         case .hardware:
-            if store.isAmbientHardwareActive {
+            let status = store.surfaceSnapshot.keyboardLightStatus
+            if status == .waiting || status == .connected {
                 Circle()
-                    .fill(DeckPalette.signalGreen)
-                    .frame(width: 5.5, height: 5.5)
-            } else if store.preferences.nativeAmbient {
-                Circle()
-                    .fill(DeckPalette.signalAmber)
+                    .fill(status == .connected ? DeckPalette.signalGreen : DeckPalette.signalAmber)
                     .frame(width: 5.5, height: 5.5)
             }
         case .profiles:
@@ -791,15 +781,9 @@ struct SettingsWindowView: View {
             .frame(width: 30, height: 30)
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.75))
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(pane.title)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(DeckPalette.textPrimary)
-                Text(pane.subtitle)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(DeckPalette.textSecondary)
-                    .lineLimit(1)
-            }
+            Text(pane.title)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(DeckPalette.textPrimary)
 
             Spacer(minLength: 8)
 
@@ -817,7 +801,7 @@ struct SettingsWindowView: View {
         case .harnesses:
             HStack(spacing: 8) {
                 QuietStatusLabel(
-                    title: store.isMonitorConnected ? "观测服务运行中" : "观测服务待就绪",
+                    title: store.isMonitorConnected ? "监控已连接" : "监控未连接",
                     dotColor: store.isMonitorConnected ? DeckPalette.signalGreen : DeckPalette.signalAmber,
                     textColor: store.isMonitorConnected ? DeckPalette.textSecondary : DeckPalette.signalAmber
                 )
@@ -829,7 +813,7 @@ struct SettingsWindowView: View {
                 Button {
                     Task {
                         await harnessOnboarding.refresh()
-                        navigation.showNotice("已刷新四端 Harness 接入状态")
+                        navigation.showNotice("已更新接入状态")
                     }
                 } label: {
                     HStack(spacing: 4) {
@@ -842,55 +826,28 @@ struct SettingsWindowView: View {
                 .disabled(harnessOnboarding.isBusy)
             }
 
-        case .workspaces:
-            Text("\(store.allProjects.count) 个监控中")
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .foregroundStyle(DeckPalette.textSecondary)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(DeckPalette.surfaceRecessed, in: Capsule())
-                .overlay(Capsule().strokeBorder(DeckPalette.border, lineWidth: 0.75))
-
         case .hardware:
-            let ambientOn = store.preferences.nativeAmbient
-            let keyMatrixOn = store.preferences.lighting.keyMatrixEnabled
-            let anyHardwareEnabled = ambientOn || keyMatrixOn
-            let badgeTitle: String = {
-                if !anyHardwareEnabled { return "灯控未启用" }
-                if store.isAmbientHardwareActive {
-                    if ambientOn && keyMatrixOn { return "光幕 + 97 键已接管" }
-                    return ambientOn ? "光幕已接管" : "仅 97 键已接管"
-                }
-                if ambientOn && keyMatrixOn { return "硬件待连接" }
-                return ambientOn ? "光幕待连接" : "97 键待连接"
-            }()
-            let badgeHelp: String = {
-                if ambientOn && keyMatrixOn { return "MADE90 顶部 201 颗氛围光幕与 97 键矩阵状态灯（0xFF60）" }
-                if keyMatrixOn { return "MADE90 97 键矩阵状态灯（0xFF60；顶部 201 光幕已关闭）" }
-                return "MADE90 顶部 201 颗氛围光幕（0xFF60）"
-            }()
+            let status = store.surfaceSnapshot.keyboardLightStatus
             hardwareBadge(
-                badgeTitle,
-                enabled: anyHardwareEnabled,
-                active: store.isAmbientHardwareActive,
-                help: badgeHelp
+                status.title,
+                enabled: status == .waiting,
+                active: status == .connected,
+                help: store.ambientMessage
             )
 
         case .permissions:
             HStack(spacing: 8) {
-                QuietStatusLabel(
-                    title: missingPermissionCount > 0 ? "待授权 \(missingPermissionCount) 项" : "已就绪 · \(permissions.snapshot.grantedCount)/\(permissions.snapshot.totalCount)",
-                    dotColor: missingPermissionCount > 0 ? DeckPalette.signalAmber : DeckPalette.signalGreen,
-                    textColor: missingPermissionCount > 0 ? DeckPalette.signalAmber : DeckPalette.textSecondary
-                )
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(DeckPalette.surfaceRecessed, in: Capsule())
-                .overlay(Capsule().strokeBorder(DeckPalette.border, lineWidth: 0.75))
+                if missingPermissionCount > 0 {
+                    QuietStatusLabel(
+                        title: "\(missingPermissionCount) 项待授权",
+                        dotColor: DeckPalette.signalAmber,
+                        textColor: DeckPalette.signalAmber
+                    )
+                }
 
                 Button {
                     permissions.refresh()
-                    navigation.showNotice("已重新检测系统权限状态")
+                    navigation.showNotice("已更新权限状态")
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.clockwise")
@@ -936,7 +893,7 @@ struct SettingsWindowView: View {
     private var generalPane: some View {
         VStack(alignment: .leading, spacing: 13) {
             StudioSectionCard(
-                "外观主题",
+                "外观",
                 icon: "paintbrush.fill"
             ) {
                 HStack(spacing: 10) {
@@ -967,20 +924,18 @@ struct SettingsWindowView: View {
             )
 
             StudioSectionCard(
-                "启动行为",
+                "启动",
                 icon: "power.circle.fill"
             ) {
                 VStack(alignment: .leading, spacing: 11) {
                     StudioToggleRow(
-                        title: "启动时打开主控制台",
-                        subtitle: store.preferences.openWindowOnLaunch
-                            ? "关闭窗口后继续驻留于顶部菜单栏"
-                            : "仅静默驻留于顶部菜单栏，点击图标呼出浮窗",
+                        title: "启动时打开控制台",
+                        subtitle: "关闭此选项后，启动时只显示菜单栏图标。",
                         isOn: Binding(
                             get: { store.preferences.openWindowOnLaunch },
                             set: { value in
                                 if store.edit(.openWindowOnLaunch(value)) {
-                                    navigation.showNotice(value ? "已设为启动时打开主控制台" : "已设为静默驻留菜单栏")
+                                    navigation.showNotice(value ? "已设为启动时打开控制台" : "启动时仅显示菜单栏图标")
                                 }
                             }
                         )
@@ -992,7 +947,7 @@ struct SettingsWindowView: View {
                         title: "登录时自动启动",
                         subtitle: loginManager.requiresApproval
                             ? "请在「系统设置 → 通用 → 登录项」中允许 AgentDeck"
-                            : "开机登录后自动在后台启动 AgentDeck",
+                            : nil,
                         isOn: Binding(
                             get: { loginManager.isEnabled },
                             set: { value in loginManager.setEnabled(value) }
@@ -1228,22 +1183,22 @@ struct SettingsWindowView: View {
     private var harnessesPane: some View {
         VStack(alignment: .leading, spacing: 14) {
             StudioSectionCard(
-                "四端 Harness 一体化观测接入",
-                subtitle: "内置 agent-monitor 统一采集 Claude Code、Codex、Antigravity (AGY) 与 Pi 规范六态；写入前支持预览变更并自动备份原文件。",
+                "会话监控",
+                subtitle: "接入后可实时接收状态变化。写入前自动备份原文件。",
                 icon: "point.3.connected.trianglepath.dotted",
                 trailing: {
                     HStack(spacing: 6) {
-                        Button("预览全部接入") {
+                        Button("预览全部") {
                             Task { await harnessOnboarding.previewSetup() }
                         }
                         .buttonStyle(DeckSecondaryButtonStyle(compact: true))
                         .disabled(harnessOnboarding.isBusy)
 
-                        Button("一键接入四端") {
+                        Button("全部接入") {
                             Task {
                                 await harnessOnboarding.applySetup()
                                 if harnessOnboarding.errorMessage == nil {
-                                    navigation.showNotice("已完成四端 Harness 接入配置")
+                                    navigation.showNotice("已更新接入配置")
                                 }
                             }
                         }
@@ -1275,7 +1230,7 @@ struct SettingsWindowView: View {
                                 .foregroundStyle(DeckPalette.signalGreen)
                                 .padding(.top, 1)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("已自动创建配置备份（\(harnessOnboarding.lastBackups.count) 个文件）")
+                                Text("已备份 \(harnessOnboarding.lastBackups.count) 个文件")
                                     .font(.system(size: 11.5, weight: .semibold))
                                     .foregroundStyle(DeckPalette.textPrimary)
                                 Text(backupDir)
@@ -1307,11 +1262,11 @@ struct SettingsWindowView: View {
 
                         if report.harnesses.contains(where: \.hasManagedConfig) {
                             HStack {
-                                Text("如需移除 AgentDeck 受管 Hook / 扩展并保留个人自定义项：")
+                                Text("移除接入时会保留你的自定义配置。")
                                     .font(.system(size: 11))
                                     .foregroundStyle(DeckPalette.textTertiary)
                                 Spacer()
-                                Button("预览全部卸载") {
+                                Button("预览全部移除") {
                                     Task { await harnessOnboarding.previewUninstall() }
                                 }
                                 .buttonStyle(DeckSecondaryButtonStyle(compact: true, destructive: true))
@@ -1322,7 +1277,7 @@ struct SettingsWindowView: View {
                     } else {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
-                            Text("正在检测本机 Claude / Codex / AGY / Pi 接入健康度…")
+                            Text("正在检查接入状态…")
                                 .font(.system(size: 12))
                                 .foregroundStyle(DeckPalette.textSecondary)
                         }
@@ -1349,22 +1304,22 @@ struct SettingsWindowView: View {
         let isAuto = (store.preferences.t3IntegrationEnabled == nil)
 
         return StudioSectionCard(
-            "T3 Code 宿主集成",
-            subtitle: "只读匹配 T3 本地映射表以启用 t3code:// 线程深链跳转与可选 Host Action；绝不用 T3 状态覆盖 agent-monitor 规范六态。",
+            "T3 集成",
+            subtitle: "可在 T3 中打开会话、发送指令和新建会话。",
             icon: "macwindow.badge.plus",
             trailing: {
                 HStack(spacing: 6) {
                     if !isAuto {
-                        Button("恢复自动探测") {
+                        Button("恢复自动检测") {
                             if store.edit(.t3IntegrationEnabled(nil)) {
-                                navigation.showNotice("已恢复 T3 自动探测模式")
+                                navigation.showNotice("已恢复自动检测 T3")
                             }
                         }
                         .buttonStyle(DeckSecondaryButtonStyle(compact: true))
                     }
-                    Button("重新探测") {
+                    Button("重新检测") {
                         store.refreshT3Availability()
-                        navigation.showNotice(store.t3Availability.isAvailable ? "已探测到本机 T3 Code" : "未探测到本机 T3 Code")
+                        navigation.showNotice(store.t3Availability.isAvailable ? "已检测到 T3" : "未检测到 T3")
                     }
                     .buttonStyle(DeckSecondaryButtonStyle(compact: true))
                 }
@@ -1372,15 +1327,15 @@ struct SettingsWindowView: View {
         ) {
             VStack(alignment: .leading, spacing: 11) {
                 StudioToggleRow(
-                    title: "启用 T3 Code 宿主集成",
+                    title: "启用 T3 集成",
                     subtitle: isAuto
-                        ? (detected.isAvailable ? "自动探测已启用：非 T3 原生会话与 T3 会话同屏展示" : "本机未检测到 T3，已自动停用写入口（可手动开启）")
-                        : (store.isT3Enabled ? "已手动开启 T3 宿主跳转与 Host Action" : "已手动关闭 T3 集成，所有写入口自动隐藏"),
+                        ? (detected.isAvailable ? "已检测到 T3，自动开启。" : "未检测到 T3，可手动开启。")
+                        : (store.isT3Enabled ? "已手动开启。" : "已手动关闭，发送和新建会话的入口已隐藏。"),
                     isOn: Binding(
                         get: { store.isT3Enabled },
                         set: { value in
                             if store.edit(.t3IntegrationEnabled(value)) {
-                                navigation.showNotice(value ? "已开启 T3 Code 宿主集成" : "已关闭 T3 Code 宿主集成")
+                                navigation.showNotice(value ? "已开启 T3 集成" : "已关闭 T3 集成")
                             }
                         }
                     )
@@ -1390,17 +1345,17 @@ struct SettingsWindowView: View {
 
                 HStack(spacing: 12) {
                     QuietStatusLabel(
-                        title: detected.hasCLI ? "t3 CLI 就绪" : "未发现 t3 CLI",
+                        title: detected.hasCLI ? "命令行可用" : "未找到命令行工具",
                         dotColor: detected.hasCLI ? DeckPalette.signalGreen : DeckPalette.textTertiary,
                         textColor: DeckPalette.textSecondary
                     )
                     QuietStatusLabel(
-                        title: detected.hasAppBundle ? "T3 应用已安装" : "未发现 T3 应用",
+                        title: detected.hasAppBundle ? "应用已安装" : "未找到应用",
                         dotColor: detected.hasAppBundle ? DeckPalette.signalGreen : DeckPalette.textTertiary,
                         textColor: DeckPalette.textSecondary
                     )
                     QuietStatusLabel(
-                        title: detected.hasUserdata ? "本地映射表可读" : "无本地映射表",
+                        title: detected.hasUserdata ? "会话数据可用" : "未找到会话数据",
                         dotColor: detected.hasUserdata ? DeckPalette.signalGreen : DeckPalette.textTertiary,
                         textColor: DeckPalette.textSecondary
                     )
@@ -1432,23 +1387,17 @@ struct SettingsWindowView: View {
                         Text(item.harness.displayName)
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(DeckPalette.textPrimary)
-                        Text(item.harness.rawValue)
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
-                            .foregroundStyle(DeckPalette.textTertiary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(DeckPalette.surface, in: Capsule())
                         QuietStatusLabel(
                             title: item.status.title,
                             dotColor: color,
                             textColor: item.status == .notInstalled ? DeckPalette.textSecondary : color
                         )
                     }
-                    Text(item.executablePath.map { "CLI：\($0)" } ?? "未在当前 PATH 检测到 CLI（可提前写入接入配置）")
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(DeckPalette.textTertiary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                    if item.executablePath == nil {
+                        Text("未找到命令行工具，可先配置接入。")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(DeckPalette.textSecondary)
+                    }
                 }
 
                 Spacer(minLength: 8)
@@ -1461,7 +1410,7 @@ struct SettingsWindowView: View {
                     .disabled(harnessOnboarding.isBusy)
 
                     if item.status != .installed {
-                        Button(item.status == .outdated ? "更新接入" : "一键接入") {
+                        Button(item.status == .outdated ? "更新" : "接入") {
                             Task {
                                 await harnessOnboarding.applySetup(for: [item.harness])
                                 if harnessOnboarding.errorMessage == nil {
@@ -1474,11 +1423,11 @@ struct SettingsWindowView: View {
                     }
 
                     if item.hasManagedConfig {
-                        Button("卸载") {
+                        Button("移除接入") {
                             Task {
                                 await harnessOnboarding.applyUninstall(for: [item.harness])
                                 if harnessOnboarding.errorMessage == nil {
-                                    navigation.showNotice("已卸载 \(item.harness.displayName) 受管配置")
+                                    navigation.showNotice("已移除 \(item.harness.displayName) 的接入配置")
                                 }
                             }
                         }
@@ -1489,26 +1438,30 @@ struct SettingsWindowView: View {
             }
 
             ForEach(item.files, id: \.path) { file in
-                HStack(spacing: 6) {
-                    Text(file.role)
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(DeckPalette.textSecondary)
-                        .padding(.horizontal, 5.5)
-                        .padding(.vertical, 1.5)
-                        .background(DeckPalette.surface, in: RoundedRectangle(cornerRadius: 4.5, style: .continuous))
-                    Text(file.path)
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(DeckPalette.textTertiary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer()
-                    if let reason = file.reason {
-                        Text(reason)
-                            .font(.system(size: 10))
-                            .foregroundStyle(DeckPalette.signalRed)
-                            .lineLimit(1)
-                    }
+                if let reason = file.reason {
+                    Text("\(URL(fileURLWithPath: file.path).lastPathComponent) · \(reason)")
+                        .font(.system(size: 11))
+                        .foregroundStyle(DeckPalette.signalRed)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+            }
+
+            if item.executablePath != nil || !item.files.isEmpty {
+                DisclosureGroup("配置详情") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if let path = item.executablePath {
+                            Text("命令行工具  \(path)")
+                        }
+                        ForEach(item.files, id: \.path) { file in
+                            Text("\(file.role)  \(file.path)")
+                        }
+                    }
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(DeckPalette.textSecondary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .font(.system(size: 11))
             }
 
             ForEach(item.manualGuidance, id: \.self) { guidance in
@@ -1530,17 +1483,17 @@ struct SettingsWindowView: View {
                 Image(systemName: "doc.text.magnifyingglass")
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(DeckPalette.accent)
-                Text(isUninstall ? "卸载变更预览（尚未写入磁盘）" : "接入变更预览（尚未写入磁盘）")
+                Text(isUninstall ? "预览移除内容" : "预览接入改动")
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(DeckPalette.textPrimary)
                 Spacer()
                 Button("取消") { harnessOnboarding.dismissPreview() }
                     .buttonStyle(DeckSecondaryButtonStyle(compact: true))
-                Button(isUninstall ? "确认卸载" : "确认写入") {
+                Button(isUninstall ? "确认移除" : "确认写入") {
                     Task {
                         await harnessOnboarding.confirmActivePreview()
                         if harnessOnboarding.errorMessage == nil {
-                            navigation.showNotice(isUninstall ? "已按预览卸载受管配置" : "已按预览写入接入配置")
+                            navigation.showNotice(isUninstall ? "已移除接入配置" : "已写入接入配置")
                         }
                     }
                 }
@@ -1549,7 +1502,7 @@ struct SettingsWindowView: View {
             }
 
             if plan.needsBackup {
-                Text("写入前自动备份至：\(plan.backupDir)")
+                Text("备份位置  \(plan.backupDir)")
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(DeckPalette.textSecondary)
                     .textSelection(.enabled)
@@ -1618,19 +1571,14 @@ struct SettingsWindowView: View {
 
         return VStack(alignment: .leading, spacing: 14) {
             StudioSectionCard(
-                "工程目录监控",
-                subtitle: store.isT3Enabled
-                    ? "只读管理本地工作区目录与自动发现的 T3 工程。"
-                    : "只读管理本地监控与空间锚点（Anchor）工作区目录。",
+                "工作区",
                 icon: "folder.badge.gearshape"
             ) {
                 VStack(alignment: .leading, spacing: 11) {
                     if store.isT3Enabled {
                         StudioToggleRow(
-                            title: "自动发现全部 T3 项目",
-                            subtitle: store.preferences.watchAllT3Projects
-                                ? "新建工程自动生效，无需逐个添加"
-                                : "仅监听下方手动添加的项目目录",
+                            title: "自动发现 T3 工作区",
+                            subtitle: "开启后，新建的 T3 工作区也会出现在列表中。",
                             isOn: Binding(
                                 get: { store.preferences.watchAllT3Projects },
                                 set: { value in store.edit(.watchAllT3Projects(value)) }
@@ -1681,13 +1629,13 @@ struct SettingsWindowView: View {
                                     Spacer()
                                     Button {
                                         store.removeProject(project.id)
-                                        navigation.showNotice("已移除监控目录「\(project.name)」")
+                                        navigation.showNotice("已移除工作区「\(project.name)」")
                                     } label: {
                                         Image(systemName: "trash")
                                             .font(.system(size: 11))
                                     }
                                     .buttonStyle(DeckSecondaryButtonStyle(compact: true, destructive: true))
-                                    .help("仅从 AgentDeck 移除")
+                                    .help("从列表移除，保留本地文件")
                                 }
                                 .padding(.horizontal, 11)
                                 .padding(.vertical, 8)
@@ -1703,7 +1651,7 @@ struct SettingsWindowView: View {
                                 Image(systemName: "folder.badge.plus")
                                     .font(.system(size: 12))
                                     .foregroundStyle(DeckPalette.textTertiary)
-                                TextField("输入项目目录路径…", text: $ui.projectPath)
+                                TextField("工作区路径", text: $ui.projectPath)
                                     .textFieldStyle(.plain)
                                     .font(.system(size: 12.5))
                             }
@@ -1715,7 +1663,7 @@ struct SettingsWindowView: View {
                             Button("添加") {
                                 if store.addProject(projectPath) {
                                     projectPath = ""
-                                    navigation.showNotice("已添加项目目录")
+                                    navigation.showNotice("已添加工作区")
                                 }
                             }
                             .buttonStyle(DeckProminentButtonStyle(compact: true))
@@ -1743,7 +1691,7 @@ struct SettingsWindowView: View {
                             HStack(spacing: 5) {
                                 Image(systemName: "plus")
                                     .font(.system(size: 10.5, weight: .semibold))
-                                Text("手动添加额外目录…")
+                                Text("添加本地工作区…")
                                     .font(.system(size: 11.5, weight: .medium))
                             }
                             .foregroundStyle(DeckPalette.textSecondary)
@@ -1771,8 +1719,8 @@ struct SettingsWindowView: View {
 
     private var anchorStudioSection: some View {
         StudioSectionCard(
-            "空间锚点（Anchor）",
-            subtitle: "配置 0…N 个恒定不漂移的工作区或钉住会话捷径：有活跃会话时静默跳至最需关注的一项；空工作区免确认直达公开 CLI 新建界面。",
+            "快捷入口",
+            subtitle: "优先打开待处理会话。没有活跃会话时，打开新建会话界面。",
             icon: "pin.square.fill",
             trailing: {
                 HStack(spacing: 6) {
@@ -1785,7 +1733,7 @@ struct SettingsWindowView: View {
                                         target: .session(sessionId: session.id, titleHint: session.title)
                                     )
                                     if store.edit(.upsertAnchor(anchor)) {
-                                        navigation.showNotice("已钉住会话「\(session.title)」为 Anchor")
+                                        navigation.showNotice("已添加快捷入口「\(session.title)」")
                                     }
                                 } label: {
                                     Text("\(session.harness.shortLabel) · \(session.title)")
@@ -1795,7 +1743,7 @@ struct SettingsWindowView: View {
                             HStack(spacing: 4) {
                                 Image(systemName: "pin.fill")
                                     .font(.system(size: 10))
-                                Text("钉住活跃会话…")
+                                Text("添加会话…")
                             }
                         }
                         .menuStyle(.button)
@@ -1815,7 +1763,8 @@ struct SettingsWindowView: View {
                 // Quick Add Workspace Anchor Bar
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
-                        TextField("锚点名称（留空取目录名）", text: $newAnchorLabel)
+                        TextField("入口名称（选填）", text: $newAnchorLabel)
+                            .help("留空时使用文件夹名")
                             .textFieldStyle(.plain)
                             .font(.system(size: 12))
                             .frame(width: 150)
@@ -1824,7 +1773,7 @@ struct SettingsWindowView: View {
                             .background(DeckPalette.inputWell, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(DeckPalette.borderStrong, lineWidth: 0.9))
 
-                        TextField("工作区目录路径…", text: $newAnchorPath)
+                        TextField("工作区路径", text: $newAnchorPath)
                             .textFieldStyle(.plain)
                             .font(.system(size: 12))
                             .padding(.horizontal, 9)
@@ -1848,7 +1797,7 @@ struct SettingsWindowView: View {
                             }
                             .menuStyle(.button)
                             .buttonStyle(DeckSecondaryButtonStyle(compact: true))
-                            .help("从已知项目选择")
+                            .help("选择已有工作区")
                         }
 
                         Button("浏览…") {
@@ -1867,7 +1816,7 @@ struct SettingsWindowView: View {
                     }
 
                     HStack(spacing: 8) {
-                        Text("空工作区打开方式：")
+                        Text("无会话时使用")
                             .font(.system(size: 11.5))
                             .foregroundStyle(DeckPalette.textSecondary)
 
@@ -1910,13 +1859,13 @@ struct SettingsWindowView: View {
                             if store.edit(.upsertAnchor(anchor)) {
                                 newAnchorLabel = ""
                                 newAnchorPath = ""
-                                navigation.showNotice("已添加工作区 Anchor「\(anchor.label)」")
+                                navigation.showNotice("已添加快捷入口「\(anchor.label)」")
                             }
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: "plus")
                                     .font(.system(size: 10.5, weight: .bold))
-                                Text("添加工作区 Anchor")
+                                Text("添加工作区入口")
                             }
                         }
                         .buttonStyle(DeckProminentButtonStyle(compact: true))
@@ -1928,7 +1877,7 @@ struct SettingsWindowView: View {
                 .overlay(RoundedRectangle(cornerRadius: 10.5, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.8))
 
                 if store.preferences.anchors.isEmpty {
-                    Text("当前尚未配置空间锚点（0 个）。你可以按需添加任意数量的工作区或会话 Anchor，并在右侧直接录制快捷键（支持 F13–F20 单键）及 MADE90 97 键物理指示灯。")
+                    Text("添加入口后，可以为它绑定快捷键和键盘指示灯。")
                         .font(.system(size: 11.5))
                         .foregroundStyle(DeckPalette.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1972,12 +1921,12 @@ struct SettingsWindowView: View {
                             .foregroundStyle(DeckPalette.textPrimary)
 
                         if let primary {
-                            Text("活跃：\(primary.title)（\(primary.state.title)）")
+                            Text("\(primary.title) · \(primary.state.title)")
                                 .font(.system(size: 10.5, weight: .medium))
                                 .foregroundStyle(DeckPalette.textSecondary)
                                 .lineLimit(1)
                         } else {
-                            Text("当前无活跃会话")
+                            Text("暂无活跃会话")
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(DeckPalette.textTertiary)
                         }
@@ -2001,7 +1950,7 @@ struct SettingsWindowView: View {
                                 _ = store.edit(.upsertAnchor(updated))
                             } label: {
                                 HStack {
-                                    Text("空闲打开：\(hostKind.displayName)")
+                                    Text("无会话时用 \(hostKind.displayName)")
                                     if currentHost == hostKind { Image(systemName: "checkmark") }
                                 }
                             }
@@ -2018,7 +1967,7 @@ struct SettingsWindowView: View {
                     .menuStyle(.button)
                     .buttonStyle(.plain)
                     .menuIndicator(.hidden)
-                    .help("目标工作区无活跃会话时的免确认启动宿主")
+                    .help("没有活跃会话时，用此应用打开工作区")
                 }
 
                 Made90PhysicalKeyPicker(
@@ -2044,19 +1993,19 @@ struct SettingsWindowView: View {
                         .font(.system(size: 10.5, weight: .semibold))
                 }
                 .buttonStyle(DeckSecondaryButtonStyle(compact: true))
-                .help("立即测试触发该 Anchor")
+                .help("打开此入口")
 
                 Button {
                     if store.edit(.removeAnchor(anchor.id)) {
                         hotkeyCenter.sync()
-                        navigation.showNotice("已移除 Anchor「\(anchor.label)」")
+                        navigation.showNotice("已移除快捷入口「\(anchor.label)」")
                     }
                 } label: {
                     Image(systemName: "trash")
                         .font(.system(size: 11))
                 }
                 .buttonStyle(DeckSecondaryButtonStyle(compact: true, destructive: true))
-                .help("移除 Anchor")
+                .help("移除快捷入口")
             }
 
             if let issue {
@@ -2078,14 +2027,14 @@ struct SettingsWindowView: View {
     private var hardwarePane: some View {
         VStack(alignment: .leading, spacing: 14) {
             StudioSectionCard(
-                "顶部 201 颗氛围光幕",
-                subtitle: "通过 MelGeek Raw HID（0xFF60）独立驱动顶部光幕；关闭或退出时自动交还原厂灯效。",
+                "MADE90 顶部灯带",
+                subtitle: store.surfaceSnapshot.keyboardLightStatus == .waiting ? store.ambientMessage : nil,
                 icon: "sparkles"
             ) {
                 VStack(alignment: .leading, spacing: 11) {
                     StudioToggleRow(
-                        title: "启用氛围光幕控制",
-                        subtitle: store.ambientMessage,
+                        title: "同步会话灯效",
+                        subtitle: store.preferences.lighting.lightBarSyncHint,
                         isOn: Binding(
                             get: { store.preferences.nativeAmbient },
                             set: { value in store.edit(.nativeAmbient(value)) }
@@ -2104,7 +2053,7 @@ struct SettingsWindowView: View {
                     StudioDivider()
 
                     HStack(spacing: 8) {
-                        Text("灯效配色、优先级与实时预览")
+                        Text("调整颜色、优先级和过渡效果")
                             .font(.system(size: 11.5))
                             .foregroundStyle(DeckPalette.textSecondary)
                         Spacer(minLength: 6)
@@ -2112,7 +2061,7 @@ struct SettingsWindowView: View {
                             openLighting()
                         } label: {
                             HStack(spacing: 4) {
-                                Text("灯光工作室")
+                                Text("打开灯光页")
                                 Image(systemName: "arrow.right")
                                     .font(.system(size: 10, weight: .bold))
                             }
@@ -2169,30 +2118,8 @@ struct SettingsWindowView: View {
     private var automationPane: some View {
         VStack(alignment: .leading, spacing: 14) {
             StudioSectionCard(
-                "实时观测流",
-                icon: "waveform.path.ecg"
-            ) {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("内置 agent-monitor 推送驱动")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(DeckPalette.textPrimary)
-                        Text("通过本机 Unix Socket 实时接收 Hook / 扩展事件并自动守护存量扫描，无需后台轮询间隔配置。")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(DeckPalette.textSecondary)
-                    }
-                    Spacer()
-                    QuietStatusLabel(
-                        title: store.isMonitorConnected ? "已连接" : "重连中",
-                        dotColor: store.isMonitorConnected ? DeckPalette.signalGreen : DeckPalette.signalAmber,
-                        textColor: store.isMonitorConnected ? DeckPalette.signalGreen : DeckPalette.signalAmber
-                    )
-                }
-            }
-
-            StudioSectionCard(
-                "自由录制全局快捷键",
-                subtitle: "默认零预占固定组合键。支持任意修饰组合键（如 ⌥Space）或单键触发；macOS 原生免权限全局热键（Carbon）原生支持 F13–F20 单键（若通过键位重映射将 F21–F24 映射至 <= 0x7E 有效虚拟键码亦兼容），MADE90 普通模式改键推荐优先使用 F13–F20。",
+                "全局快捷键",
+                subtitle: "支持组合键、功能键和数字小键盘。MADE90 改键建议使用 F13–F20。",
                 icon: "command.square.fill",
                 trailing: {
                     if !hotkeyCenter.allConfiguredBindings(includingDisabledT3: true).isEmpty {
@@ -2205,8 +2132,8 @@ struct SettingsWindowView: View {
             ) {
                 VStack(alignment: .leading, spacing: 11) {
                     StudioToggleRow(
-                        title: "启用自定义全局快捷键",
-                        subtitle: store.hotkeyMessage ?? "录制任意快捷键后自动生效；关闭可临时暂停所有全局拦截并保留配置",
+                        title: "启用全局快捷键",
+                        subtitle: store.hotkeyMessage ?? "关闭后保留已录制的快捷键。",
                         isOn: Binding(
                             get: { store.preferences.globalHotkeys },
                             set: { value in
@@ -2220,8 +2147,8 @@ struct SettingsWindowView: View {
                     StudioDivider()
 
                     hotkeyBindingRow(
-                        title: "Attention Queue · 下一待处理",
-                        subtitle: "静默直达最高优待处理会话宿主（不强弹 AgentDeck 主窗口），连续按下在多项待处理间依次流转",
+                        title: "下一条待处理",
+                        subtitle: "按优先级打开会话，重复按下可依次切换。",
                         target: .attentionQueue,
                         extraControl: {
                             Made90PhysicalKeyPicker(
@@ -2235,11 +2162,11 @@ struct SettingsWindowView: View {
                     )
 
                     hotkeyBindingRow(
-                        title: "速切浮窗（Quick Switcher）",
-                        subtitle: "呼出非抢占键盘检索浮窗，回车秒跳任意未绑 Anchor 或活跃会话",
+                        title: "搜索会话",
+                        subtitle: "输入关键词，按回车打开会话。",
                         target: .quickSwitcher,
                         extraControl: {
-                            Button("立即呼出") {
+                            Button("试用") {
                                 openQuickSwitcher()
                             }
                             .buttonStyle(DeckSecondaryButtonStyle(compact: true))
@@ -2247,8 +2174,7 @@ struct SettingsWindowView: View {
                     )
 
                     hotkeyBindingRow(
-                        title: "打开 / 收起主控制台",
-                        subtitle: "按需切换 AgentDeck 主面板窗口",
+                        title: "显示或隐藏控制台",
                         target: .toggleDashboard
                     )
 
@@ -2256,11 +2182,11 @@ struct SettingsWindowView: View {
                         Image(systemName: "pin.square")
                             .font(.system(size: 11.5))
                             .foregroundStyle(DeckPalette.accent)
-                        Text("空间锚点（Anchor）快捷键：当前已配置 \(store.preferences.anchors.count) 个 Anchor。")
+                        Text(store.preferences.anchors.isEmpty ? "工作区和会话快捷入口" : "快捷入口 · \(store.preferences.anchors.count) 个")
                             .font(.system(size: 11.5))
                             .foregroundStyle(DeckPalette.textSecondary)
                         Spacer()
-                        Button("管理空间锚点…") {
+                        Button("管理入口…") {
                             navigation.navigate(to: .workspaces, highlight: "anchors")
                         }
                         .buttonStyle(DeckSecondaryButtonStyle(compact: true))
@@ -2278,16 +2204,15 @@ struct SettingsWindowView: View {
                 t3HotkeysSection
             } else {
                 StudioSectionCard(
-                    "T3 专属全局快切与预设指令",
-                    subtitle: "当前 T3 Code 宿主集成已关闭，T3 ⌘1–9 侧边栏转发与预设 Host Action 热键已自动隐藏并停用。",
+                    "T3 快捷键",
                     icon: "macwindow"
                 ) {
                     HStack {
-                        Text("如需使用 T3 侧边栏 ⌘1–9 全局转发，请先在「Harness 接入」中开启 T3 宿主集成。")
+                        Text("开启 T3 集成后，可为侧边栏会话和命令绑定快捷键。")
                             .font(.system(size: 11.5))
                             .foregroundStyle(DeckPalette.textSecondary)
                         Spacer()
-                        Button("前往开启…") {
+                        Button("设置 T3…") {
                             navigation.navigate(to: .harnesses, highlight: "t3-host-integration")
                         }
                         .buttonStyle(DeckSecondaryButtonStyle(compact: true))
@@ -2300,7 +2225,7 @@ struct SettingsWindowView: View {
                 icon: "bell.badge.fill",
                 trailing: {
                     if store.preferences.notifications && permissions.snapshot.notifications.isGranted {
-                        Button("发送测试") {
+                        Button("测试通知") {
                             permissions.sendTestNotification { feedback in
                                 navigation.showNotice(feedback)
                             }
@@ -2311,8 +2236,8 @@ struct SettingsWindowView: View {
             ) {
                 VStack(alignment: .leading, spacing: 10) {
                     StudioToggleRow(
-                        title: "状态变更时推送通知",
-                        subtitle: "仅在完成、等待审批或失败时提醒，不暴露会话标题",
+                        title: "接收会话通知",
+                        subtitle: "在需要回复、完成或失败时提醒。通知不含会话标题。",
                         isOn: Binding(
                             get: { store.preferences.notifications },
                             set: { value in store.edit(.notifications(value)) }
@@ -2324,7 +2249,7 @@ struct SettingsWindowView: View {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(DeckPalette.signalAmber)
-                            Text("尚未授予通知权限，横幅可能无法弹出。")
+                            Text("请允许 AgentDeck 发送通知。")
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(DeckPalette.textSecondary)
                             Spacer()
@@ -2348,8 +2273,8 @@ struct SettingsWindowView: View {
 
     private var t3HotkeysSection: some View {
         StudioSectionCard(
-            "T3 Code 侧边栏 ⌘1–9 转发与预设 Host Action",
-            subtitle: "将任意全局快捷键映射为「激活 T3 并发送 ⌘1…⌘9」或触发预设 T3 指令（经一次性目标确认后投递）。",
+            "T3 快捷键",
+            subtitle: "按侧边栏位置切换会话，或为命令绑定快捷键。",
             icon: "macwindow.badge.plus"
         ) {
             VStack(alignment: .leading, spacing: 12) {
@@ -2358,7 +2283,7 @@ struct SettingsWindowView: View {
                         Image(systemName: "accessibility")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(DeckPalette.signalAmber)
-                        Text("转发合成 ⌘1–9 按键到 T3 需要 macOS「辅助功能」权限。")
+                        Text("切换 T3 侧边栏会话需要「辅助功能」权限。")
                             .font(.system(size: 11.5))
                             .foregroundStyle(DeckPalette.textPrimary)
                         Spacer()
@@ -2371,7 +2296,7 @@ struct SettingsWindowView: View {
                     .background(DeckPalette.surfaceRecessed, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 }
 
-                Text("侧边栏位置直达（⌘1 – ⌘9）")
+                Text("侧边栏会话（⌘1–9）")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(DeckPalette.textSecondary)
 
@@ -2379,7 +2304,7 @@ struct SettingsWindowView: View {
                     ForEach(1...9, id: \.self) { digit in
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
-                                Text("T3 ⌘\(digit)")
+                                Text("⌘\(digit)")
                                     .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                                     .foregroundStyle(DeckPalette.textPrimary)
                                 Spacer()
@@ -2405,7 +2330,7 @@ struct SettingsWindowView: View {
 
                 StudioDivider()
 
-                Text("预设 T3 Host Action 热键（需确认后发送）")
+                Text("快捷命令（确认后发送）")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(DeckPalette.textSecondary)
 
@@ -2413,9 +2338,9 @@ struct SettingsWindowView: View {
                     ForEach(Array(store.preferences.commands.enumerated()), id: \.element.id) { index, cmd in
                         hotkeyBindingRow(
                             title: "C\(index + 1) · \(cmd.title)",
-                            subtitle: cmd.prompt,
                             target: .t3HostCommand(cmd.id)
                         )
+                        .help(cmd.prompt)
                     }
                 }
             }
@@ -2428,7 +2353,7 @@ struct SettingsWindowView: View {
 
     private func hotkeyBindingRow<Extra: View>(
         title: String,
-        subtitle: String,
+        subtitle: String? = nil,
         target: DeckHotkeyTarget,
         @ViewBuilder extraControl: () -> Extra = { EmptyView() }
     ) -> some View {
@@ -2439,10 +2364,12 @@ struct SettingsWindowView: View {
                     Text(title)
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(DeckPalette.textPrimary)
-                    Text(subtitle)
-                        .font(.system(size: 11))
-                        .foregroundStyle(DeckPalette.textSecondary)
-                        .lineLimit(2)
+                    if let subtitle {
+                        Text(subtitle)
+                            .font(.system(size: 11))
+                            .foregroundStyle(DeckPalette.textSecondary)
+                            .lineLimit(2)
+                    }
                 }
                 Spacer(minLength: 8)
                 extraControl()
@@ -2470,8 +2397,8 @@ struct SettingsWindowView: View {
 
     private var profilesPane: some View {
         StudioSectionCard(
-            "场景配置档",
-            subtitle: "保存当前命令键与光幕方案，可在菜单栏一键切换。",
+            "保存当前设置",
+            subtitle: "方案包含命令、配色和灯效，可从菜单栏切换。",
             icon: "tray.full.fill"
         ) {
             VStack(alignment: .leading, spacing: 12) {
@@ -2480,7 +2407,7 @@ struct SettingsWindowView: View {
                         Image(systemName: "bookmark.fill")
                             .font(.system(size: 11.5))
                             .foregroundStyle(DeckPalette.textTertiary)
-                        TextField("输入新配置档名称（如：夜间专注）", text: $ui.profileName)
+                        TextField("方案名称", text: $ui.profileName)
                             .textFieldStyle(.plain)
                             .font(.system(size: 12.5))
                     }
@@ -2493,7 +2420,7 @@ struct SettingsWindowView: View {
                         let name = profileName.trimmingCharacters(in: .whitespacesAndNewlines)
                         if store.edit(.saveProfile(name)) {
                             profileName = ""
-                            navigation.showNotice("已保存配置档「\(name)」")
+                            navigation.showNotice("已保存配置方案「\(name)」")
                         }
                     }
                     .buttonStyle(DeckProminentButtonStyle(compact: true))
@@ -2505,7 +2432,7 @@ struct SettingsWindowView: View {
                         Image(systemName: "tray")
                             .font(.system(size: 18))
                             .foregroundStyle(DeckPalette.textTertiary)
-                        Text("尚未保存配置档")
+                        Text("暂无已保存的方案")
                             .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(DeckPalette.textSecondary)
                     }
@@ -2530,7 +2457,7 @@ struct SettingsWindowView: View {
                                             .font(.system(size: 13, weight: .semibold))
                                             .foregroundStyle(DeckPalette.textPrimary)
                                         if isCurrentMatch {
-                                            QuietStatusLabel(title: "当前生效", dotColor: DeckPalette.accent, textColor: DeckPalette.textSecondary)
+                                            QuietStatusLabel(title: "使用中", dotColor: DeckPalette.accent, textColor: DeckPalette.textSecondary)
                                         }
                                     }
                                     Text("\(profile.commands.count) 个命令 · 亮度 \(Int((cfg.brightness * 100).rounded()))%")
@@ -2544,7 +2471,7 @@ struct SettingsWindowView: View {
                                     }
                                 }
                                 .buttonStyle(DeckSecondaryButtonStyle(compact: true))
-                                .help("使用当前配置覆写此快照")
+                                .help("用当前设置覆盖这个方案")
 
                                 Button("应用") {
                                     if store.edit(.applyProfile(profile.id)) {
@@ -2602,8 +2529,8 @@ struct SettingsWindowView: View {
 
         return VStack(alignment: .leading, spacing: 14) {
             StudioSectionCard(
-                "系统授权",
-                subtitle: "状态观测与自由录制的全局快捷键（含 F13–F20 单键）无需额外系统权限。",
+                "应用权限",
+                subtitle: "查看会话状态和录制快捷键无需额外授权。",
                 icon: "checkmark.shield.fill"
             ) {
                 VStack(alignment: .leading, spacing: 8) {
@@ -2651,10 +2578,10 @@ struct SettingsWindowView: View {
                             .foregroundStyle(permissions.signingStatus.isStable ? DeckPalette.textSecondary : DeckPalette.signalAmber)
                             .frame(width: 20, height: 20)
                         VStack(alignment: .leading, spacing: 1.5) {
-                            Text("签名状态与授权排障")
+                            Text("授权问题排查")
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(DeckPalette.textPrimary)
-                            Text(permissions.signingStatus.isStable ? "已使用稳定签名" : "临时签名 · 重编译后可能需要清理旧授权")
+                            Text(permissions.signingStatus.isStable ? "应用已签名" : "临时签名，重新构建后可能需要再次授权")
                                 .font(.system(size: 11))
                                 .foregroundStyle(DeckPalette.textSecondary)
                         }
@@ -2676,11 +2603,11 @@ struct SettingsWindowView: View {
                             HStack(spacing: 5) {
                                 Image(systemName: "eraser")
                                     .font(.system(size: 11, weight: .medium))
-                                Text("清理旧授权缓存")
+                                Text("重置辅助功能授权")
                             }
                         }
                         .buttonStyle(DeckSecondaryButtonStyle(compact: true))
-                        .help("运行 tccutil 清除旧签名残留权限记录")
+                        .help("重置后需重新授权")
 
                         Button {
                             permissions.revealAppInFinder()
@@ -2688,7 +2615,7 @@ struct SettingsWindowView: View {
                             HStack(spacing: 5) {
                                 Image(systemName: "folder")
                                     .font(.system(size: 11, weight: .medium))
-                                Text("在访达中定位")
+                                Text("在访达中显示")
                             }
                         }
                         .buttonStyle(DeckSecondaryButtonStyle(compact: true))
@@ -2702,11 +2629,11 @@ struct SettingsWindowView: View {
                             HStack(spacing: 5) {
                                 Image(systemName: "arrow.triangle.2.circlepath")
                                     .font(.system(size: 11, weight: .semibold))
-                                Text("安全重启")
+                                Text("重启应用")
                             }
                         }
                         .buttonStyle(DeckSecondaryButtonStyle(compact: true))
-                        .help("释放 MADE90 连接并重启应用以生效新权限")
+                        .help("断开 MADE90 后重启 AgentDeck")
                     }
                 }
             }
@@ -2867,7 +2794,7 @@ struct ShortcutRecorderButton: View {
                             Circle()
                                 .fill(DeckPalette.signalRed)
                                 .frame(width: 6, height: 6)
-                            Text("按下按键… (Esc 取消)")
+                            Text("按键录制中…")
                                 .font(.system(size: compact ? 10.5 : 11, weight: .semibold))
                                 .foregroundStyle(DeckPalette.accent)
                         } else if let shortcut = currentShortcut {
@@ -2878,7 +2805,7 @@ struct ShortcutRecorderButton: View {
                             Image(systemName: "record.circle")
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(DeckPalette.textTertiary)
-                            Text("录制快捷键")
+                            Text("录制")
                                 .font(.system(size: compact ? 10.5 : 11, weight: .medium))
                                 .foregroundStyle(DeckPalette.textSecondary)
                         }
@@ -2898,7 +2825,9 @@ struct ShortcutRecorderButton: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .help("点击后按下任意修饰组合键或 F13–F20 单键（重映射至 <= 0x7E 的 F21–F24 亦支持）；按 Delete 清除，按 Esc 取消")
+                .help("按下快捷键进行录制，Delete 清除，Esc 取消。")
+                .accessibilityLabel("录制「\(hotkeyCenter.title(for: target))」快捷键")
+                .accessibilityValue(currentShortcut?.displayString ?? "未绑定")
 
                 if currentShortcut != nil && !isRecording {
                     Button {
@@ -3000,14 +2929,14 @@ struct Made90PhysicalKeyPicker: View {
     private var labelText: String {
         switch mode {
         case .explicit(let key):
-            return "灯位：\(key.legend)"
+            return "指示键 \(key.legend)"
         case .disabled:
-            return "不点亮按键"
+            return "不点亮"
         case .automatic:
             if let inferredKey {
-                return "自动：\(inferredKey.legend)"
+                return "自动 \(inferredKey.legend)"
             }
-            return "97 键灯位"
+            return "指示键"
         }
     }
 
@@ -3017,7 +2946,7 @@ struct Made90PhysicalKeyPicker: View {
                 onSelectMode(.automatic)
             } label: {
                 HStack {
-                    Text(inferredKey.map { "自动跟随单键（\($0.legend)）" } ?? "自动（组合键 / F13–F20 默认不点亮）")
+                    Text(inferredKey.map { "自动跟随单键（\($0.legend)）" } ?? "自动（无对应按键时不点亮）")
                     if mode == .automatic { Image(systemName: "checkmark") }
                 }
             }
@@ -3026,38 +2955,38 @@ struct Made90PhysicalKeyPicker: View {
                 onSelectMode(.disabled)
             } label: {
                 HStack {
-                    Text("不点亮按键")
+                    Text("不点亮")
                     if mode == .disabled { Image(systemName: "checkmark") }
                 }
             }
 
             Divider()
 
-            Menu("数字小键盘（Numpad）") {
+            Menu("数字小键盘") {
                 ForEach(Made90Key.numpadDigits + Made90Key.numpadOperators, id: \.self) { key in
                     keyMenuItem(key)
                 }
             }
 
-            Menu("顶部功能键（F1–F12）") {
+            Menu("功能键（F1–F12）") {
                 ForEach(Made90Key.functionRowKeys, id: \.self) { key in
                     keyMenuItem(key)
                 }
             }
 
-            Menu("主区数字排（1–0）") {
+            Menu("数字键（1–0）") {
                 ForEach(Made90Key.numberRowDigits, id: \.self) { key in
                     keyMenuItem(key)
                 }
             }
 
-            Menu("导航与方向键区") {
+            Menu("导航键和方向键") {
                 ForEach(Made90Key.navigationColumn + Made90Key.arrowCluster, id: \.self) { key in
                     keyMenuItem(key)
                 }
             }
 
-            Menu("全部 97 键（按灯珠序号）") {
+            Menu("全部按键") {
                 ForEach(Array(Made90Key.allCases), id: \.self) { key in
                     keyMenuItem(key)
                 }
@@ -3086,7 +3015,7 @@ struct Made90PhysicalKeyPicker: View {
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help("MADE90 97 键状态灯物理指示位置：支持「自动」（仅裸单键跟随）、「不点亮按键」或手动指定任意物理键（适配 HIVE F13–F20 改键）")
+        .help("选择 MADE90 上显示状态的按键。组合键和 F13–F20 需手动指定。")
     }
 
     private func keyMenuItem(_ key: Made90Key) -> some View {

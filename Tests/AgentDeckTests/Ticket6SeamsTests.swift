@@ -122,7 +122,7 @@ final class Ticket6SeamsTests: XCTestCase {
         if case .rejected(let conflict) = dupOutcome,
            case .inAppDuplicate(let target, let title) = conflict {
             XCTAssertEqual(target, .attentionQueue)
-            XCTAssertTrue(title.contains("下一待处理"))
+            XCTAssertTrue(title.contains("下一条待处理"))
         } else {
             XCTFail("Expected Layer 1 in-app duplicate conflict, got \(dupOutcome)")
         }
@@ -154,7 +154,7 @@ final class Ticket6SeamsTests: XCTestCase {
         }
         XCTAssertEqual(hotkeyCenter.issuesByTarget[.quickSwitcher], .carbonRegistrationFailed(
             status: Int32(eventHotKeyExistsErr),
-            message: "注册失败：快捷键 F14 已被其他运行中的应用独占（-9878）。"
+            message: "其他应用正在使用 F14，请换一个快捷键（-9878）。"
         ))
 
         // Valid binding for Quick Switcher (Opt+Space) clears prior issue and persists
@@ -566,7 +566,7 @@ final class Ticket6SeamsTests: XCTestCase {
         XCTAssertEqual(switcher.selectedItem?.id, "agy:status-only")
         let submitStatusOnly = await switcher.submitSelection()
         if case .statusOnlyHint(let hint) = submitStatusOnly {
-            XCTAssertTrue(hint.contains("暂不支持公开 CLI"))
+            XCTAssertTrue(hint.contains("请在原应用中打开会话"))
         } else {
             XCTFail("Expected .statusOnlyHint for iTerm2 session, got \(submitStatusOnly)")
         }

@@ -513,7 +513,7 @@ final class Ticket5SeamsTests: XCTestCase {
             t3Enabled: true
         )
         XCTAssertFalse(statusOnlyOutcome.didJump)
-        XCTAssertEqual(statusOnlyOutcome, .statusOnly(hostName: "iTerm2", message: "当前终端暂不支持公开 CLI 切页，仅提供实时状态展示"))
+        XCTAssertEqual(statusOnlyOutcome, .statusOnly(hostName: "iTerm2", message: "仅可查看状态，请在原应用中打开会话。"))
         XCTAssertTrue(backend.cliCalls.isEmpty)
         XCTAssertTrue(backend.openedURLs.isEmpty)
         XCTAssertTrue(backend.activatedBundles.isEmpty)

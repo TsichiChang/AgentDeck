@@ -40,7 +40,7 @@ public final class Made90LightingAdapter: DisplaySurface {
     private var lighting: Made90SurfaceLighting?
     private var lastFrame: Made90SurfaceLighting.Frame?
     private var lastLiveMirrorAt: ContinuousClock.Instant?
-    private var statusMessage = "顶部氛围灯接入未启用。"
+    private var statusMessage = "灯带同步已关闭。"
 
     private struct SurfaceCallbacks {
         var statusSink: ((String) -> Void)?
@@ -199,7 +199,7 @@ public final class Made90LightingAdapter: DisplaySurface {
             boundStore = nil
             activeCallbacks = SurfaceCallbacks()
         }
-        statusMessage = "顶部氛围灯接入未启用。"
+        statusMessage = "灯带同步已关闭。"
         callbacks.statusSink?(statusMessage)
         callbacks.liveSink?(.inactive)
     }
@@ -222,8 +222,8 @@ public final class Made90LightingAdapter: DisplaySurface {
 
     private func refreshStatusAndLiveMirror(from snap: Made90LightingController.Snapshot, forceLive: Bool) {
         if lighting == .off || lighting == .invalidColor {
-            let reason = lighting == .off ? "氛围灯跟随已关闭" : "颜色格式无效"
-            let state = snap.active ? "正在交还键盘原生灯效" : "使用键盘原生灯效"
+            let reason = lighting == .off ? "灯效已关闭" : "颜色格式无效"
+            let state = snap.active ? "正在恢复原厂灯效" : "使用原厂灯效"
             publishStatus("\(reason)，\(state)。")
             publishLive(
                 AmbientLiveSnapshot(rgb: nil, label: lastFrame?.label ?? reason, hardwareActive: snap.active),
@@ -249,7 +249,7 @@ public final class Made90LightingAdapter: DisplaySurface {
 
         if snap.connected {
             let targetText = Self.localizedTargetLabel(snap.target) ?? "有线 USB"
-            let modeText = lastFrame?.label ?? "交还原生灯效"
+            let modeText = lastFrame?.label ?? "原厂灯效"
             publishStatus("顶部氛围灯（\(targetText) · \(modeText)）。")
             publishLive(
                 AmbientLiveSnapshot(rgb: nil, label: modeText, hardwareActive: false),
@@ -259,14 +259,14 @@ public final class Made90LightingAdapter: DisplaySurface {
         }
 
         if snap.candidateCount > 1 {
-            publishStatus("检测到多个 MADE90 氛围灯接口；请只连接一把键盘。")
+            publishStatus("检测到多台 MADE90，请只连接一台。")
         } else if snap.writeFailures > 0 {
-            publishStatus("顶部氛围灯发送失败，等待重试。")
+            publishStatus("键盘灯同步失败，正在重试。")
         } else {
-            publishStatus("等待 MADE90 顶部氛围灯接口（0xFF60，需有线或 2.4G）。")
+            publishStatus("请用 USB 或 2.4 GHz 接收器连接 MADE90。")
         }
         publishLive(
-            AmbientLiveSnapshot(rgb: nil, label: "等待 MADE90 接入", hardwareActive: false),
+            AmbientLiveSnapshot(rgb: nil, label: "等待连接 MADE90", hardwareActive: false),
             force: true
         )
     }

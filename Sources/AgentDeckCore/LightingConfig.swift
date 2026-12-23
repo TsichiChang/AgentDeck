@@ -33,10 +33,10 @@ public enum AmbientStateKey: String, Codable, CaseIterable, Identifiable, Sendab
     public var title: String {
         switch self {
         case .error: "异常"
-        case .waitingInput: "等待输入 / 审批"
+        case .waitingInput: "等待输入或审批"
         case .working: "工作中"
-        case .finished: "回合完成（待验收）"
-        case .idle: "空闲 / 无活跃会话"
+        case .finished: "待验收"
+        case .idle: "空闲"
         }
     }
 
@@ -73,12 +73,12 @@ public enum AmbientMotionStyle: String, Codable, CaseIterable, Identifiable, Sen
 
     public var title: String {
         switch self {
-        case .breath: "全条呼吸"
-        case .pingPong: "左右往返呼吸"
-        case .flowRight: "左→右流光"
+        case .breath: "呼吸"
+        case .pingPong: "左右往返"
+        case .flowRight: "向右流动"
         case .steady: "常亮"
-        case .flash: "闪烁 N 次"
-        case .releaseNative: "交还原生灯效"
+        case .flash: "闪烁"
+        case .releaseNative: "原厂灯效"
         }
     }
 
@@ -108,10 +108,10 @@ public enum TransitionCurve: String, Codable, CaseIterable, Identifiable, Sendab
 
     public var title: String {
         switch self {
-        case .none: "无过渡（立即切）"
-        case .linear: "线性渐变"
-        case .smoothstep: "三次缓动"
-        case .smootherstep: "超柔五次缓动"
+        case .none: "无过渡"
+        case .linear: "匀速"
+        case .smoothstep: "平滑"
+        case .smootherstep: "更平滑"
         }
     }
 
@@ -200,6 +200,26 @@ public struct AmbientLightingConfig: Codable, Equatable, Sendable {
     public var syncKeyColors: Bool = true
     public var keyMatrixEnabled: Bool = false
     public var keyMatrixBackgroundColor: String = Self.defaultKeyMatrixBackgroundColor
+
+    var inactiveLightBarLabel: String { keyMatrixEnabled ? "灯带熄灭" : "原厂灯效" }
+
+    var lightBarSyncHint: String {
+        keyMatrixEnabled
+            ? "按键背光开启时，关闭同步会让灯带熄灭。退出应用可恢复原厂灯效。"
+            : "关闭同步或退出应用后，灯带恢复原厂灯效。"
+    }
+
+    // A light bar preset leaves the separate key backlight settings untouched.
+    func applyingPreset(_ preset: Self) -> Self {
+        var result = preset
+        result.keyMatrixEnabled = keyMatrixEnabled
+        result.keyMatrixBackgroundColor = keyMatrixBackgroundColor
+        return result
+    }
+
+    func matchesPreset(_ preset: Self) -> Bool {
+        self == applyingPreset(preset)
+    }
 
     public var resolvedKeyMatrixBackgroundColor: Made90Color {
         DeckColorHex.made90Color(
@@ -383,7 +403,7 @@ public struct AmbientLiveSnapshot: Equatable, Sendable {
         self.hardwareActive = hardwareActive
     }
 
-    public static let inactive = AmbientLiveSnapshot(rgb: nil, label: "顶部氛围灯未启用", hardwareActive: false)
+    public static let inactive = AmbientLiveSnapshot(rgb: nil, label: "灯带同步已关闭", hardwareActive: false)
 }
 
 @MainActor public final class AmbientLiveState: ObservableObject {

@@ -125,7 +125,7 @@ public struct T3ThreadIdentity: Codable, Equatable, Hashable, Sendable {
 
 /// Concrete Host routing & capability descriptor attached to a `DeckSession`, orthogonal to `DeckHarness`.
 public enum DeckHost: Codable, Equatable, Hashable, Sendable {
-    public static let statusOnlyHint = "当前终端暂不支持公开 CLI 切页，仅提供实时状态展示"
+    public static let statusOnlyHint = "仅可查看状态，请在原应用中打开会话。"
 
     case t3(T3ThreadIdentity)
     case codexDesktop(nativeSessionId: String, workspacePath: String?)

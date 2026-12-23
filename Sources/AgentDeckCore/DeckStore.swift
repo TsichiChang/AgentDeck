@@ -48,7 +48,7 @@ public final class DeckStore: ObservableObject {
     @Published public private(set) var lastRefresh: Date?
     @Published public var message: String?
     @Published public var hotkeyMessage: String?
-    @Published public var ambientMessage = "顶部氛围灯接入未启用。"
+    @Published public var ambientMessage = "灯带同步已关闭。"
     public let ambientLive = AmbientLiveState()
 
     private let monitor: any AgentMonitorStreaming
@@ -738,7 +738,7 @@ public final class DeckStore: ObservableObject {
             return await openNewSessionInHost(workspacePath: path, preferredHost: preferredHost)
         case .session(let sessionId, let titleHint):
             let display = titleHint?.nonEmptyTrimmed ?? sessionId
-            message = "Anchor「\(anchor.label)」指向的会话（\(display)）当前不在线。"
+            message = "快捷入口「\(anchor.label)」对应的会话「\(display)」已离线。"
             return nil
         }
     }
@@ -781,7 +781,7 @@ public final class DeckStore: ObservableObject {
                 ?? sessions.first(where: { canSendHostAction(to: $0) })
         }
         guard let targetSession else {
-            message = "当前没有可接收 T3 预设动作的活跃 T3 会话。"
+            message = "没有可接收命令的 T3 会话。"
             return false
         }
         if selectedID != targetSession.id {

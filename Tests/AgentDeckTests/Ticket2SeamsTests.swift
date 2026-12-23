@@ -300,7 +300,7 @@ final class Ticket2SeamsTests: XCTestCase {
         )
         XCTAssertEqual(StatusBarIconSurface.tone(for: activeSig), .waiting)
         XCTAssertEqual(StatusBarIconSurface.badgeTitle(for: activeSig), " 2")
-        XCTAssertTrue(StatusBarIconSurface.tooltip(for: activeSig).contains("MADE90 光幕已接管"))
+        XCTAssertTrue(StatusBarIconSurface.tooltip(for: activeSig).contains("MADE90 键盘灯已连接"))
 
         let inactiveSig = MenuBarStatusSignature(
             running: 0,

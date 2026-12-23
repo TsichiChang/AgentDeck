@@ -102,9 +102,9 @@ public enum MenuBarDisplayStyle: String, Codable, CaseIterable, Identifiable, Se
 
     public var subtitle: String {
         switch self {
-        case .smartCount: "状态光点与活跃数量"
-        case .statusDot: "仅显示状态光点"
-        case .iconOnly: "纯单色图标，最省空间"
+        case .smartCount: "显示状态和数量"
+        case .statusDot: "隐藏数量"
+        case .iconOnly: "不显示状态或数量"
         }
     }
 }
@@ -293,7 +293,7 @@ public struct PreferenceStore {
             return LoadedPreferences(value: Self.normalize(try JSONDecoder().decode(DeckPreferences.self, from: data)))
         } catch {
             let missing = Self.isMissing(error)
-            return LoadedPreferences(value: Self.normalize(.initial(project: defaultProject)), warning: missing ? nil : "配置无法读取；已使用默认值。请先备份或修复原文件，再修改配置。")
+            return LoadedPreferences(value: Self.normalize(.initial(project: defaultProject)), warning: missing ? nil : "配置读取失败，已使用默认值。修改前请先备份或修复原文件。")
         }
     }
     public func apply(_ edit: PreferenceEdit, to current: DeckPreferences) throws -> DeckPreferences {
@@ -302,8 +302,8 @@ public struct PreferenceStore {
         case .addProject(let path):
             let normalized = Self.normalizedPath(path)
             var directory: ObjCBool = false
-            guard !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, FileManager.default.fileExists(atPath: normalized, isDirectory: &directory), directory.boolValue else { throw Rejection(message: "请选择存在的项目目录。") }
-            guard !next.projects.contains(where: { $0.path == normalized }) else { throw Rejection(message: "这个项目已经添加。") }
+            guard !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, FileManager.default.fileExists(atPath: normalized, isDirectory: &directory), directory.boolValue else { throw Rejection(message: "请选择现有的工作区文件夹。") }
+            guard !next.projects.contains(where: { $0.path == normalized }) else { throw Rejection(message: "已添加此工作区。") }
             next.projects.append(DeckProject(path: normalized))
         case .removeProject(let id):
             next.projects.removeAll { $0.id == id }
@@ -331,11 +331,11 @@ public struct PreferenceStore {
                 next.hotkeyBindings.toggleDashboard = shortcut
             case .anchor(let id):
                 guard let idx = next.anchors.firstIndex(where: { $0.id == id }) else {
-                    throw Rejection(message: "目标 Anchor 不存在。")
+                    throw Rejection(message: "快捷入口已移除。")
                 }
                 next.anchors[idx].shortcut = shortcut
             case .t3Sidebar(digit: let digit):
-                guard (1...9).contains(digit) else { throw Rejection(message: "T3 侧边栏快切编号需在 1–9 之间。") }
+                guard (1...9).contains(digit) else { throw Rejection(message: "请选择 T3 侧边栏第 1 到 9 项。") }
                 if let shortcut {
                     next.hotkeyBindings.t3Sidebar[digit] = shortcut
                 } else {
@@ -343,7 +343,7 @@ public struct PreferenceStore {
                 }
             case .t3HostCommand(let id):
                 guard next.commands.contains(where: { $0.id == id }) else {
-                    throw Rejection(message: "目标 T3 预设动作不存在。")
+                    throw Rejection(message: "这条 T3 命令已移除。")
                 }
                 if let shortcut {
                     next.hotkeyBindings.t3Commands[id] = shortcut
@@ -358,7 +358,7 @@ public struct PreferenceStore {
             if case .workspace(let rawPath, let preferredHost) = anchor.target {
                 let clean = Self.normalizedPath(rawPath)
                 guard !rawPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                    throw Rejection(message: "Anchor 工作区路径不能为空。")
+                    throw Rejection(message: "请输入工作区路径。")
                 }
                 normalizedAnchor.target = .workspace(path: clean, preferredHost: preferredHost)
             }
@@ -386,33 +386,30 @@ public struct PreferenceStore {
         case .openWindowOnLaunch(let value): next.openWindowOnLaunch = value
         case .ambientEnabled(let value): next.ambientEnabled = value
         case .color(let state, let raw):
-            guard let color = Self.validColor(raw) else { throw Rejection(message: "颜色必须为六位 RGB HEX。") }; next.colors[state.rawValue] = color
+            guard let color = Self.validColor(raw) else { throw Rejection(message: "请输入六位十六进制色值。") }; next.colors[state.rawValue] = color
         case .resetColors: next.colors.removeAll()
         case .keyMatrixEnabled(let value):
             next.lighting.keyMatrixEnabled = value
         case .keyMatrixBackgroundColor(let raw):
-            guard let color = Self.validColor(raw) else { throw Rejection(message: "底色必须为六位 RGB HEX。") }
+            guard let color = Self.validColor(raw) else { throw Rejection(message: "底色需要六位十六进制色值。") }
             next.lighting.keyMatrixBackgroundColor = color
         case .updateLighting(let config): next.lighting = config.normalized()
         case .applyLightingPreset(let config):
             next.ambientEnabled = true
-            var merged = config.normalized()
-            merged.keyMatrixEnabled = next.lighting.keyMatrixEnabled
-            merged.keyMatrixBackgroundColor = next.lighting.keyMatrixBackgroundColor
-            next.lighting = merged
+            next.lighting = next.lighting.applyingPreset(config.normalized())
         case .resetLighting: next.lighting = .standard
         case .saveProfile(let raw):
             let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty else { throw Rejection(message: "请输入配置档名称。") }
+            guard !name.isEmpty else { throw Rejection(message: "请输入配置方案名称。") }
             next.profiles.append(DeckProfile(name: name, commands: Self.freshCommands(next.commands), colors: next.colors, ambientEnabled: next.ambientEnabled, lighting: next.lighting.normalized()))
         case .updateProfile(let id):
-            guard let i = next.profiles.firstIndex(where: { $0.id == id }) else { throw Rejection(message: "该配置档不存在。") }
+            guard let i = next.profiles.firstIndex(where: { $0.id == id }) else { throw Rejection(message: "该配置方案不存在。") }
             next.profiles[i].commands = Self.freshCommands(next.commands)
             next.profiles[i].colors = next.colors
             next.profiles[i].ambientEnabled = next.ambientEnabled
             next.profiles[i].lighting = next.lighting.normalized()
         case .applyProfile(let id):
-            guard let profile = next.profiles.first(where: { $0.id == id }) else { throw Rejection(message: "该配置档不存在。") }
+            guard let profile = next.profiles.first(where: { $0.id == id }) else { throw Rejection(message: "该配置方案不存在。") }
             next.commands = Self.freshCommands(profile.commands); next.colors = profile.colors; next.ambientEnabled = profile.ambientEnabled
             if let savedLighting = profile.lighting { next.lighting = savedLighting.normalized() }
         case .removeProfile(let id): next.profiles.removeAll { $0.id == id }

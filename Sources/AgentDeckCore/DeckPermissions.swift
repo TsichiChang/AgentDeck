@@ -27,9 +27,9 @@ public enum DeckPermissionKind: String, CaseIterable, Identifiable, Sendable {
     public var scopeSummary: String {
         switch self {
         case .accessibility:
-            "启用 T3 集成且绑定了 T3 ⌘1–9 侧边栏全局快切时需要。"
+            "仅在用快捷键切换 T3 侧边栏会话时需要。"
         case .notifications:
-            "任务完成、等待审批或失败时推送隐私安全通知横幅。"
+            "会话完成、需要回复或失败时提醒你。"
         }
     }
 
@@ -136,7 +136,7 @@ public struct DeckPermissionRequirement: Equatable, Sendable {
                 kind: .accessibility,
                 status: snapshot.accessibility,
                 neededByCurrentConfig: needsSyntheticT3Shortcut,
-                reasonBadge: needsSyntheticT3Shortcut ? "T3 ⌘1–9 快切需要" : "按需可选"
+                reasonBadge: needsSyntheticT3Shortcut ? "T3 快捷键需要" : "可选"
             ),
             DeckPermissionRequirement(
                 kind: .notifications,
@@ -234,7 +234,7 @@ enum DeckSigningStatus: Equatable, Sendable {
                 let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
                 _ = AXIsProcessTrustedWithOptions(options)
                 openSystemSettings(for: .accessibility)
-                statusNote = "已在「辅助功能」注册 AgentDeck；勾选后切回应用将自动生效，无需重启。"
+                statusNote = "在「辅助功能」中允许 AgentDeck，切回应用即可生效。"
             } else {
                 openSystemSettings(for: .accessibility)
             }
@@ -256,7 +256,7 @@ enum DeckSigningStatus: Equatable, Sendable {
                         } else if let error {
                             self.statusNote = "通知授权未完成：\(error.localizedDescription)"
                         } else {
-                            self.statusNote = "通知权限未开启，可点击「打开系统设置」重新启用。"
+                            self.statusNote = "请在系统设置中允许 AgentDeck 发送通知。"
                         }
                     }
                 }
@@ -278,7 +278,7 @@ enum DeckSigningStatus: Equatable, Sendable {
         }
         let content = UNMutableNotificationContent()
         content.title = "AgentDeck · 通知测试"
-        content.body = "这是一条隐私安全测试横幅，不包含任何项目或会话名称。"
+        content.body = "你可以收到会话提醒了。"
         content.sound = .default
         let req = UNNotificationRequest(identifier: "agentdeck-test-\(UUID().uuidString)", content: content, trigger: nil)
         UNUserNotificationCenter.current().add(req) { error in
@@ -286,7 +286,7 @@ enum DeckSigningStatus: Equatable, Sendable {
                 if let error {
                     completion("测试通知发送失败：\(error.localizedDescription)")
                 } else {
-                    completion("已发送测试通知；若未弹出请检查系统专注模式设置。")
+                    completion("已发送测试通知。若未收到，请检查专注模式。")
                 }
             }
         }
@@ -322,7 +322,7 @@ enum DeckSigningStatus: Equatable, Sendable {
                 guard let self else { return }
                 self.refresh()
                 if failedServices.isEmpty {
-                    self.statusNote = "已清除旧版本残留的「辅助功能」授权缓存。请重新点击上方「立即授权」勾选一次即可生效。"
+                    self.statusNote = "已重置授权。请点击「立即授权」，重新允许 AgentDeck 使用辅助功能。"
                 } else {
                     self.statusNote = "部分旧授权未能自动清理（\(failedServices.joined(separator: ", "))），请在系统设置中选中旧的 AgentDeck 点「-」删除后再重新添加。"
                 }

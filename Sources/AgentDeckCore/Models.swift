@@ -1,12 +1,15 @@
 import Foundation
 
 public struct DeckProject: Codable, Identifiable, Hashable, Sendable {
+    static let unspecifiedPath = "未指定工作区"
     public var id: UUID = UUID()
     public var path: String
     public var name: String {
         let last = URL(fileURLWithPath: path).lastPathComponent
         return last.isEmpty ? path : last
     }
+
+    var workspaceName: String? { path == Self.unspecifiedPath ? nil : name }
 
     public init(id: UUID = UUID(), path: String) {
         self.id = id
@@ -28,7 +31,7 @@ struct DeckProjectIndex {
 
     func resolve(_ workspacePath: String?) -> DeckProject {
         guard let raw = workspacePath?.nonEmptyTrimmed else {
-            let fallbackPath = "未指定工作区"
+            let fallbackPath = DeckProject.unspecifiedPath
             return DeckProject(
                 id: T3HostActionService.stableProjectID(rawID: "unspecified-workspace", normalizedPath: fallbackPath),
                 path: fallbackPath
@@ -65,7 +68,7 @@ public enum DeckState: String, Codable, CaseIterable, Identifiable, Hashable, Se
         case .waitingInput: "等待输入"
         case .finished: "已完成"
         case .error: "异常"
-        case .stale: "信号丢失"
+        case .stale: "状态未知"
         }
     }
 
@@ -247,7 +250,7 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
         self.state = state
         self.lifecycle = lifecycle
         self.reason = reason
-        self.title = title?.nonEmptyTrimmed ?? "\(harness.displayName) · \(resolvedProject.name)"
+        self.title = Self.resolveTitle(host: host, title: title, project: resolvedProject)
         self.summary = summary
         self.cwd = cwd?.nonEmptyTrimmed
         self.workspaceRoot = workspaceRoot?.nonEmptyTrimmed
@@ -326,7 +329,6 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
         let title = rootInstance?.metadata.title?.nonEmptyTrimmed
             ?? aggregate.instances.lazy.compactMap { $0.metadata.title?.nonEmptyTrimmed }.first
             ?? rootInstance?.activitySummary?.nonEmptyTrimmed
-            ?? "\(aggregate.harness.displayName) · \(project.name)"
 
         let model = rootInstance?.metadata.model?.nonEmptyTrimmed
             ?? aggregate.instances.lazy.compactMap { $0.metadata.model?.nonEmptyTrimmed }.first
@@ -372,7 +374,7 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
         self.state = state
         self.lifecycle = aggregate.isAlive ? .alive : .ended
         self.reason = reason
-        self.title = title
+        self.title = Self.resolveTitle(host: host, title: title, project: project)
         self.summary = summary
         self.cwd = cwd
         self.workspaceRoot = workspaceRoot
@@ -396,6 +398,13 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
         self.hasUnseenError = (state == .error) && !isAcknowledged
         self.hasUnseenFinished = (state == .finished && !terminalExit) && !isAcknowledged
         self.externalLink = externalLink ?? host.deepLink
+    }
+
+    private static func resolveTitle(host: DeckHost, title: String?, project: DeckProject) -> String {
+        if case .t3(let identity) = host, let threadTitle = identity.title?.nonEmptyTrimmed {
+            return threadTitle
+        }
+        return title?.nonEmptyTrimmed ?? project.workspaceName ?? "未命名会话"
     }
 
     public static func resolveProject(workspacePath: String?, projects: [DeckProject]) -> DeckProject {

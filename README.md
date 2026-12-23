@@ -8,7 +8,7 @@
 
 - **四端 Harness 统一观测真相源（内置 `agent-monitor`）**：
   - 原生汇聚 **Claude Code**、**Codex**、**Antigravity (AGY)** 与 **Pi** 四端 **Harness** 的本地活跃 **Session**，统一收敛为规范六态：`idle`、`working`、`waiting_input`、`finished`、`error`、`stale`（自动聚合子代理状态与待处理阻塞摘要）。
-  - `AgentDeck.app` 内嵌自包含 Node 运行时（`>= 22.5`）与 `agent-monitor` 守护服务，在全新 macOS 机器上零外部依赖直接运行；同时在「设置 → Harness 接入」提供四端健康检查、写入前变更预览、自动备份、一键接入与一键无损卸载。
+  - `AgentDeck.app` 内嵌自包含 Node 运行时（`>= 22.5`）与 `agent-monitor` 守护服务，在全新 macOS 机器上直接运行。可在「设置 → 接入 Agent」检查接入状态、预览改动或移除接入配置。写入前自动备份原文件。
 - **跨宿主公开接口精准路由（Host Routing）与可选 T3 Host Action**：
   - 解耦底层 **Harness** 与外层会话宿主（**Host**），仅通过各宿主官方公开 CLI 与 URL Scheme 静默聚焦到具体会话窗口/分屏（零 AppleScript）：支持 **T3 Code**（`t3code://` / `t3 app`）、**Codex Desktop**（`codex app`）、**tmux**、**cmux**、**WezTerm**、**kitty**、**VS Code**、**Cursor** 与 **Zed**；无公开定向接口的终端（Terminal.app / iTerm2 / Ghostty / Warp）诚实降级为仅状态展示。
   - 自动探测本机 T3 Code 安装（可手动开关）：仅关联活跃（未归档/未删除）的 T3 线程身份，绝不覆盖 `agent-monitor` 规范六态；当启用 T3 集成且会话宿主为 T3 时，渐进式呈现经 `CommandGate` 一次性目标确认的预设动作（**Host Action**：`t3 thread send` / `t3 thread start`）与免确认工作区打开（`t3 app <workspace>`）。
@@ -19,7 +19,7 @@
 - **零预占自由录制全局快捷键、`Attention Queue`、`0…N` 空间锚点（Anchor）与速切浮窗（Quick Switcher）**：
   - 默认零预占任何固定全局组合键。支持在设置中自由录制修饰组合键（如 `⌥Space`）或免权限单键（macOS Carbon 原生支持 `F13–F20` 单键；经键位重映射至 `<= 0x7E` 有效虚拟键码的 `F21–F24` 亦兼容），具备应用内去重、系统符号热键预检与 Carbon 注册错误回退三层冲突校验，录制期间自动挂起已激活热键。
   - **Attention Queue 下一待处理热键**：无需打开 AgentDeck 主窗口，后台静默秒跳至最紧迫会话宿主，连续按下在多项待处理间确定性轮转。
-  - **`0…N` 空间锚点（Anchor）**：绑定恒定工作区目录或钉住会话，有活跃会话时按紧迫度静默跳转，空工作区免确认直达宿主新建界面，并可联动 MADE90 97 键物理指示灯（支持单键自动推断、「不点亮按键」显式关闭与 HIVE 物理键位指定）。
+  - **`0…N` 空间锚点（Anchor）**：绑定恒定工作区目录或钉住会话，有活跃会话时按紧迫度静默跳转，空工作区免确认直达宿主新建界面，并可联动 MADE90 97 键物理指示灯（支持单键自动推断、「不点亮」显式关闭与 HIVE 物理键位指定）。
   - **速切浮窗（Quick Switcher）与 T3 `⌘1–9` 转发**：非抢焦 Spotlight 风格键盘检索浮窗（`↑↓` / `⇥` 切换未绑 Anchor / `↩` 静默跳转 / `Esc` 收起），以及启用 T3 时的 `⌘1–9` 侧边栏全局快切转发（仅在同时启用 T3 且绑定了 `⌘1–9` 快切时才按需提示「辅助功能」权限）。
 
 ## 本地构建与运行
@@ -40,8 +40,8 @@ open -a "$PWD/dist/AgentDeck.app" --args --project /path/to/workspace
 ### MelGeek MADE90 硬件设置指南
 
 1. 使用有线 USB 或 2.4G 无线接收器连接 MADE90，保持键盘**普通模式**（蓝牙 BLE 仅暴露标准键盘 HID，不暴露 `0xFF60` Raw HID 灯控集合）。
-2. 在「设置 → 实体硬件」或主窗口「灯光」标签页开启「启用顶部 201 颗氛围光幕」，按需启用「MADE90 97 键矩阵状态灯模式」。
-3. 若希望用键盘专属按键触发 `Attention Queue` 或空间锚点（**Anchor**），可在 MelGeek HIVE 普通模式将闲置按键映射为 `F13–F20`，再于「设置 → 快捷键与通知 / 项目与空间锚点」直接按键录制并关联物理灯位。详见 [`docs/made90-hardware-setup.md`](docs/made90-hardware-setup.md)。
+2. 在「灯光」页开启「同步到键盘」，或在「设置 → 键盘灯光」开启「同步会话灯效」。如需用单个按键显示状态，再开启「用按键显示状态」。
+3. 在「设置 → 快捷键与通知」为「下一条待处理」录制快捷键，或在「设置 → 工作区与快捷入口」为常用工作区和会话绑定快捷键。如果在 MelGeek HIVE 中把按键改成了 `F13–F20`，请手动选择对应的指示键。详见 [`docs/made90-hardware-setup.md`](docs/made90-hardware-setup.md)。
 
 ## 验证与命令行诊断
 

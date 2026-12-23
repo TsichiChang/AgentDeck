@@ -8,8 +8,8 @@ public enum Made90AmbientOutput: Equatable, Sendable {
     public var statusLabel: String {
         switch self {
         case .releaseNative(let state):
-            if let state { return "\(state.shortTitle) · 交还原生灯效" }
-            return "交还原生灯效"
+            if let state { return "\(state.shortTitle) · 原厂灯效" }
+            return "原厂灯效"
         case .frame(let state, let style, _):
             return "\(state.shortTitle) · \(style.title)"
         }

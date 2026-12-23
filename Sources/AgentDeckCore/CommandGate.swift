@@ -20,12 +20,12 @@ struct CommandGate: Sendable {
         requireT3Host: Bool = false
     ) throws {
         if requireT3Host {
-            guard t3Enabled else { throw Rejection(message: "T3 集成未启用，无法执行该 Host Action。") }
+            guard t3Enabled else { throw Rejection(message: "请先开启 T3 集成，再发送指令。") }
         }
         guard let session = selection, !session.isStale else { throw Rejection(message: "请选择连接正常的会话。") }
         if requireT3Host {
             guard let t3ThreadID = session.host.t3ThreadId else {
-                throw Rejection(message: "当前会话宿主（\(session.host.displayName)）不支持外部指令投递。")
+                throw Rejection(message: "无法向此会话发送指令，请选择可用的 T3 会话。")
             }
             try prepare(target: .existing(sessionID: t3ThreadID, title: session.title, project: session.project), prompt: prompt)
             return
@@ -40,7 +40,7 @@ struct CommandGate: Sendable {
         t3Enabled: Bool = true
     ) throws {
         guard t3Enabled else { throw Rejection(message: "T3 集成未启用，无法新建 T3 会话。") }
-        guard projects.contains(where: { $0.id == project.id && $0.path == project.path }) else { throw Rejection(message: "目标项目已移除，未创建。") }
+        guard projects.contains(where: { $0.id == project.id && $0.path == project.path }) else { throw Rejection(message: "工作区已移除，无法创建会话。") }
         try prepare(target: .new(project: project), prompt: prompt)
     }
     private mutating func prepare(target: ActionIntent.Target, prompt: String) throws {
@@ -65,7 +65,7 @@ struct CommandGate: Sendable {
             }
         case let .new(project):
             guard projects.contains(where: { $0.id == project.id && $0.path == project.path }) else {
-                phase = .idle; throw Rejection(message: "目标项目已移除，未创建。")
+                phase = .idle; throw Rejection(message: "工作区已移除，无法创建会话。")
             }
         }
         phase = .sending(intent.id)

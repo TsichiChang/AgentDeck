@@ -239,7 +239,7 @@ public struct AgentMonitorSetupService: AgentMonitorSetupServing, Sendable {
         )
         guard let node = resolvedNode else {
             throw AgentMonitorRuntimeError(
-                message: "未检测到 Node.js (>= 22.5 / 推荐 24+)，无法执行 Harness 配置检测。"
+                message: "无法检查接入配置，请确认 Node.js 版本为 22.5 或更高。"
             )
         }
 
@@ -281,12 +281,12 @@ public struct AgentMonitorSetupService: AgentMonitorSetupServing, Sendable {
             timeout: 10.0
         )
         if output.timedOut {
-            throw AgentMonitorRuntimeError(message: "Harness 配置操作超时。")
+            throw AgentMonitorRuntimeError(message: "接入配置超时，请重试。")
         }
         if output.exitCode != 0 {
             let errText = output.stderrString.trimmingCharacters(in: .whitespacesAndNewlines)
             throw AgentMonitorRuntimeError(
-                message: errText.isEmpty ? "Harness 配置操作失败（退出码 \(output.exitCode)）。" : errText
+                message: errText.isEmpty ? "接入配置失败（退出码 \(output.exitCode)）。" : errText
             )
         }
         return try JSONDecoder().decode(Response.self, from: output.stdout)

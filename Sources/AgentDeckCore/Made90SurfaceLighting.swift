@@ -47,7 +47,7 @@ enum Made90SurfaceLighting: Equatable {
             if let keys {
                 // The matrix requires a full frame even when the lightbox is off or idle.
                 output = .full(keys: keys, ambient: ambient ?? .solid(.black))
-                self.label = ambient == nil ? "97 键状态灯 · \(label)" : "\(label) · 97 键状态灯"
+                self.label = ambient == nil ? "按键背光 · \(label)" : "\(label) · 按键背光"
             } else {
                 output = ambient.map(Made90LightingOutput.ambient) ?? .releaseNative
                 self.label = label
@@ -58,20 +58,20 @@ enum Made90SurfaceLighting: Equatable {
     func render(at now: Double, using engine: inout Made90AmbientEngine) -> Frame {
         switch self {
         case .off:
-            return Frame(label: "已关闭 · 键盘原生灯效")
+            return Frame(label: "原厂灯效")
         case .invalidColor:
             return Frame(label: "颜色格式无效")
         case .solid(let hex, let frame):
             return Frame(ambient: frame, label: "单色跟随 #\(hex)")
         case .keysOnly(let keys):
-            return Frame(keys: keys, label: "灯箱已关闭")
+            return Frame(keys: keys, label: "灯带已关闭")
         case .animated(let activity, let config, let keys):
             engine.observe(activity, now: now)
             let rendered = engine.render(at: now, config: config)
             let animate = engine.needsAnimation(at: now, config: config)
             switch rendered {
             case .releaseNative:
-                return Frame(keys: keys, label: rendered.statusLabel, needsAnimation: animate)
+                return Frame(keys: keys, label: keys == nil ? rendered.statusLabel : config.inactiveLightBarLabel, needsAnimation: animate)
             case .frame(_, _, let rgb):
                 let label = engine.isPreviewActive ? "预览 · \(rendered.statusLabel)" : rendered.statusLabel
                 return Frame(ambient: try? Made90AmbientFrame(rgbBytes: rgb), keys: keys, label: label, needsAnimation: animate)

@@ -377,19 +377,19 @@ public final class HotkeyCenter: ObservableObject {
     public func title(for target: DeckHotkeyTarget) -> String {
         switch target {
         case .attentionQueue:
-            return "Attention Queue · 下一待处理"
+            return "下一条待处理"
         case .quickSwitcher:
-            return "速切浮窗（Quick Switcher）"
+            return "搜索会话"
         case .toggleDashboard:
-            return "主控制台"
+            return "控制台"
         case .anchor(let id):
-            let label = store.preferences.anchors.first(where: { $0.id == id })?.label ?? "空间锚点"
-            return "Anchor · \(label)"
+            let label = store.preferences.anchors.first(where: { $0.id == id })?.label
+            return label.map { "快捷入口 · \($0)" } ?? "快捷入口"
         case .t3Sidebar(digit: let digit):
             return "T3 侧边栏 ⌘\(digit)"
         case .t3HostCommand(let id):
-            let cmdTitle = store.preferences.commands.first(where: { $0.id == id })?.title ?? "T3 预设动作"
-            return "T3 预设动作 · \(cmdTitle)"
+            let cmdTitle = store.preferences.commands.first(where: { $0.id == id })?.title
+            return cmdTitle.map { "T3 命令 · \($0)" } ?? "T3 命令"
         }
     }
 
@@ -506,7 +506,7 @@ public final class HotkeyCenter: ObservableObject {
                 preserved[preservedTarget] = preservedIssue
             }
             issuesByTarget = preserved
-            store.hotkeyMessage = "全局快捷键已暂停（配置已保留）。"
+            store.hotkeyMessage = "快捷键已暂停，原有绑定已保留。"
             return
         }
 
@@ -577,9 +577,9 @@ public final class HotkeyCenter: ObservableObject {
         let code = Int32(status)
         let message: String
         if status == OSStatus(eventHotKeyExistsErr) {
-            message = "注册失败：快捷键 \(shortcut.displayString) 已被其他运行中的应用独占（\(code)）。"
+            message = "其他应用正在使用 \(shortcut.displayString)，请换一个快捷键（\(code)）。"
         } else if code == -9868 || status == OSStatus(eventHotKeyInvalidErr) {
-            message = "注册失败：系统不支持该键码 \(shortcut.displayString)（\(code)），建议在 HIVE 普通模式改键为 F13–F20。"
+            message = "系统不支持 \(shortcut.displayString)，请在 HIVE 中改为 F13–F20（\(code)）。"
         } else {
             message = "注册失败：无法注册快捷键 \(shortcut.displayString)（错误码 \(code)）。"
         }
@@ -589,9 +589,9 @@ public final class HotkeyCenter: ObservableObject {
     private func updateSummaryMessage(desiredCount: Int) {
         let activeCount = activeTargetsByToken.count
         if desiredCount == 0 {
-            store.hotkeyMessage = "未绑定固定组合键；可按需自由录制单键（F13–F20）或修饰组合键。"
+            store.hotkeyMessage = "尚未绑定快捷键。"
         } else if issuesByTarget.isEmpty {
-            store.hotkeyMessage = "已激活 \(activeCount) 个自定义全局快捷键。"
+            store.hotkeyMessage = "已有 \(activeCount) 个快捷键生效。"
         } else if let firstIssue = issuesByTarget.values.first {
             store.hotkeyMessage = firstIssue.message
         }

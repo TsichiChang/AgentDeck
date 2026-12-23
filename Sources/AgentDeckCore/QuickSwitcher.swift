@@ -16,8 +16,8 @@ public final class QuickSwitcherModel: ObservableObject, DisplaySurface {
 
         public var title: String {
             switch self {
-            case .all: "全部活跃"
-            case .unboundOnly: "未绑 Anchor"
+            case .all: "全部"
+            case .unboundOnly: "未设快捷入口"
             }
         }
     }
@@ -651,7 +651,7 @@ struct QuickSwitcherView: View {
 
             AutoFocusingSearchField(
                 text: $model.query,
-                placeholder: "检索活跃会话、工作区、Harness、宿主或阻塞摘要…",
+                placeholder: "搜索会话、工作区或应用…",
                 focusTrigger: focusTrigger
             )
             .frame(maxWidth: .infinity, minHeight: 24, maxHeight: 24)
@@ -698,6 +698,12 @@ struct QuickSwitcherView: View {
         .padding(.vertical, 12)
     }
 
+    private var emptyResultsTitle: String {
+        if !model.snapshot.sessions.isEmpty { return "没有匹配的会话" }
+        if model.snapshot.hasMonitorError { return "会话同步失败" }
+        return model.store.lastRefresh == nil ? "正在同步会话…" : "暂无活跃会话"
+    }
+
     private var resultsList: some View {
         Group {
             if model.results.isEmpty {
@@ -705,11 +711,11 @@ struct QuickSwitcherView: View {
                     Image(systemName: "sparkle.magnifyingglass")
                         .font(.system(size: 22))
                         .foregroundStyle(DeckPalette.textTertiary)
-                    Text(model.snapshot.sessions.isEmpty ? "当前没有活跃的 Agent 会话" : "没有匹配的活跃会话")
+                    Text(emptyResultsTitle)
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(DeckPalette.textPrimary)
                     if model.scope == .unboundOnly && !model.snapshot.sessions.isEmpty {
-                        Button("切换到「全部活跃」查看已绑 Anchor 的会话（⇥）") {
+                        Button("切换到全部（⇥）") {
                             model.scope = .all
                         }
                         .font(.system(size: 11.5, weight: .semibold))
@@ -784,29 +790,20 @@ struct QuickSwitcherView: View {
                         }
                     }
 
-                    HStack(spacing: 5) {
-                        Text("\(session.host.displayName) · \(item.projected.workspaceName)")
+                    let subtitle = [item.projected.subtitle, item.projected.blockingSummary]
+                        .compactMap { $0 }.joined(separator: " · ")
+                    if !subtitle.isEmpty {
+                        Text(subtitle)
                             .font(.system(size: 11))
                             .foregroundStyle(DeckPalette.textSecondary)
                             .lineLimit(1)
-
-                        if let blocking = item.projected.blockingSummary {
-                            Text("· \(blocking)")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(
-                                    session.state == .error
-                                        ? DeckPalette.signalRed
-                                        : (session.state == .waitingInput ? DeckPalette.signalAmber : DeckPalette.textTertiary)
-                                )
-                                .lineLimit(1)
-                        }
                     }
                 }
 
                 Spacer(minLength: 6)
 
                 if !session.host.supportsJump {
-                    Text("仅状态")
+                    Text("仅查看")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(DeckPalette.textTertiary)
                         .padding(.horizontal, 6)
@@ -837,13 +834,14 @@ struct QuickSwitcherView: View {
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
+        .help(item.projected.sessionHelp)
     }
 
     private var footerHints: some View {
         HStack(spacing: 12) {
             Text("↑↓ 选择")
-            Text("↩ 静默直达宿主")
-            Text("⇥ 切换「全部 / 未绑 Anchor」")
+            Text("↩ 打开会话")
+            Text("⇥ 切换范围")
             Spacer()
             Text("\(model.results.count) 个会话")
                 .monospacedDigit()

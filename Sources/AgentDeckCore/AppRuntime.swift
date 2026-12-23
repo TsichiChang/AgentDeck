@@ -161,8 +161,8 @@ import SwiftUI
         // App Menu
         let appItem = NSMenuItem()
         let appMenu = NSMenu(title: "AgentDeck")
-        appMenu.addItem(withTitle: "打开主控制台", action: #selector(openMainWindow), keyEquivalent: "o")
-        appMenu.addItem(withTitle: "速切浮窗…", action: #selector(openQuickSwitcherMenuAction), keyEquivalent: "")
+        appMenu.addItem(withTitle: "控制台", action: #selector(openMainWindow), keyEquivalent: "o")
+        appMenu.addItem(withTitle: "搜索会话…", action: #selector(openQuickSwitcherMenuAction), keyEquivalent: "")
         appMenu.addItem(withTitle: "设置…", action: #selector(openSettingsMenuAction), keyEquivalent: ",")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "隐藏 AgentDeck", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
@@ -194,7 +194,7 @@ import SwiftUI
         // View Menu
         let viewItem = NSMenuItem()
         let viewMenu = NSMenu(title: "显示")
-        let refreshItem = viewMenu.addItem(withTitle: "刷新工作区目录", action: #selector(refresh), keyEquivalent: "r")
+        let refreshItem = viewMenu.addItem(withTitle: "刷新会话和工作区", action: #selector(refresh), keyEquivalent: "r")
         refreshItem.target = self
         viewItem.submenu = viewMenu
         mainMenu.addItem(viewItem)
@@ -300,7 +300,7 @@ import SwiftUI
                             guard let self, self.notificationGeneration == generation else { return }
                             self.notificationAllowed = allowed
                             self.permissions.refresh()
-                            if !allowed { self.store.message = errorMessage ?? "通知权限未授权。" }
+                            if !allowed { self.store.message = errorMessage ?? "请允许 AgentDeck 发送通知。" }
                         }
                     }
                 } else {
@@ -320,7 +320,7 @@ import SwiftUI
         guard notificationsEnabled, notificationAllowed else { return }
         let content = UNMutableNotificationContent()
         content.title = "AgentDeck · \(session.state.title)"
-        content.body = "一个 Agent 会话状态已更新。打开 AgentDeck 查看。"
+        content.body = "打开 AgentDeck 查看会话。"
         UNUserNotificationCenter.current().add(
             UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
         )
