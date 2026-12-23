@@ -659,6 +659,8 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
         self.workspaceHostProbe = workspaceHostProbe
     }
 
+    var hasT3Changes: Bool { (t3Reader as? T3SQLiteIdentityReader)?.needsRefresh == true }
+
     public func setWorkspaceProbeUpdatedHandler(_ handler: (@Sendable () -> Void)?) {
         if let systemProbe = workspaceHostProbe as? SystemWorkspaceHostProbe {
             systemProbe.onInventoryUpdated = handler
@@ -683,6 +685,7 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
         var hostsBySessionID: [String: DeckHost] = [:]
         var persistentIDs: Set<String> = []
         var externalLinks: [String: String] = [:]
+        var visits: [String: Date] = [:]
         var activeCacheKeys = Set<ProcessCacheKey>()
 
         for aggregate in snapshot.sessions where !aggregate.archived {
@@ -696,6 +699,7 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
                 let host = DeckHost.t3(match.identity)
                 hostsBySessionID[aggregate.sessionId] = host
                 persistentIDs.insert(aggregate.sessionId)
+                visits[aggregate.sessionId] = match.lastVisitedAt
                 if let link = match.identity.deepLink {
                     externalLinks[aggregate.sessionId] = link
                 }
@@ -754,7 +758,8 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
         return ResolvedSnapshotHosts(
             hostsBySessionID: hostsBySessionID,
             persistentHostSessionIDs: persistentIDs,
-            externalLinksBySessionID: externalLinks
+            externalLinksBySessionID: externalLinks,
+            t3LastVisitedAtBySessionID: visits
         )
     }
 

@@ -847,7 +847,7 @@ final class Ticket5SeamsTests: XCTestCase {
         )
     }
 
-    private static func createT3StateV2Fixture(at path: String) throws {
+    static func createT3StateV2Fixture(at path: String) throws {
         var db: OpaquePointer?
         guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK, let db else {
             XCTFail("Failed to create T3 SQLite fixture")

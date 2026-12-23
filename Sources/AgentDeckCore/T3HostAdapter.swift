@@ -6,17 +6,20 @@ import SQLite3
 public struct T3IdentityMatch: Equatable, Sendable {
     public var nativeId: String
     public var identity: T3ThreadIdentity
+    public var lastVisitedAt: Date?
     public var isArchived: Bool
     public var isDeleted: Bool
 
     public init(
         nativeId: String,
         identity: T3ThreadIdentity,
+        lastVisitedAt: Date? = nil,
         isArchived: Bool = false,
         isDeleted: Bool = false
     ) {
         self.nativeId = nativeId
         self.identity = identity
+        self.lastVisitedAt = lastVisitedAt
         self.isArchived = isArchived
         self.isDeleted = isDeleted
     }
@@ -125,11 +128,15 @@ public final class T3SQLiteIdentityReader: T3IdentityReading, @unchecked Sendabl
         Self(userdataDirectoryPath: T3Paths.userdataDirectoryPath(homeDirectory: homeDirectory, environment: environment))
     }
 
+    private var watchedPaths: [String] {
+        [databasePath, databasePath + "-wal", environmentIdPath]
+    }
+
+    var needsRefresh: Bool { cache.needsRefresh(watchedPaths: watchedPaths) }
+
     public func snapshot() -> T3IdentityCatalog {
-        let dbPath = databasePath
-        let envPath = environmentIdPath
-        return cache.value(watchedPaths: [dbPath, dbPath + "-wal", envPath]) {
-            Self.readCatalog(databasePath: dbPath, environmentIdPath: envPath)
+        cache.value(watchedPaths: watchedPaths) {
+            Self.readCatalog(databasePath: databasePath, environmentIdPath: environmentIdPath)
         }
     }
 
@@ -139,6 +146,17 @@ public final class T3SQLiteIdentityReader: T3IdentityReading, @unchecked Sendabl
             at: databasePath,
             busyTimeoutMs: 200
         ) { db in
+            // Some T3 databases only expose the thread projection. Keep identity resolution
+            // and the monitor timestamp comparison available without the run projection.
+            let runColumns = ["thread_id", "ordinal", "completed_at"]
+            let hasRuns = runColumns.allSatisfy { column in
+                sqlite3_table_column_metadata(db, nil, "orchestration_v2_projection_runs", column,
+                                              nil, nil, nil, nil, nil) == SQLITE_OK
+            }
+            let runJoin = hasRuns ? """
+            LEFT JOIN orchestration_v2_projection_runs r
+              ON r.thread_id = pt.thread_id AND r.ordinal = pt.last_run_ordinal
+            """ : ""
             let sql = """
             SELECT
               COALESCE(
@@ -167,9 +185,14 @@ public final class T3SQLiteIdentityReader: T3IdentityReading, @unchecked Sendabl
                 t.deleted_at IS NOT NULL
                 OR (rt.thread_id IS NOT NULL AND rt.deleted_at IS NOT NULL)
                 OR (p.project_id IS NOT NULL AND p.deleted_at IS NOT NULL)
-              ) AS is_deleted
+              ) AS is_deleted,
+              CASE WHEN json_valid(COALESCE(rt.payload_json, t.payload_json))
+                THEN json_extract(COALESCE(rt.payload_json, t.payload_json), '$.lastVisitedAt')
+              END AS last_visited_at,
+              \(hasRuns ? "r.thread_id, r.completed_at" : "NULL, NULL")
             FROM orchestration_v2_projection_provider_threads pt
             JOIN orchestration_v2_projection_threads t ON t.thread_id = pt.thread_id
+            \(runJoin)
             LEFT JOIN orchestration_v2_projection_threads rt ON rt.thread_id = COALESCE(
               CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.lineage.rootThreadId') END,
               CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.lineage.parentThreadId') END,
@@ -197,6 +220,16 @@ public final class T3SQLiteIdentityReader: T3IdentityReading, @unchecked Sendabl
                 return String(cString: ptr).nonEmptyTrimmed
             }
 
+            func resultVisit() -> Date? {
+                guard let visit = DeckSession.parseISO8601(columnText(10)) else { return nil }
+                // Codex can round a completion down to whole seconds. If T3 knows the run,
+                // a visit must also cover its precise completion, never an in-flight reply.
+                if sqlite3_column_type(stmt, 11) != SQLITE_NULL {
+                    guard let completed = DeckSession.parseISO8601(columnText(12)), visit >= completed else { return nil }
+                }
+                return visit
+            }
+
             var loaded: [T3IdentityMatch] = []
             while sqlite3_step(stmt) == SQLITE_ROW {
                 guard let nativeId = columnText(0),
@@ -219,6 +252,7 @@ public final class T3SQLiteIdentityReader: T3IdentityReading, @unchecked Sendabl
                     T3IdentityMatch(
                         nativeId: nativeId,
                         identity: identity,
+                        lastVisitedAt: resultVisit(),
                         isArchived: isArchived,
                         isDeleted: isDeleted
                     )

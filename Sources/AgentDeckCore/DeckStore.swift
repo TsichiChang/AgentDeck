@@ -59,11 +59,12 @@ public final class DeckStore: ObservableObject {
     private let t3AvailabilityDetector: any T3AvailabilityDetecting
     private let persistence: PreferenceStore
     private var monitorTask: Task<Void, Never>?
+    private var t3VisitTask: Task<Void, Never>?
     private var monitorTaskGeneration: UInt64 = 0
     private var monitoringRequested = false
     private var ambientHardwareCancellable: AnyCancellable?
     private var latestSnapshot: MonitorSnapshot?
-    private var acknowledgedWatermarks: [String: SessionStateWatermark] = [:]
+    private var readState: SessionReadState
     private var transitions = SessionTransitions()
     private var lastDesktopWarning: String?
     private var surfaces: [RegisteredDisplaySurface] = []
@@ -89,6 +90,7 @@ public final class DeckStore: ObservableObject {
         self.monitor = monitor
         self.hostActionService = client
         self.persistence = persistence
+        self.readState = SessionReadState(preferencesURL: persistence.url)
         self.desktop = desktop
         self.hostResolver = hostResolver
         self.hostRouter = hostRouter
@@ -276,6 +278,7 @@ public final class DeckStore: ObservableObject {
     }
 
     private func publishBoardUpdate() {
+        updateT3VisitMonitoring()
         refreshSurfaceSnapshot(broadcast: true)
         didUpdate?()
     }
@@ -322,6 +325,7 @@ public final class DeckStore: ObservableObject {
 
     public func startMonitoring() {
         monitoringRequested = true
+        updateT3VisitMonitoring()
         guard monitorTask == nil else { return }
         monitorTaskGeneration &+= 1
         let generation = monitorTaskGeneration
@@ -348,6 +352,7 @@ public final class DeckStore: ObservableObject {
 
     public func stopMonitoring(synchronously: Bool = false) {
         monitoringRequested = false
+        updateT3VisitMonitoring()
         monitorTaskGeneration &+= 1
         monitorTask?.cancel()
         monitorTask = nil
@@ -405,17 +410,14 @@ public final class DeckStore: ObservableObject {
         let isFirstSnapshot = (latestSnapshot == nil)
         latestSnapshot = snapshot
 
-        if !acknowledgedWatermarks.isEmpty {
-            let snapshotIDs = Set(snapshot.sessions.map(\.sessionId))
-            acknowledgedWatermarks = acknowledgedWatermarks.filter { snapshotIDs.contains($0.key) }
-        }
-
-        let projected = MonitorSessionProjector.project(
+        let hosts = hostResolver.resolveHosts(for: snapshot, t3Enabled: isT3Enabled)
+        var projected = MonitorSessionProjector.project(
             snapshot,
-            hosts: hostResolver.resolveHosts(for: snapshot, t3Enabled: isT3Enabled),
+            hosts: hosts,
             projects: configuredProjects,
-            acknowledged: acknowledgedWatermarks
+            acknowledged: readState.watermarks
         )
+        applyT3Visits(hosts.t3LastVisitedAtBySessionID, to: &projected)
         var nextBoard = board
         nextBoard.replace(projected, favorites: preferences.favorites, autoSort: true)
         let boardChanged = (nextBoard != board)
@@ -434,10 +436,53 @@ public final class DeckStore: ObservableObject {
         }
     }
 
+    // A T3 visit can be the only change after a turn ends. Check file stamps while
+    // there are pending T3 results, even if the monitor stream is quiet.
+    private func updateT3VisitMonitoring() {
+        guard monitoringRequested, isT3Enabled, let resolver = hostResolver as? HostResolver,
+              attentionQueue.contains(where: { $0.hasUnseenFinished && $0.host.t3ThreadId != nil }) else {
+            t3VisitTask?.cancel()
+            t3VisitTask = nil
+            return
+        }
+        guard t3VisitTask == nil else { return }
+        t3VisitTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                if resolver.hasT3Changes, let snapshot = self.latestSnapshot {
+                    self.ingestSnapshot(snapshot)
+                }
+            }
+        }
+    }
+
+    private func applyT3Visits(_ visits: [String: Date], to sessions: inout [DeckSession]) {
+        guard !visits.isEmpty else { return }
+        var changes: [String: SessionStateWatermark] = [:]
+        for index in sessions.indices where sessions[index].hasUnseenFinished {
+            let session = sessions[index]
+            guard let visited = visits[session.id],
+                  let completed = DeckSession.parseISO8601(session.stateSince),
+                  visited >= completed else { continue }
+            sessions[index].hasUnseenFinished = false
+            changes[session.id] = session.watermark
+        }
+        recordAcknowledgements(changes, sessions: sessions)
+    }
+
+    private func recordAcknowledgements(_ changes: [String: SessionStateWatermark], sessions: [DeckSession]) {
+        do {
+            try readState.record(changes, sessions: sessions)
+        } catch {
+            message = "已读记录保存失败，重启后可能再次提醒。"
+        }
+    }
+
     public func acknowledgeSession(_ id: String) {
         var next = board
         guard let watermark = next.acknowledge(id) else { return }
-        acknowledgedWatermarks[id] = watermark
+        recordAcknowledgements([id: watermark], sessions: next.sessions)
         board = next
         publishBoardUpdate()
     }
@@ -504,7 +549,7 @@ public final class DeckStore: ObservableObject {
         next.selectSession(id)
         guard let target = next.selection, target.id == id else { return }
         if acknowledge, let watermark = next.acknowledge(id) {
-            acknowledgedWatermarks[id] = watermark
+            recordAcknowledgements([id: watermark], sessions: next.sessions)
         }
         board = next
         if dashboardSurface.selectedProjectID != next.filter {

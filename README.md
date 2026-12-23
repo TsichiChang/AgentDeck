@@ -47,6 +47,14 @@ open -a "$PWD/dist/AgentDeck.app" --args --project /path/to/workspace
 
 点击「调整灯效」可修改颜色、亮度和动效。菜单栏与键盘共用这些设置，键盘上的状态排序不会改变菜单栏的优先级。开启 macOS「减少动态效果」后灯光保持静止。开启「降低透明度」或关闭对应灯效时，菜单栏改用光点和计数。
 
+### 查看待验收的结果
+
+「待验收」表示本轮任务已经完成，结果还没看过。它不会自动超时。在 AgentDeck 中点开会话，或在本轮完成后直接查看对应的 T3 线程，会话就会变为「已完成」，同时移出待处理列表。
+
+启用 T3 集成后，AgentDeck 会比对本机 T3 记录的线程访问时间和本轮完成时间，不会修改 T3 数据。有待验收的 T3 会话时，每秒检查一次数据是否变化。只在任务运行期间看过线程，结果仍会显示「待验收」。在 T3 查看线程不会解除「等待输入」或清除异常。
+
+AgentDeck 在本机保存每个会话最近一次已读的状态、时间和轮次，不保存回复正文。重启后，同一轮结果继续保持已读。下一轮完成后会重新判断。
+
 ### MelGeek MADE90 硬件设置指南
 
 1. 使用有线 USB 或 2.4G 无线接收器连接 MADE90，保持键盘**普通模式**（蓝牙 BLE 仅暴露标准键盘 HID，不暴露 `0xFF60` Raw HID 灯控集合）。
@@ -125,6 +133,7 @@ swift package unedit swift-melgeek-made90
 | [`Sources/AgentDeckCore/T3DesktopBridge.swift`](Sources/AgentDeckCore/T3DesktopBridge.swift) | T3 Code 桌面端激活与非连续 ANSI 键码 `⌘1…⌘9` 侧边栏快切事件合成 |
 | [`Sources/AgentDeckCore/CommandGate.swift`](Sources/AgentDeckCore/CommandGate.swift) | 单次确认令牌状态机，锁定目标 **Session** / 工作区与指令正文，杜绝焦点漂移误发 |
 | [`Sources/AgentDeckCore/SessionBoard.swift`](Sources/AgentDeckCore/SessionBoard.swift) | 按会话状态更新计数和全局 Attention Queue，单独维护侧栏筛选、收藏和选择 |
+| [`Sources/AgentDeckCore/SessionReadState.swift`](Sources/AgentDeckCore/SessionReadState.swift) | 单独保存和恢复各会话的已读记录 |
 | [`Sources/AgentDeckCore/SessionTransitions.swift`](Sources/AgentDeckCore/SessionTransitions.swift) | 跨快照规范六态边沿检测器（过滤初始基线、`stale` 抖动与正常退出，驱动隐私安全系统通知） |
 | [`Sources/AgentDeckCore/DisplaySurface.swift`](Sources/AgentDeckCore/DisplaySurface.swift) | `DisplaySurface` 协议、统一广播快照 `DeckSurfaceSnapshot`、全局最高优灯箱蒸馏与 `DashboardSurfaceModel` |
 | [`Sources/AgentDeckCore/DeckStore.swift`](Sources/AgentDeckCore/DeckStore.swift) | 接收会话快照，处理已读、Attention Queue 与 Anchor 跳转，向所有 `DisplaySurface` 广播变化 |

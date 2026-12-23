@@ -295,15 +295,18 @@ public struct ResolvedSnapshotHosts: Equatable, Sendable {
     public var hostsBySessionID: [String: DeckHost]
     public var persistentHostSessionIDs: Set<String>
     public var externalLinksBySessionID: [String: String]
+    public var t3LastVisitedAtBySessionID: [String: Date]
 
     public init(
         hostsBySessionID: [String: DeckHost] = [:],
         persistentHostSessionIDs: Set<String> = [],
-        externalLinksBySessionID: [String: String] = [:]
+        externalLinksBySessionID: [String: String] = [:],
+        t3LastVisitedAtBySessionID: [String: Date] = [:]
     ) {
         self.hostsBySessionID = hostsBySessionID
         self.persistentHostSessionIDs = persistentHostSessionIDs
         self.externalLinksBySessionID = externalLinksBySessionID
+        self.t3LastVisitedAtBySessionID = t3LastVisitedAtBySessionID
     }
 }
 

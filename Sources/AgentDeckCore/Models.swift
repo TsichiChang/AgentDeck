@@ -108,7 +108,7 @@ public enum DeckState: String, Codable, CaseIterable, Identifiable, Hashable, Se
     }
 }
 
-public struct SessionStateWatermark: Equatable, Hashable, Sendable {
+public struct SessionStateWatermark: Codable, Equatable, Hashable, Sendable {
     public let state: DeckState
     public let stateSince: String
     public let turnGeneration: Int
@@ -117,6 +117,12 @@ public struct SessionStateWatermark: Equatable, Hashable, Sendable {
         self.state = state
         self.stateSince = stateSince
         self.turnGeneration = turnGeneration
+    }
+
+    func matchesAcknowledgement(_ saved: Self?) -> Bool {
+        guard let saved, state == saved.state, stateSince == saved.stateSince else { return false }
+        // A fresh monitor replays disk snapshots before it has observed any turn.started events.
+        return turnGeneration == saved.turnGeneration || turnGeneration == 0
     }
 }
 
@@ -366,7 +372,7 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
             stateSince: stateSince,
             turnGeneration: turnGeneration
         )
-        let isAcknowledged = (acknowledged == watermark)
+        let isAcknowledged = watermark.matchesAcknowledgement(acknowledged)
 
         self.sessionId = aggregate.sessionId
         self.nativeSessionId = aggregate.nativeSessionID

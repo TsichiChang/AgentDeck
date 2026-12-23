@@ -454,6 +454,11 @@ final class ReadOnlySQLiteSnapshotCache<Value: Sendable>: @unchecked Sendable {
         self.cachedValue = initialValue
     }
 
+    func needsRefresh(watchedPaths: [String]) -> Bool {
+        let stamps = watchedPaths.map(SQLiteFileStamp.inspect)
+        return lock.withLock { lastStamps != stamps }
+    }
+
     func value(watchedPaths: [String], reload: () -> Value) -> Value {
         let stamps = watchedPaths.map(SQLiteFileStamp.inspect)
         return lock.withLock {
