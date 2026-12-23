@@ -66,6 +66,7 @@ public struct HarnessInspection: Codable, Equatable, Identifiable, Sendable {
     public var id: DeckHarness { harness }
     public let harness: DeckHarness
     public let executablePath: String?
+    public let usesCLI: Bool?
     public let configDirs: [HarnessConfigDirState]
     public let hasConfigDir: Bool
     public let defaultSelected: Bool
@@ -90,7 +91,7 @@ public struct HarnessEnvironmentReport: Codable, Equatable, Sendable {
     public let bunPath: String?
     public let runtime: String
     public let sync: Bool
-    public let harnesses: [HarnessInspection]
+    public fileprivate(set) var harnesses: [HarnessInspection]
 }
 
 public struct HarnessPlannedFile: Codable, Equatable, Identifiable, Sendable {
@@ -193,23 +194,23 @@ public struct AgentMonitorSetupService: AgentMonitorSetupServing, Sendable {
         self.configuration = configuration
     }
 
-    public func inspect(harnesses: [DeckHarness] = DeckHarness.allCases) async throws -> HarnessEnvironmentReport {
+    public func inspect(harnesses: [DeckHarness] = []) async throws -> HarnessEnvironmentReport {
         try await invokeRPC(action: "inspect", harnesses: harnesses, sync: false)
     }
 
-    public func planSetup(harnesses: [DeckHarness] = DeckHarness.allCases, sync: Bool = false) async throws -> HarnessOperationPlan {
+    public func planSetup(harnesses: [DeckHarness] = [], sync: Bool = false) async throws -> HarnessOperationPlan {
         try await invokeRPC(action: "plan-setup", harnesses: harnesses, sync: sync)
     }
 
-    public func applySetup(harnesses: [DeckHarness] = DeckHarness.allCases, sync: Bool = false) async throws -> HarnessApplyOutcome {
+    public func applySetup(harnesses: [DeckHarness] = [], sync: Bool = false) async throws -> HarnessApplyOutcome {
         try await invokeRPC(action: "apply-setup", harnesses: harnesses, sync: sync)
     }
 
-    public func planUninstall(harnesses: [DeckHarness] = DeckHarness.allCases) async throws -> HarnessOperationPlan {
+    public func planUninstall(harnesses: [DeckHarness] = []) async throws -> HarnessOperationPlan {
         try await invokeRPC(action: "plan-uninstall", harnesses: harnesses, sync: false)
     }
 
-    public func applyUninstall(harnesses: [DeckHarness] = DeckHarness.allCases) async throws -> HarnessApplyOutcome {
+    public func applyUninstall(harnesses: [DeckHarness] = []) async throws -> HarnessApplyOutcome {
         try await invokeRPC(action: "apply-uninstall", harnesses: harnesses, sync: false)
     }
 
@@ -250,7 +251,7 @@ public struct AgentMonitorSetupService: AgentMonitorSetupServing, Sendable {
             repoDir: synced.runtimeDirectory.path,
             nodePath: node.executablePath,
             pathEnv: effectivePath,
-            harnesses: (harnesses.isEmpty ? DeckHarness.allCases : harnesses).map(\.rawValue),
+            harnesses: harnesses.map(\.rawValue),
             runtime: "node",
             sync: sync,
             isolateEnv: cfg.isolateEnvironment
@@ -319,13 +320,13 @@ public final class HarnessOnboardingController: ObservableObject {
         errorMessage = nil
         defer { isBusy = false }
         do {
-            report = try await service.inspect(harnesses: DeckHarness.allCases)
+            report = try await service.inspect(harnesses: [])
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
-    public func previewSetup(for harnesses: [DeckHarness] = DeckHarness.allCases) async {
+    public func previewSetup(for harnesses: [DeckHarness] = []) async {
         guard !isBusy else { return }
         isBusy = true
         errorMessage = nil
@@ -338,7 +339,7 @@ public final class HarnessOnboardingController: ObservableObject {
         }
     }
 
-    public func previewUninstall(for harnesses: [DeckHarness] = DeckHarness.allCases) async {
+    public func previewUninstall(for harnesses: [DeckHarness] = []) async {
         guard !isBusy else { return }
         isBusy = true
         errorMessage = nil
@@ -358,7 +359,7 @@ public final class HarnessOnboardingController: ObservableObject {
 
     public func confirmActivePreview() async {
         guard let plan = activePreviewPlan else { return }
-        let targets = activePreviewHarnesses.isEmpty ? DeckHarness.allCases : activePreviewHarnesses
+        let targets = activePreviewHarnesses
         if plan.operation == "uninstall" {
             await applyUninstall(for: targets)
         } else {
@@ -366,41 +367,47 @@ public final class HarnessOnboardingController: ObservableObject {
         }
     }
 
-    public func applySetup(for harnesses: [DeckHarness] = DeckHarness.allCases) async {
+    public func applySetup(for harnesses: [DeckHarness] = []) async {
         guard !isBusy else { return }
         isBusy = true
         errorMessage = nil
         defer { isBusy = false }
         do {
-            let outcome = try await service.applySetup(harnesses: harnesses, sync: false)
-            report = outcome.inspection
-            activePreviewPlan = nil
-            activePreviewHarnesses = []
-            if let backupDir = outcome.applied.backupDir {
-                lastBackupDirectory = backupDir
-                lastBackups = outcome.applied.backups
-            }
+            finish(try await service.applySetup(harnesses: harnesses, sync: false))
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
-    public func applyUninstall(for harnesses: [DeckHarness] = DeckHarness.allCases) async {
+    public func applyUninstall(for harnesses: [DeckHarness] = []) async {
         guard !isBusy else { return }
         isBusy = true
         errorMessage = nil
         defer { isBusy = false }
         do {
-            let outcome = try await service.applyUninstall(harnesses: harnesses)
-            report = outcome.inspection
-            activePreviewPlan = nil
-            activePreviewHarnesses = []
-            if let backupDir = outcome.applied.backupDir {
-                lastBackupDirectory = backupDir
-                lastBackups = outcome.applied.backups
-            }
+            finish(try await service.applyUninstall(harnesses: harnesses))
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    private func finish(_ outcome: HarnessApplyOutcome) {
+        // A single-row operation returns only the inspected targets.
+        var updated = outcome.inspection
+        if let previous = report, updated.harnesses.count < previous.harnesses.count {
+            let changed = updated.harnesses
+            updated.harnesses = previous.harnesses.map { row in
+                changed.first { $0.harness == row.harness } ?? row
+            }
+        }
+        report = updated
+        dismissPreview()
+        lastBackupDirectory = outcome.applied.backupDir
+        lastBackups = outcome.applied.backups
+        if !outcome.applied.skipped.isEmpty {
+            errorMessage = outcome.applied.skipped.map {
+                "\($0.harness.displayName) 已跳过。\($0.reason ?? "请检查配置。")"
+            }.joined(separator: "\n")
         }
     }
 }

@@ -1,32 +1,5 @@
 import Foundation
 
-public enum DeckHarness: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
-    case claude
-    case codex
-    case agy
-    case pi
-
-    public var id: String { rawValue }
-
-    public var displayName: String {
-        switch self {
-        case .claude: "Claude Code"
-        case .codex: "Codex"
-        case .agy: "Antigravity"
-        case .pi: "Pi"
-        }
-    }
-
-    public var shortLabel: String {
-        switch self {
-        case .claude: "Claude"
-        case .codex: "Codex"
-        case .agy: "AGY"
-        case .pi: "Pi"
-        }
-    }
-}
-
 public typealias CanonicalSessionState = DeckState
 
 public enum MonitorLifecycle: String, Codable, Hashable, Sendable {
@@ -375,7 +348,7 @@ public struct MonitorSessionAggregate: Codable, Equatable, Hashable, Sendable {
             ?? instances.lazy.compactMap { $0.metadata.workspaceRoot?.nonEmptyTrimmed }.first
             ?? root?.metadata.cwd?.nonEmptyTrimmed
             ?? instances.lazy.compactMap { $0.metadata.cwd?.nonEmptyTrimmed }.first
-        return raw.map(T3Paths.normalizePath)
+        return raw.map(DeckProject.normalizePath)
     }
 
     public var activeProcessFingerprint: MonitorProcessFingerprint? {
@@ -470,8 +443,8 @@ public enum MonitorSessionProjector {
             return rawID
         }
         let remainder = rawID.dropFirst(harnessPrefix.count)
-        switch harness {
-        case .pi:
+        switch harness.definition?.nativeID {
+        case "omitPID":
             if let colon = remainder.firstIndex(of: ":") {
                 let firstSegment = remainder[..<colon]
                 if !firstSegment.isEmpty, firstSegment.allSatisfy(\.isASCIIWholeNumber) {
@@ -479,12 +452,12 @@ public enum MonitorSessionProjector {
                 }
             }
             return String(remainder)
-        case .claude:
+        case "firstSegment":
             if let colon = remainder.firstIndex(of: ":") {
                 return String(remainder[..<colon])
             }
             return String(remainder)
-        case .codex, .agy:
+        default:
             return String(remainder)
         }
     }
@@ -518,7 +491,7 @@ public enum MonitorSessionProjector {
                 aggregate: aggregate,
                 projectIndex: projectIndex,
                 acknowledged: acknowledged[id],
-                host: hosts.hostsBySessionID[id] ?? .statusOnly(kind: .unknownTerminal),
+                host: hosts.hostsBySessionID[id] ?? .statusOnly(kind: aggregate.harness.usesProcessHost ? .unknownTerminal : .observer),
                 hasPersistentHostEntry: aggregate.hasPersistentHost(in: persistent),
                 externalLink: hosts.externalLinksBySessionID[id]
             )

@@ -28,7 +28,7 @@ public enum SettingsPane: String, CaseIterable, Identifiable, Hashable, Sendable
     public var subtitle: String {
         switch self {
         case .general: "外观、菜单栏样式与启动方式"
-        case .harnesses: "连接 Claude Code、Codex、Antigravity、Pi 和 T3"
+        case .harnesses: "配置会话监控、只读插件和 T3 集成"
         case .workspaces: "管理工作区和常用会话的快捷入口"
         case .hardware: "设置 MADE90 顶部灯带和按键背光"
         case .automation: "设置全局快捷键和会话提醒"
@@ -89,8 +89,8 @@ public enum SettingsSearchIndex {
         SettingsSearchEntry(id: "launch-window", pane: .general, title: "启动时打开控制台", subtitle: "关闭后只显示菜单栏图标", keywords: ["startup", "launch", "window", "silent", "静默", "启动", "窗口", "主控制台"]),
         SettingsSearchEntry(id: "login-item", pane: .general, title: "登录时自动启动", subtitle: "登录 Mac 后启动 AgentDeck", keywords: ["login", "autostart", "boot", "smappservice", "开机", "自启", "登录"]),
 
-        // Harnesses (4-Harness Integration Health & Onboarding + T3 Host Integration)
-        SettingsSearchEntry(id: "harness-onboarding", pane: .harnesses, title: "接入 Agent", subtitle: "检查 Claude Code、Codex、Antigravity 和 Pi 的接入状态", keywords: ["harness", "claude", "codex", "agy", "antigravity", "pi", "hook", "extension", "setup", "uninstall", "backup", "agent-monitor", "接入", "健康", "备份", "卸载", "预览", "四端"]),
+        // Harnesses (Integration Health & Onboarding + T3 Host Integration)
+        SettingsSearchEntry(id: "harness-onboarding", pane: .harnesses, title: "接入 Agent", subtitle: "检查接入状态，配置或移除只读插件", keywords: ["harness", "hook", "extension", "setup", "uninstall", "backup", "agent-monitor", "接入", "健康", "备份", "卸载", "预览", "插件"] + HarnessDefinition.catalog.flatMap { [$0.id.rawValue, $0.displayName, $0.id.shortLabel] }),
         SettingsSearchEntry(id: "t3-host-integration", pane: .harnesses, title: "T3 集成", subtitle: "在 T3 中打开会话、发送指令或新建会话", keywords: ["t3", "t3code", "host", "deep link", "sqlite", "action", "宿主", "集成", "开关", "自动探测", "cli", "自动检测"]),
 
         // Workspaces & Anchors

@@ -651,7 +651,7 @@ final class Ticket4SeamsTests: XCTestCase {
         // 3. Main Dashboard DisplaySurface renders ALL 12 concurrent active sessions with Harness & workspace filtering
         XCTAssertEqual(dashboardSurface.items.count, 12, "Main Dashboard must project all 12 active sessions without 6-card cap")
         XCTAssertEqual(dashboardSurface.attentionItems.count, 4)
-        XCTAssertEqual(Set(dashboardSurface.activeHarnesses), Set(DeckHarness.allCases))
+        XCTAssertEqual(Set(dashboardSurface.activeHarnesses), Set([DeckHarness.claude, .codex, .agy, .pi]))
 
         dashboardSurface.selectedHarness = .claude
         XCTAssertEqual(dashboardSurface.items.map(\.id), ["claude:wait-b", "claude:work-1", "claude:work-5", "claude:stale-1"])

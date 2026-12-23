@@ -410,7 +410,7 @@ public struct DeckAnchor: Codable, Identifiable, Equatable, Hashable, Sendable {
             case "workspace":
                 let path = try container.decode(String.self, forKey: .path)
                 let host = try container.decodeIfPresent(DeckHostKind.self, forKey: .preferredHost) ?? .t3
-                self = .workspace(path: T3Paths.normalizePath(path), preferredHost: host)
+                self = .workspace(path: DeckProject.normalizePath(path), preferredHost: host)
             case "session":
                 let sid = try container.decode(String.self, forKey: .sessionId)
                 let hint = try container.decodeIfPresent(String.self, forKey: .titleHint)
@@ -429,7 +429,7 @@ public struct DeckAnchor: Codable, Identifiable, Equatable, Hashable, Sendable {
             switch self {
             case .workspace(let path, let preferredHost):
                 try container.encode("workspace", forKey: .kind)
-                try container.encode(T3Paths.normalizePath(path), forKey: .path)
+                try container.encode(DeckProject.normalizePath(path), forKey: .path)
                 try container.encode(preferredHost, forKey: .preferredHost)
             case .session(let sessionId, let titleHint):
                 try container.encode("session", forKey: .kind)
@@ -567,7 +567,7 @@ final class DeckAnchorMatcher {
 
     private func normalized(_ path: String) -> String {
         if let cached = paths[path] { return cached }
-        let value = T3Paths.normalizePath(path)
+        let value = DeckProject.normalizePath(path)
         paths[path] = value
         return value
     }

@@ -384,7 +384,7 @@ struct DashboardView: View {
                 Text("暂无活跃会话")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(DeckPalette.textPrimary)
-                Text("启动 Claude Code、Codex、Antigravity 或 Pi 后，会话会出现在这里。")
+                Text("启动已接入的 Agent 后，会话会出现在这里。")
                     .font(.system(size: 11.5))
                     .foregroundStyle(DeckPalette.textSecondary)
             }

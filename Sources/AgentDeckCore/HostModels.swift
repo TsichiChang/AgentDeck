@@ -15,6 +15,7 @@ public enum DeckHostKind: String, Codable, CaseIterable, Identifiable, Hashable,
     case iterm2
     case ghostty
     case unknownTerminal
+    case observer
 
     public var id: String { rawValue }
 
@@ -33,6 +34,7 @@ public enum DeckHostKind: String, Codable, CaseIterable, Identifiable, Hashable,
         case .iterm2: "iTerm2"
         case .ghostty: "Ghostty"
         case .unknownTerminal: "终端"
+        case .observer: "仅展示状态"
         }
     }
 
@@ -51,6 +53,7 @@ public enum DeckHostKind: String, Codable, CaseIterable, Identifiable, Hashable,
         case .iterm2: "iTerm2"
         case .ghostty: "Ghostty"
         case .unknownTerminal: "终端"
+        case .observer: "只读"
         }
     }
 
@@ -58,7 +61,7 @@ public enum DeckHostKind: String, Codable, CaseIterable, Identifiable, Hashable,
         switch self {
         case .t3, .codexDesktop, .tmux, .cmux, .wezterm, .kitty, .vscode, .cursor, .zed:
             true
-        case .terminalApp, .iterm2, .ghostty, .unknownTerminal:
+        case .terminalApp, .iterm2, .ghostty, .unknownTerminal, .observer:
             false
         }
     }
@@ -77,7 +80,7 @@ public enum DeckHostKind: String, Codable, CaseIterable, Identifiable, Hashable,
         case .terminalApp: "com.apple.Terminal"
         case .iterm2: "com.googlecode.iterm2"
         case .ghostty: "com.mitchellh.ghostty"
-        case .unknownTerminal: nil
+        case .unknownTerminal, .observer: nil
         }
     }
 }
@@ -202,6 +205,11 @@ public enum DeckHost: Codable, Equatable, Hashable, Sendable {
         return false
     }
 
+    var sessionTitle: String? {
+        if case .t3(let identity) = self { return identity.title?.nonEmptyTrimmed }
+        return nil
+    }
+
     public var t3ThreadId: String? {
         if case .t3(let identity) = self {
             return identity.threadId
@@ -295,23 +303,30 @@ public struct ResolvedSnapshotHosts: Equatable, Sendable {
     public var hostsBySessionID: [String: DeckHost]
     public var persistentHostSessionIDs: Set<String>
     public var externalLinksBySessionID: [String: String]
-    public var t3LastVisitedAtBySessionID: [String: Date]
+    public var lastVisitedAtBySessionID: [String: Date]
 
     public init(
         hostsBySessionID: [String: DeckHost] = [:],
         persistentHostSessionIDs: Set<String> = [],
         externalLinksBySessionID: [String: String] = [:],
-        t3LastVisitedAtBySessionID: [String: Date] = [:]
+        lastVisitedAtBySessionID: [String: Date] = [:]
     ) {
         self.hostsBySessionID = hostsBySessionID
         self.persistentHostSessionIDs = persistentHostSessionIDs
         self.externalLinksBySessionID = externalLinksBySessionID
-        self.t3LastVisitedAtBySessionID = t3LastVisitedAtBySessionID
+        self.lastVisitedAtBySessionID = lastVisitedAtBySessionID
     }
 }
 
 public protocol SessionHostResolving: Sendable {
+    var hasVisitChanges: Bool { get }
+    func setWorkspaceProbeUpdatedHandler(_ handler: (@Sendable () -> Void)?)
     func resolveHosts(for snapshot: MonitorSnapshot, t3Enabled: Bool) -> ResolvedSnapshotHosts
+}
+
+public extension SessionHostResolving {
+    var hasVisitChanges: Bool { false }
+    func setWorkspaceProbeUpdatedHandler(_ handler: (@Sendable () -> Void)?) {}
 }
 
 public struct PassthroughHostResolver: SessionHostResolving {

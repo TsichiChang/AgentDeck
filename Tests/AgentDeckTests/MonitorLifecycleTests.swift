@@ -11,7 +11,7 @@ final class MonitorLifecycleTests: XCTestCase {
             try FileManager.default.createDirectory(at: source.appendingPathComponent(dir), withIntermediateDirectories: true)
         }
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
-        for path in ["package.json", "bin/agent-monitor.js", "src/validators.cjs", "src/core.js", "src/setup/index.js"] {
+        for path in ["package.json", "bin/agent-monitor.js", "src/validators.cjs", "src/core.js", "src/harnesses.json", "src/setup/index.js"] {
             try Data().write(to: source.appendingPathComponent(path))
         }
         // Run this fixture in place of Node. The supervisor still creates the actual pipes and child process.

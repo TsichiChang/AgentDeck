@@ -783,7 +783,7 @@ struct MenuBarPopoverView: View {
                 .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(DeckPalette.textPrimary)
 
-            Text("启动 Claude Code、Codex、Antigravity 或 Pi 后即可查看。")
+            Text("启动已接入的 Agent 后即可查看。")
                 .font(.system(size: 11))
                 .foregroundStyle(DeckPalette.textSecondary)
                 .multilineTextAlignment(.center)

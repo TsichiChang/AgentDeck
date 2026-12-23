@@ -11,6 +11,8 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { serve } from '../../Vendor/agent-monitor/src/serve.js'
 import { sendOnce } from '../../Vendor/agent-monitor/src/transport.js'
+import { apply as observeDSH } from '../../Vendor/agent-monitor/src/adapters/dsh.js'
+import { HARNESSES, SCAN_HARNESSES } from '../../Vendor/agent-monitor/src/setup/constants.js'
 
 // This test process writes only to the private sockets created below.
 delete process.env.AGENT_MONITOR_DISABLED
@@ -54,6 +56,41 @@ async function startMonitor(t, mode, claudeScript) {
       assert(!existsSync(path))
     },
   }
+}
+
+for (const [profile, harness] of [['web', 'dsh'], ['desktop', 'dsh-desktop']]) {
+  test('DSH ' + profile + ' reports without scanning', { timeout: 5000 }, async t => {
+    assert(HARNESSES.includes(harness))
+    assert(!SCAN_HARNESSES.includes(harness))
+    const monitor = await startMonitor(t, 'daemon')
+    const bus = new EventEmitter()
+    const session = { id: 'session', header: { cwd: '/project' } }
+    const previous = process.env.AGENT_MONITOR_SOCKET
+    let dispose
+    try {
+      process.env.AGENT_MONITOR_SOCKET = monitor.path
+      observeDSH({
+        profileContext: { name: profile },
+        agents: { list: () => [{ id: session.id, session, status: 'running' }] },
+        typertGateway: { getPendingRemoteEvents: () => [{ agentId: session.id, event: 'user-questions/request' }] },
+        on: (name, fn) => bus.on(name, fn),
+        effect(start) { dispose = start() },
+      })
+      const [waiting] = await monitor.next()
+      assert.equal(waiting.session_id, harness + ':session')
+      assert.equal(waiting.aggregated_state, 'waiting_input')
+      assert.equal(waiting.root_reason, 'user_question')
+      bus.emit('session/event', session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+      const [done] = await monitor.next()
+      assert.equal(done.aggregated_state, 'finished')
+      assert.equal(done.instances[0].lifecycle, 'alive')
+    } finally {
+      if (previous === undefined) delete process.env.AGENT_MONITOR_SOCKET
+      else process.env.AGENT_MONITOR_SOCKET = previous
+      await dispose?.()
+    }
+    await monitor.stop()
+  })
 }
 
 for (const mode of ['serve', 'daemon']) {

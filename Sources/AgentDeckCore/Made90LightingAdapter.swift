@@ -383,8 +383,7 @@ public enum Made90AmbientCheck {
 
     private static func demoSession(id: String, state: DeckState) -> DeckSession {
         DeckSession(
-            sessionId: "claude:\(id)",
-            harness: .claude,
+            sessionId: "demo:\(id)",
             state: state,
             title: id,
             project: DeckProject(path: "/tmp/demo")

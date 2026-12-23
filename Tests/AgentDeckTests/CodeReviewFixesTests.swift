@@ -966,6 +966,7 @@ final class CodeReviewFixesTests: XCTestCase {
             "bin/agent-monitor.js": "#!/usr/bin/env node\nconsole.log('ok')\n",
             "src/validators.cjs": "module.exports = {}\n",
             "src/core.js": "export class MonitorCore {}\n",
+            "src/harnesses.json": "[]\n",
             "src/serve.js": "export async function serve() {}\n",
             "src/setup/index.js": "export const HARNESSES = ['claude','codex','agy','pi']\n",
             "src/adapters/codex/scan.js": "export async function scan() { return ['v1'] }\n",

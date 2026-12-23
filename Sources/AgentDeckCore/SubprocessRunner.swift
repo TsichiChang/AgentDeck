@@ -284,7 +284,7 @@ public enum T3Paths {
     public static let bundleIdentifier = "com.t3tools.t3code"
 
     public static func normalizePath(_ raw: String) -> String {
-        URL(fileURLWithPath: (raw as NSString).expandingTildeInPath).standardizedFileURL.path
+        DeckProject.normalizePath(raw)
     }
 
     public static func matchesT3BundleIdentifier(_ raw: String?) -> Bool {

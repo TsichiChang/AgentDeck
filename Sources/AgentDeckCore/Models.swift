@@ -1,6 +1,28 @@
+import CryptoKit
 import Foundation
 
 public struct DeckProject: Codable, Identifiable, Hashable, Sendable {
+    static func normalizePath(_ raw: String) -> String {
+        URL(fileURLWithPath: (raw as NSString).expandingTildeInPath).standardizedFileURL.path
+    }
+
+    /// Stable RFC 4122-shaped deterministic UUID for non-UUID SQLite `project_id` or workspace paths.
+    static func stableProjectID(rawID: String?, normalizedPath: String) -> UUID {
+        if let rawID, let parsed = UUID(uuidString: rawID) {
+            return parsed
+        }
+        let seed = rawID.flatMap { $0.isEmpty ? nil : $0 } ?? normalizedPath
+        var digest = Array(SHA256.hash(data: Data(("agentdeck.project:" + seed).utf8)))
+        digest[6] = (digest[6] & 0x0F) | 0x50
+        digest[8] = (digest[8] & 0x3F) | 0x80
+        return UUID(uuid: (
+            digest[0], digest[1], digest[2], digest[3],
+            digest[4], digest[5], digest[6], digest[7],
+            digest[8], digest[9], digest[10], digest[11],
+            digest[12], digest[13], digest[14], digest[15]
+        ))
+    }
+
     static let unspecifiedPath = "未指定工作区"
     public var id: UUID = UUID()
     public var path: String
@@ -24,7 +46,7 @@ struct DeckProjectIndex {
 
     init(_ projects: [DeckProject]) {
         self.projects = Dictionary(
-            projects.map { (T3Paths.normalizePath($0.path), $0) },
+            projects.map { (DeckProject.normalizePath($0.path), $0) },
             uniquingKeysWith: { first, _ in first }
         )
     }
@@ -33,11 +55,11 @@ struct DeckProjectIndex {
         guard let raw = workspacePath?.nonEmptyTrimmed else {
             let fallbackPath = DeckProject.unspecifiedPath
             return DeckProject(
-                id: T3HostActionService.stableProjectID(rawID: "unspecified-workspace", normalizedPath: fallbackPath),
+                id: DeckProject.stableProjectID(rawID: "unspecified-workspace", normalizedPath: fallbackPath),
                 path: fallbackPath
             )
         }
-        let normalized = T3Paths.normalizePath(raw)
+        let normalized = DeckProject.normalizePath(raw)
         var candidate = normalized
         while true {
             if let project = projects[candidate] { return project }
@@ -45,7 +67,7 @@ struct DeckProjectIndex {
             candidate.removeSubrange(slash...)
         }
         return DeckProject(
-            id: T3HostActionService.stableProjectID(rawID: nil, normalizedPath: normalized),
+            id: DeckProject.stableProjectID(rawID: nil, normalizedPath: normalized),
             path: normalized
         )
     }
@@ -217,7 +239,7 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
     public init(
         sessionId: String,
         nativeSessionId: String? = nil,
-        harness: DeckHarness = .claude,
+        harness: DeckHarness? = nil,
         state: DeckState,
         lifecycle: MonitorLifecycle = .alive,
         reason: String = "unknown",
@@ -245,6 +267,7 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
         hasUnseenFinished: Bool? = nil,
         externalLink: String? = nil
     ) {
+        let harness = harness ?? DeckHarness(rawValue: String(sessionId.prefix { $0 != ":" })) ?? DeckHarness(rawValue: "unknown")!
         let resolvedNative = nativeSessionId
             ?? MonitorSessionProjector.extractNativeSessionID(from: rootInstanceId ?? sessionId, harness: harness)
         let resolvedWorkspace = workspaceRoot?.nonEmptyTrimmed ?? cwd?.nonEmptyTrimmed
@@ -256,7 +279,7 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
         self.state = state
         self.lifecycle = lifecycle
         self.reason = reason
-        self.title = Self.resolveTitle(host: host, title: title, project: resolvedProject)
+        self.title = Self.resolveTitle(host: host, title: title, project: resolvedProject, nativeID: resolvedNative)
         self.summary = summary
         self.cwd = cwd?.nonEmptyTrimmed
         self.workspaceRoot = workspaceRoot?.nonEmptyTrimmed
@@ -380,7 +403,7 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
         self.state = state
         self.lifecycle = aggregate.isAlive ? .alive : .ended
         self.reason = reason
-        self.title = Self.resolveTitle(host: host, title: title, project: project)
+        self.title = Self.resolveTitle(host: host, title: title, project: project, nativeID: aggregate.nativeSessionID)
         self.summary = summary
         self.cwd = cwd
         self.workspaceRoot = workspaceRoot
@@ -406,11 +429,11 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
         self.externalLink = externalLink ?? host.deepLink
     }
 
-    private static func resolveTitle(host: DeckHost, title: String?, project: DeckProject) -> String {
-        if case .t3(let identity) = host, let threadTitle = identity.title?.nonEmptyTrimmed {
-            return threadTitle
-        }
-        return title?.nonEmptyTrimmed ?? project.workspaceName ?? "未命名会话"
+    private static func resolveTitle(host: DeckHost, title: String?, project: DeckProject, nativeID: String) -> String {
+        if let title = host.sessionTitle ?? title?.nonEmptyTrimmed { return title }
+        let workspace = project.workspaceName ?? "未命名会话"
+        // Read-only plugins may omit titles and prompts for several sessions in one directory.
+        return host.kind == .observer ? "\(workspace) · \(nativeID.suffix(8))" : workspace
     }
 
     public static func resolveProject(workspacePath: String?, projects: [DeckProject]) -> DeckProject {

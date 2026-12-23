@@ -32,12 +32,12 @@ final class MonitorDaemon: @unchecked Sendable {
             hostScript,
             "daemon",
             "--scan-interval-ms",
-            String(configuration.scanIntervalMilliseconds),
-            "--harnesses",
-            configuration.watchedHarnesses.isEmpty
-                ? "none"
-                : configuration.watchedHarnesses.map(\.rawValue).joined(separator: ",")
+            String(configuration.scanIntervalMilliseconds)
         ])
+        // Omit the flag to use the monitor's scanner catalog. [] disables all scans.
+        if let watched = configuration.watchedHarnesses {
+            args += ["--harnesses", watched.isEmpty ? "none" : watched.map(\.rawValue).joined(separator: ",")]
+        }
         if let socketPath = configuration.socketPath {
             args.append(contentsOf: ["--socket", socketPath])
         }

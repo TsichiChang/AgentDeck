@@ -1,4 +1,3 @@
-import CryptoKit
 import Darwin
 import Foundation
 import SQLite3
@@ -106,21 +105,8 @@ public struct T3HostActionService: T3Serving, Sendable {
         T3Paths.normalizePath(raw)
     }
 
-    /// Stable RFC 4122-shaped deterministic UUID for non-UUID SQLite `project_id` or workspace paths.
     public static func stableProjectID(rawID: String?, normalizedPath: String) -> UUID {
-        if let rawID, let parsed = UUID(uuidString: rawID) {
-            return parsed
-        }
-        let seed = (rawID?.isEmpty == false ? rawID! : normalizedPath)
-        var digest = Array(SHA256.hash(data: Data(("agentdeck.project:" + seed).utf8)))
-        digest[6] = (digest[6] & 0x0F) | 0x50
-        digest[8] = (digest[8] & 0x3F) | 0x80
-        return UUID(uuid: (
-            digest[0], digest[1], digest[2], digest[3],
-            digest[4], digest[5], digest[6], digest[7],
-            digest[8], digest[9], digest[10], digest[11],
-            digest[12], digest[13], digest[14], digest[15]
-        ))
+        DeckProject.stableProjectID(rawID: rawID, normalizedPath: normalizedPath)
     }
 
     /// Strictly read-only discovery of active T3 project folders from T3 Code's local database.

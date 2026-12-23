@@ -617,7 +617,7 @@ final class Ticket3SeamsTests: XCTestCase {
     // MARK: - Seam 5: Isolated 4-Harness Health Check, Preview, Backup, Setup, Uninstall & Settings Search
 
     @MainActor
-    func testFourHarnessSetupBridgeInspectsPreviewsBacksUpAppliesAndUninstallsInIsolatedTempHome() async throws {
+    func testManagedHarnessSetupBridgeInspectsPreviewsBacksUpAppliesAndUninstallsInIsolatedTempHome() async throws {
         let sandbox = FileManager.default.temporaryDirectory
             .appendingPathComponent("agentdeck-t3-seam5-\(UUID().uuidString)", isDirectory: true)
         let fakeHome = sandbox.appendingPathComponent("home", isDirectory: true)
@@ -671,10 +671,15 @@ final class Ticket3SeamsTests: XCTestCase {
             )
         )
 
-        // 1. Initial health inspection across all 4 Harnesses (claude, codex, agy, pi)
+        // 1. Initial health inspection across all managed tools
+        let dsh = try XCTUnwrap(DeckHarness(rawValue: "dsh"))
+        let dshPatch = fakeHome.appendingPathComponent(".dsh/profiles/web/cordis.patch.yml")
+        let desktop = try XCTUnwrap(DeckHarness(rawValue: "dsh-desktop"))
+        let desktopPatch = fakeHome.appendingPathComponent(".dsh/profiles/desktop/cordis.patch.yml")
         let initialReport = try await setupService.inspect()
         XCTAssertEqual(initialReport.repo.status, "ready")
-        XCTAssertEqual(initialReport.harnesses.map(\.harness), [.claude, .codex, .agy, .pi])
+        XCTAssertEqual(initialReport.harnesses.map(\.harness), [.claude, .codex, .agy, .pi, dsh, desktop])
+        XCTAssertEqual(initialReport.harnesses.first { $0.harness == desktop }?.usesCLI, false)
         XCTAssertTrue(initialReport.harnesses.allSatisfy { $0.status == .notInstalled })
         XCTAssertNotNil(initialReport.harnesses.first { $0.harness == .claude }?.executablePath)
         XCTAssertNotNil(initialReport.harnesses.first { $0.harness == .codex }?.executablePath)
@@ -694,10 +699,37 @@ final class Ticket3SeamsTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: claudeSettingsURL, encoding: .utf8), originalClaudeJSON)
         XCTAssertFalse(FileManager.default.fileExists(atPath: fakeHome.appendingPathComponent(".codex/hooks.json").path))
 
-        // 3. One-click Setup via HarnessOnboardingController: writes all 4 Harnesses, backs up existing file, preserves user settings
+        // 3. One-click Setup via HarnessOnboardingController
         let controller = HarnessOnboardingController(service: setupService)
         await controller.refresh()
-        XCTAssertEqual(controller.report?.harnesses.count, 4)
+        XCTAssertEqual(controller.report?.harnesses.count, initialReport.harnesses.count)
+        await controller.previewSetup(for: [dsh])
+        XCTAssertEqual(controller.activePreviewPlan?.files.map(\.action), [.create])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dshPatch.path))
+        await controller.confirmActivePreview()
+        XCTAssertNil(controller.errorMessage)
+        XCTAssertEqual(controller.report?.harnesses.count, initialReport.harnesses.count)
+        XCTAssertEqual(controller.installedCount, 1)
+        let pluginConfig = try String(contentsOf: dshPatch, encoding: .utf8)
+        XCTAssertTrue(pluginConfig.contains(syncedDir.appendingPathComponent("src/adapters/dsh.js").path))
+        await controller.applySetup(for: [dsh])
+        XCTAssertNil(controller.errorMessage)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: desktopPatch.path))
+        await controller.previewSetup(for: [desktop])
+        XCTAssertEqual(controller.activePreviewPlan?.files.map(\.path), [desktopPatch.path])
+        await controller.confirmActivePreview()
+        XCTAssertNil(controller.errorMessage)
+        XCTAssertEqual(controller.installedCount, 2)
+        let desktopConfig = try String(contentsOf: desktopPatch, encoding: .utf8)
+        XCTAssertTrue(desktopConfig.contains("src/adapters/dsh.js"))
+        XCTAssertEqual(try String(contentsOf: dshPatch, encoding: .utf8), pluginConfig)
+        await controller.applyUninstall(for: [dsh])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dshPatch.path))
+        XCTAssertEqual(try String(contentsOf: desktopPatch, encoding: .utf8), desktopConfig)
+        XCTAssertEqual(controller.report?.harnesses.first { $0.harness == desktop }?.status, .installed)
+        await controller.applyUninstall(for: [desktop])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: desktopPatch.path))
+        XCTAssertEqual(controller.installedCount, 0)
 
         await controller.previewSetup()
         XCTAssertNotNil(controller.activePreviewPlan)
@@ -724,6 +756,8 @@ final class Ticket3SeamsTests: XCTestCase {
         XCTAssertNil(controller.errorMessage)
         let postUninstallReport = try XCTUnwrap(controller.report)
         XCTAssertTrue(postUninstallReport.harnesses.allSatisfy { $0.status == .notInstalled })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dshPatch.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: desktopPatch.path))
         let restoredClaudeObj = try XCTUnwrap(
             JSONSerialization.jsonObject(with: Data(contentsOf: claudeSettingsURL)) as? [String: Any]
         )
@@ -735,8 +769,8 @@ final class Ticket3SeamsTests: XCTestCase {
             FileManager.default.fileExists(atPath: fakeHome.appendingPathComponent(".pi/agent/extensions/agent-monitor.js").path)
         )
 
-        // 5. Settings search index exposes 4-Harness onboarding and retires obsolete T3 polling interval
-        for query in ["claude", "codex", "agy", "pi", "harness"] {
+        // 5. Settings search index exposes onboarding and retires obsolete T3 polling interval
+        for query in ["claude", "codex", "agy", "pi", "dsh", "harness"] {
             XCTAssertTrue(
                 SettingsSearchIndex.search(query).contains { $0.pane == .harnesses },
                 "SettingsSearchIndex must locate .harnesses pane for query '\(query)'"

@@ -293,11 +293,14 @@ public final class DashboardSurfaceModel: ObservableObject, DisplaySurface {
 
     public func render(snapshot: DeckSurfaceSnapshot) {
         self.snapshot = snapshot
+        if let selectedHarness, !snapshot.sessions.contains(where: { $0.harness == selectedHarness }) {
+            self.selectedHarness = nil
+        }
     }
 
     public var activeHarnesses: [DeckHarness] {
         let present = Set(snapshot.sessions.map(\.harness))
-        return DeckHarness.allCases.filter { present.contains($0) }
+        return present.sorted { $0.rawValue < $1.rawValue }
     }
 
     public var activeHostKinds: [DeckHostKind] {

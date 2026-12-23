@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 
-import { HARNESSES } from './src/setup/constants.js'
+import { HARNESSES, SCAN_HARNESSES } from './src/setup/constants.js'
 import { serve } from './src/serve.js'
 
-const SUPPORTED_SCAN_HARNESSES = new Set(['claude', 'codex', 'agy'])
+const SUPPORTED_SCAN_HARNESSES = new Set(SCAN_HARNESSES)
 
 function parseDaemonArgs(args) {
   let path

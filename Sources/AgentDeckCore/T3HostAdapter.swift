@@ -66,6 +66,7 @@ public struct T3IdentityCatalog: Equatable, Sendable {
 
     public func match(harness: DeckHarness, nativeSessionIDs: [String]) -> T3IdentityMatch? {
         let expectedDrivers = Self.expectedT3Drivers(for: harness)
+        guard !expectedDrivers.isEmpty else { return nil }
         for rawId in nativeSessionIDs {
             guard let candidate = rawId.nonEmptyTrimmed else { continue }
             for driver in expectedDrivers {
@@ -86,17 +87,18 @@ public struct T3IdentityCatalog: Equatable, Sendable {
     }
 
     public static func expectedT3Drivers(for harness: DeckHarness) -> [String] {
-        switch harness {
-        case .claude: ["claudeagent", "claude"]
-        case .codex: ["codex"]
-        case .agy: ["antigravity", "agy"]
-        case .pi: ["pi"]
-        }
+        guard harness.usesProcessHost else { return [] }
+        return (harness.definition?.driverAliases ?? []) + [harness.rawValue]
     }
 }
 
 public protocol T3IdentityReading: Sendable {
+    var needsRefresh: Bool { get }
     func snapshot() -> T3IdentityCatalog
+}
+
+public extension T3IdentityReading {
+    var needsRefresh: Bool { false }
 }
 
 public struct NoopT3IdentityReader: T3IdentityReading {
@@ -132,7 +134,7 @@ public final class T3SQLiteIdentityReader: T3IdentityReading, @unchecked Sendabl
         [databasePath, databasePath + "-wal", environmentIdPath]
     }
 
-    var needsRefresh: Bool { cache.needsRefresh(watchedPaths: watchedPaths) }
+    public var needsRefresh: Bool { cache.needsRefresh(watchedPaths: watchedPaths) }
 
     public func snapshot() -> T3IdentityCatalog {
         cache.value(watchedPaths: watchedPaths) {

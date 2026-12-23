@@ -6,8 +6,9 @@
 
 ## 核心特性
 
-- **四端 Harness 统一观测真相源（内置 `agent-monitor`）**：
-  - 原生汇聚 **Claude Code**、**Codex**、**Antigravity (AGY)** 与 **Pi** 四端 **Harness** 的本地活跃 **Session**，统一收敛为规范六态：`idle`、`working`、`waiting_input`、`finished`、`error`、`stale`（自动聚合子代理状态与待处理阻塞摘要）。
+- **通过内置的 `agent-monitor` 观察本机会话**
+  - 支持 Claude Code、Codex、Antigravity、Pi 和 [DeepSeek Harness Web 与 Desktop](#接入-dsh-web-与-desktop)。控制台根据收到的会话生成筛选项。符合协议的新工具即使还没有显示名，也能以原始标识出现在列表和待处理队列中。
+  - 监控层汇总子代理和待处理请求，统一输出 `idle`、`working`、`waiting_input`、`finished`、`error`、`stale` 六种状态。
   - `AgentDeck.app` 内嵌自包含 Node 运行时（`>= 22.5`）与 `agent-monitor` 守护服务，在全新 macOS 机器上直接运行。可在「设置 → 接入 Agent」检查接入状态、预览改动或移除接入配置。写入前自动备份原文件。
 - **跨宿主公开接口精准路由（Host Routing）与可选 T3 Host Action**：
   - 解耦底层 **Harness** 与外层会话宿主（**Host**），仅通过各宿主官方公开 CLI 与 URL Scheme 静默聚焦到具体会话窗口/分屏（零 AppleScript）：支持 **T3 Code**（`t3code://` / `t3 app`）、**Codex Desktop**（`codex app`）、**tmux**、**cmux**、**WezTerm**、**kitty**、**VS Code**、**Cursor** 与 **Zed**；无公开定向接口的终端（Terminal.app / iTerm2 / Ghostty / Warp）诚实降级为仅状态展示。
@@ -36,6 +37,15 @@ open dist/AgentDeck.app
 ```sh
 open -a "$PWD/dist/AgentDeck.app" --args --project /path/to/workspace
 ```
+
+### 接入 DSH Web 与 Desktop
+
+打开「设置 → 接入 Agent」，在需要的客户端旁点「接入」。两端可以分别预览、接入、更新和移除。
+
+- **DeepSeek Harness Web** 在下次运行 `dsh web` 时生效。已启动的服务请重启一次，去掉之前用于加载监控插件的 `--patch`。
+- **DeepSeek Harness Desktop** 在完全退出并重新打开应用后生效，无需安装命令行工具。
+
+AgentDeck 只在所选客户端的配置中登记只读插件，写入前备份已有文件。控制台按端筛选会话，审批和提问仍在 DSH 处理。详见[接入和卸载说明](docs/dsh-integration-research.md)。
 
 ### 在菜单栏后方显示会话灯光
 
@@ -87,7 +97,7 @@ swift test -c release --filter ProjectionPerformanceTests
 
 [agent-monitor](https://github.com/TsichiChang/agent-monitor) 是独立仓库。Agent Deck 直接跟踪 [`Vendor/agent-monitor/`](Vendor/agent-monitor/) 下的源码副本，构建时把它打进应用。两个仓库的提交和推送互相独立。
 
-内置监控基于上游 [`2278443`](https://github.com/TsichiChang/agent-monitor/commit/2278443a3bb3dbe68541b2544d7b780ce2032fac)。修改通用逻辑时，在独立仓库运行 `npm test`，同步相关文件后在 Agent Deck 运行 `./test.sh`。保留 Agent Deck 的 `agentdeck-*.mjs` 宿主入口、Hook 调用进程识别和无需 Python 的 Codex 扫描实现。
+内置监控基于上游 [`5275c33`](https://github.com/TsichiChang/agent-monitor/commit/5275c3336cd0672767287903711f168cfd701492)。修改通用逻辑时，在独立仓库运行 `npm test`，同步相关文件后在 Agent Deck 运行 `./test.sh`。保留 Agent Deck 的 `agentdeck-*.mjs` 宿主入口、Hook 调用进程识别和无需 Python 的 Codex 扫描实现。
 
 ### 核对 T3 的工作状态
 
@@ -122,7 +132,8 @@ swift package unedit swift-melgeek-made90
 | [`Sources/AgentDeckCore/SubprocessRunner.swift`](Sources/AgentDeckCore/SubprocessRunner.swift) | 统一有界子进程执行器（无管道死锁、结构化取消 `SIGTERM→SIGKILL`）、`T3Paths` 路径发现与只读 WAL SQLite 快照缓存 |
 | [`Sources/AgentDeckCore/AgentMonitorRuntime.swift`](Sources/AgentDeckCore/AgentMonitorRuntime.swift) | 选择 Node，检查并同步运行文件。每次订阅分别管理进程启动、停止和异常重启 |
 | [`Sources/AgentDeckCore/MonitorDaemon.swift`](Sources/AgentDeckCore/MonitorDaemon.swift) | 读取单个子进程的输出，按行解码快照，读完剩余输出再报告断开 |
-| [`Sources/AgentDeckCore/AgentMonitorSetup.swift`](Sources/AgentDeckCore/AgentMonitorSetup.swift) | 四端 Harness 接入健康检测、变更计划预览（dry-run）、自动备份、一键写入与无损卸载模型 |
+| [`Sources/AgentDeckCore/DeckHarness.swift`](Sources/AgentDeckCore/DeckHarness.swift) | 校验工具标识，按 [`harnesses.json`](Vendor/agent-monitor/src/harnesses.json) 补充名称、宿主识别规则和插件启动命令 |
+| [`Sources/AgentDeckCore/AgentMonitorSetup.swift`](Sources/AgentDeckCore/AgentMonitorSetup.swift) | 检测接入状态，预览配置变更，备份、写入或卸载受管配置 |
 | [`Sources/AgentDeckCore/MonitorModels.swift`](Sources/AgentDeckCore/MonitorModels.swift) | `agent-monitor` NDJSON 协议模型、规范六态聚合结构 `MonitorSessionAggregate` 与活跃会话投影器 |
 | [`Sources/AgentDeckCore/Models.swift`](Sources/AgentDeckCore/Models.swift) | 跨端领域模型 `DeckSession`、确认水位线、跨时区 RFC 3339 时间戳比较与 `ActionIntent` |
 | [`Sources/AgentDeckCore/HostModels.swift`](Sources/AgentDeckCore/HostModels.swift) | `DeckHostKind`、`DeckHost` 路由载荷、`T3ThreadIdentity` 与本机 T3 可用性探测 `LocalT3AvailabilityDetector` |
@@ -154,7 +165,7 @@ swift package unedit swift-melgeek-made90
 | [`Sources/AgentDeckCore/MenuBarController.swift`](Sources/AgentDeckCore/MenuBarController.swift) | 动态菜单栏图标表面（`StatusBarIconSurface`）、非抢焦浮窗定位、键盘监听与右键快捷菜单 |
 | [`Sources/AgentDeckCore/MenuBarPopoverView.swift`](Sources/AgentDeckCore/MenuBarPopoverView.swift) | 菜单栏双层会话视图（`PopoverInteractionModel`：顶部待处理队列 + 并发会话列表）与内联指令抽屉 |
 | [`Sources/AgentDeckCore/SettingsWindowController.swift`](Sources/AgentDeckCore/SettingsWindowController.swift) | 独立 macOS 设置窗口控制器、全文搜索索引 `SettingsSearchIndex` 与 `SMAppService` 开机自启管理 |
-| [`Sources/AgentDeckCore/SettingsView.swift`](Sources/AgentDeckCore/SettingsView.swift) | 预设动作编辑器（`CommandsView`）与七分区原生设置界面（含四端 Harness 接入向导、Anchor 工作台与自由热键录制器） |
+| [`Sources/AgentDeckCore/SettingsView.swift`](Sources/AgentDeckCore/SettingsView.swift) | 预设动作编辑器（`CommandsView`）与七分区原生设置界面（含工具接入向导和只读插件、Anchor 工作台与自由热键录制器） |
 
 ## 许可证
 

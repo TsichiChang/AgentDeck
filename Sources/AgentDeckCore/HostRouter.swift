@@ -200,7 +200,7 @@ public struct HostRouter: HostRouting, Sendable {
         guard let trimmed = workspacePath.nonEmptyTrimmed else {
             return .failed(host: preferredHost, message: "工作区路径为空，无法打开。")
         }
-        let normalized = T3Paths.normalizePath(trimmed)
+        let normalized = DeckProject.normalizePath(trimmed)
 
         switch preferredHost {
         case .t3:
@@ -282,7 +282,7 @@ public struct HostRouter: HostRouting, Sendable {
                 workspacePath: normalized
             )
 
-        case .terminalApp, .iterm2, .ghostty, .unknownTerminal:
+        case .terminalApp, .iterm2, .ghostty, .unknownTerminal, .observer:
             return .statusOnly(hostName: preferredHost.displayName, message: DeckHost.statusOnlyHint)
 
         case .tmux, .cmux, .wezterm, .kitty:
@@ -546,7 +546,7 @@ public struct HostRouter: HostRouting, Sendable {
             }
             return .failed(host: kind, message: "缺少工作区路径，无法定位 \(kind.displayName) 窗口。")
         }
-        let normalized = T3Paths.normalizePath(rawPath)
+        let normalized = DeckProject.normalizePath(rawPath)
         guard let exe = backend.resolveExecutable(named: cliName, candidates: candidates) else {
             if let bundleId = kind.bundleIdentifier,
                await backend.openURL(URL(fileURLWithPath: normalized), applicationBundleIdentifier: bundleId) {

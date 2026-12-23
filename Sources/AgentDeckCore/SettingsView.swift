@@ -1210,7 +1210,7 @@ struct SettingsWindowView: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    // MARK: - Pane 2: 4-Harness Health Check & One-Click Onboarding
+    // MARK: - Pane 2: Managed setup and per-launch plugins
 
     private var harnessesPane: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -1220,13 +1220,13 @@ struct SettingsWindowView: View {
                 icon: "point.3.connected.trianglepath.dotted",
                 trailing: {
                     HStack(spacing: 6) {
-                        Button("预览全部") {
+                        Button("预览批量接入") {
                             Task { await harnessOnboarding.previewSetup() }
                         }
                         .buttonStyle(DeckSecondaryButtonStyle(compact: true))
                         .disabled(harnessOnboarding.isBusy)
 
-                        Button("全部接入") {
+                        Button("批量接入") {
                             Task {
                                 await harnessOnboarding.applySetup()
                                 if harnessOnboarding.errorMessage == nil {
@@ -1288,7 +1288,7 @@ struct SettingsWindowView: View {
                     if let report = harnessOnboarding.report {
                         VStack(spacing: 9) {
                             ForEach(report.harnesses) { item in
-                                harnessStatusRow(item)
+                                harnessStatusRow(item, runtime: report.repo.repoDir)
                             }
                         }
 
@@ -1322,12 +1322,43 @@ struct SettingsWindowView: View {
                     .strokeBorder(highlightGlow(["harness-onboarding"]), lineWidth: 2)
             )
 
+            if let report = harnessOnboarding.report {
+                ForEach(HarnessDefinition.catalog) { definition in
+                    if !report.harnesses.contains(where: { $0.harness == definition.id }),
+                       let command = definition.launchCommand(runtime: report.repo.repoDir) {
+                        pluginCard(definition, command: command)
+                    }
+                }
+            }
             t3HostIntegrationCard
         }
         .task {
             if harnessOnboarding.report == nil {
                 await harnessOnboarding.refresh()
             }
+        }
+    }
+
+    private func pluginCard(_ definition: HarnessDefinition, command: String) -> some View {
+        StudioSectionCard(
+            "\(definition.displayName) · 只读插件",
+            subtitle: "在项目目录中运行下方命令，仅本次启动生效。批量接入不会修改此工具的配置。",
+            icon: "puzzlepiece.extension",
+            trailing: {
+                Button("复制启动命令") {
+                    NSPasteboard.general.clearContents()
+                    if NSPasteboard.general.setString(command, forType: .string) {
+                        navigation.showNotice("已复制 \(definition.id.shortLabel) 启动命令")
+                    }
+                }
+                .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+            }
+        ) {
+            Text(command)
+                .font(.system(size: 11, design: .monospaced))
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -1410,7 +1441,7 @@ struct SettingsWindowView: View {
         }
     }
 
-    private func harnessStatusRow(_ item: HarnessInspection) -> some View {
+    private func harnessStatusRow(_ item: HarnessInspection, runtime: String) -> some View {
         let color = harnessStatusColor(item.status)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 9) {
@@ -1425,7 +1456,7 @@ struct SettingsWindowView: View {
                             textColor: item.status == .notInstalled ? DeckPalette.textSecondary : color
                         )
                     }
-                    if item.executablePath == nil {
+                    if item.usesCLI != false && item.executablePath == nil {
                         Text("未找到命令行工具，可先配置接入。")
                             .font(.system(size: 10.5))
                             .foregroundStyle(DeckPalette.textSecondary)
@@ -1451,7 +1482,8 @@ struct SettingsWindowView: View {
                             }
                         }
                         .buttonStyle(DeckProminentButtonStyle(compact: true))
-                        .disabled(harnessOnboarding.isBusy || item.status == .invalidConfig)
+                        .disabled(harnessOnboarding.isBusy || item.status == .invalidConfig
+                                  || (item.status == .conflict && item.files.allSatisfy { $0.status == .conflict }))
                     }
 
                     if item.hasManagedConfig {
@@ -1467,6 +1499,13 @@ struct SettingsWindowView: View {
                         .disabled(harnessOnboarding.isBusy)
                     }
                 }
+            }
+
+            if let hint = item.harness.definition?.setupHint {
+                Text(hint)
+                    .font(.system(size: 11))
+                    .foregroundStyle(DeckPalette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             ForEach(item.files, id: \.path) { file in
@@ -1486,6 +1525,16 @@ struct SettingsWindowView: View {
                         }
                         ForEach(item.files, id: \.path) { file in
                             Text("\(file.role)  \(file.path)")
+                        }
+                        if item.status == .notInstalled,
+                           let command = item.harness.definition?.launchCommand(runtime: runtime) {
+                            Button("复制仅本次生效的启动命令") {
+                                NSPasteboard.general.clearContents()
+                                if NSPasteboard.general.setString(command, forType: .string) {
+                                    navigation.showNotice("已复制 \(item.harness.shortLabel) 临时启动命令")
+                                }
+                            }
+                            .buttonStyle(DeckSecondaryButtonStyle(compact: true))
                         }
                     }
                     .font(.system(size: 10.5, design: .monospaced))

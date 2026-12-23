@@ -59,7 +59,7 @@ public final class DeckStore: ObservableObject {
     private let t3AvailabilityDetector: any T3AvailabilityDetecting
     private let persistence: PreferenceStore
     private var monitorTask: Task<Void, Never>?
-    private var t3VisitTask: Task<Void, Never>?
+    private var hostVisitTask: Task<Void, Never>?
     private var monitorTaskGeneration: UInt64 = 0
     private var monitoringRequested = false
     private var ambientHardwareCancellable: AnyCancellable?
@@ -103,12 +103,10 @@ public final class DeckStore: ObservableObject {
         surfaceSnapshot = buildSurfaceSnapshot(ambientHardwareActive: false)
         registerSurface(dashboardSurface)
 
-        if let liveResolver = hostResolver as? HostResolver {
-            liveResolver.setWorkspaceProbeUpdatedHandler { [weak self] in
-                Task { @MainActor [weak self] in
-                    guard let self, let snapshot = self.latestSnapshot else { return }
-                    self.ingestSnapshot(snapshot)
-                }
+        hostResolver.setWorkspaceProbeUpdatedHandler { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, let snapshot = self.latestSnapshot else { return }
+                self.ingestSnapshot(snapshot)
             }
         }
 
@@ -278,7 +276,7 @@ public final class DeckStore: ObservableObject {
     }
 
     private func publishBoardUpdate() {
-        updateT3VisitMonitoring()
+        updateHostVisitMonitoring()
         refreshSurfaceSnapshot(broadcast: true)
         didUpdate?()
     }
@@ -325,7 +323,7 @@ public final class DeckStore: ObservableObject {
 
     public func startMonitoring() {
         monitoringRequested = true
-        updateT3VisitMonitoring()
+        updateHostVisitMonitoring()
         guard monitorTask == nil else { return }
         monitorTaskGeneration &+= 1
         let generation = monitorTaskGeneration
@@ -352,7 +350,7 @@ public final class DeckStore: ObservableObject {
 
     public func stopMonitoring(synchronously: Bool = false) {
         monitoringRequested = false
-        updateT3VisitMonitoring()
+        updateHostVisitMonitoring()
         monitorTaskGeneration &+= 1
         monitorTask?.cancel()
         monitorTask = nil
@@ -417,7 +415,7 @@ public final class DeckStore: ObservableObject {
             projects: configuredProjects,
             acknowledged: readState.watermarks
         )
-        applyT3Visits(hosts.t3LastVisitedAtBySessionID, to: &projected)
+        applyHostVisits(hosts.lastVisitedAtBySessionID, to: &projected)
         var nextBoard = board
         nextBoard.replace(projected, favorites: preferences.favorites, autoSort: true)
         let boardChanged = (nextBoard != board)
@@ -436,28 +434,27 @@ public final class DeckStore: ObservableObject {
         }
     }
 
-    // A T3 visit can be the only change after a turn ends. Check file stamps while
-    // there are pending T3 results, even if the monitor stream is quiet.
-    private func updateT3VisitMonitoring() {
-        guard monitoringRequested, isT3Enabled, let resolver = hostResolver as? HostResolver,
-              attentionQueue.contains(where: { $0.hasUnseenFinished && $0.host.t3ThreadId != nil }) else {
-            t3VisitTask?.cancel()
-            t3VisitTask = nil
+    // A persistent host may mark a result read while the monitor stream is quiet.
+    private func updateHostVisitMonitoring() {
+        guard monitoringRequested,
+              attentionQueue.contains(where: { $0.hasUnseenFinished && $0.hasPersistentHostEntry }) else {
+            hostVisitTask?.cancel()
+            hostVisitTask = nil
             return
         }
-        guard t3VisitTask == nil else { return }
-        t3VisitTask = Task { [weak self] in
+        guard hostVisitTask == nil else { return }
+        hostVisitTask = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
                 guard let self, !Task.isCancelled else { return }
-                if resolver.hasT3Changes, let snapshot = self.latestSnapshot {
+                if self.hostResolver.hasVisitChanges, let snapshot = self.latestSnapshot {
                     self.ingestSnapshot(snapshot)
                 }
             }
         }
     }
 
-    private func applyT3Visits(_ visits: [String: Date], to sessions: inout [DeckSession]) {
+    private func applyHostVisits(_ visits: [String: Date], to sessions: inout [DeckSession]) {
         guard !visits.isEmpty else { return }
         var changes: [String: SessionStateWatermark] = [:]
         for index in sessions.indices where sessions[index].hasUnseenFinished {

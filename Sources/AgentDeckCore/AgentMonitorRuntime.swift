@@ -289,6 +289,7 @@ public struct AgentMonitorRuntimeSync: Sendable {
         "bin/agent-monitor.js",
         "src/validators.cjs",
         "src/core.js",
+        "src/harnesses.json",
         "src/setup/index.js",
         "agentdeck-monitor-host.mjs"
     ]
@@ -469,7 +470,7 @@ public final class SupervisedAgentMonitorService: AgentMonitorStreaming, @unchec
         public var runtimeSync: AgentMonitorRuntimeSync
         public var homeDir: String
         public var socketPath: String?
-        public var watchedHarnesses: [DeckHarness]
+        public var watchedHarnesses: [DeckHarness]?
         public var scanIntervalMilliseconds: Int
         public var initialRestartBackoff: Duration
         public var maxRestartBackoff: Duration
@@ -480,7 +481,7 @@ public final class SupervisedAgentMonitorService: AgentMonitorStreaming, @unchec
             runtimeSync: AgentMonitorRuntimeSync = .init(),
             homeDir: String = FileManager.default.homeDirectoryForCurrentUser.path,
             socketPath: String? = nil,
-            watchedHarnesses: [DeckHarness] = [.claude, .codex, .agy],
+            watchedHarnesses: [DeckHarness]? = nil,
             scanIntervalMilliseconds: Int = 5000,
             initialRestartBackoff: Duration = .milliseconds(500),
             maxRestartBackoff: Duration = .seconds(5),

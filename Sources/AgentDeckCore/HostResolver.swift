@@ -230,7 +230,7 @@ public final class CodexSQLiteOriginatorReader: CodexOriginatorReading, @uncheck
     private let cache = ReadOnlySQLiteSnapshotCache<[String: String]>(initialValue: [:])
 
     public init(databasePath: String) {
-        self.databasePath = T3Paths.normalizePath(databasePath)
+        self.databasePath = DeckProject.normalizePath(databasePath)
     }
 
     public static func standard(
@@ -302,7 +302,7 @@ public final class SystemWorkspaceHostProbe: WorkspaceHostProbing, @unchecked Se
         public let host: DeckHost
 
         public init(workspacePath: String, host: DeckHost) {
-            self.workspacePath = T3Paths.normalizePath(workspacePath)
+            self.workspacePath = DeckProject.normalizePath(workspacePath)
             self.host = host
         }
     }
@@ -342,7 +342,7 @@ public final class SystemWorkspaceHostProbe: WorkspaceHostProbing, @unchecked Se
     }
 
     public func resolveHost(forWorkspacePath workspacePath: String) -> DeckHost? {
-        let target = T3Paths.normalizePath(workspacePath)
+        let target = DeckProject.normalizePath(workspacePath)
         guard !target.isEmpty, target != "/" else { return nil }
 
         let candidates = currentInventoryAndScheduleRefreshIfNeeded()
@@ -416,7 +416,7 @@ public final class SystemWorkspaceHostProbe: WorkspaceHostProbing, @unchecked Se
         let selfPID = Int(ProcessInfo.processInfo.processIdentifier)
 
         for (pid, cwd) in listProcessCWDs() where pid != selfPID && pid > 1 {
-            let normalizedCWD = T3Paths.normalizePath(cwd)
+            let normalizedCWD = DeckProject.normalizePath(cwd)
             guard !normalizedCWD.isEmpty, normalizedCWD != "/" else { continue }
             let host = HostResolver.classifyProcessPIDForWorkspace(
                 pid: pid,
@@ -659,7 +659,7 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
         self.workspaceHostProbe = workspaceHostProbe
     }
 
-    var hasT3Changes: Bool { (t3Reader as? T3SQLiteIdentityReader)?.needsRefresh == true }
+    public var hasVisitChanges: Bool { t3Reader.needsRefresh }
 
     public func setWorkspaceProbeUpdatedHandler(_ handler: (@Sendable () -> Void)?) {
         if let systemProbe = workspaceHostProbe as? SystemWorkspaceHostProbe {
@@ -681,7 +681,10 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
     }
 
     public func resolveHosts(for snapshot: MonitorSnapshot, t3Enabled: Bool) -> ResolvedSnapshotHosts {
-        let t3Catalog: T3IdentityCatalog = t3Enabled ? t3Reader.snapshot() : .empty
+        // Only process-backed sessions can be associated with a terminal or T3.
+        // A Web service's parent terminal and working directory are not its UI.
+        let needsIdentity = t3Enabled && snapshot.sessions.contains { !$0.archived && $0.harness.usesProcessHost }
+        let t3Catalog: T3IdentityCatalog = needsIdentity ? t3Reader.snapshot() : .empty
         var hostsBySessionID: [String: DeckHost] = [:]
         var persistentIDs: Set<String> = []
         var externalLinks: [String: String] = [:]
@@ -689,6 +692,10 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
         var activeCacheKeys = Set<ProcessCacheKey>()
 
         for aggregate in snapshot.sessions where !aggregate.archived {
+            guard aggregate.harness.usesProcessHost else {
+                hostsBySessionID[aggregate.sessionId] = .statusOnly(kind: .observer)
+                continue
+            }
             let candidateNativeIDs = Self.candidateNativeSessionIDs(for: aggregate)
             let primaryNativeID = candidateNativeIDs.first ?? aggregate.nativeSessionID
             let workspacePath = aggregate.preferredWorkspacePath
@@ -715,12 +722,13 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
             }
 
             let reader = codexOriginatorReader
-            let codexOriginator: String? = (aggregate.harness == .codex)
+            let desktopHost = aggregate.harness.definition?.desktopHost.flatMap(DeckHostKind.init(rawValue:))
+            let codexOriginator: String? = desktopHost == .codexDesktop
                 ? candidateNativeIDs.lazy.compactMap { reader.originator(forNativeSessionId: $0) }.first
                 : nil
 
             var resolvedHost = Self.classifyHost(
-                harness: aggregate.harness,
+                desktopHost: desktopHost,
                 primaryNativeID: primaryNativeID,
                 workspacePath: workspacePath,
                 chain: chain,
@@ -759,7 +767,7 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
             hostsBySessionID: hostsBySessionID,
             persistentHostSessionIDs: persistentIDs,
             externalLinksBySessionID: externalLinks,
-            t3LastVisitedAtBySessionID: visits
+            lastVisitedAtBySessionID: visits
         )
     }
 
@@ -770,7 +778,7 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
     ) -> DeckHost {
         let chain = walkProcessChain(startingAtPID: pid, processInspector: processInspector)
         return classifyHost(
-            harness: .agy,
+            desktopHost: nil,
             primaryNativeID: "",
             workspacePath: workspacePath,
             chain: chain,
@@ -848,7 +856,7 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
     }
 
     private static func classifyHost(
-        harness: DeckHarness,
+        desktopHost: DeckHostKind?,
         primaryNativeID: String,
         workspacePath: String?,
         chain: ResolvedProcessChain?,
@@ -895,7 +903,7 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
         }
 
         // 3. Codex Desktop (`com.openai.codex` or `state_5.sqlite` originator)
-        if harness == .codex {
+        if desktopHost == .codexDesktop {
             let isCodexDesktopOriginator = (codexOriginator == "Codex Desktop" || codexOriginator == "codex_work_desktop")
             if hasAncestorBundle("com.openai.codex") || isCodexDesktopOriginator {
                 return .codexDesktop(nativeSessionId: primaryNativeID, workspacePath: workspacePath)
