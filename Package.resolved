@@ -1,13 +1,13 @@
 {
-  "originHash" : "a4c376563d0330904f3246b401f572c1a0fe3e7b661d786f29d75cc6bf37d1c8",
+  "originHash" : "73d14b30c354a8ccd43cfe01d299d62aff4baa42ca39cc80ed06f2365f804460",
   "pins" : [
     {
       "identity" : "swift-melgeek-made90",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/TsichiChang/swift-melgeek-made90.git",
       "state" : {
-        "revision" : "79823e81f9ff79f695ef178127fb912004d5a6b2",
-        "version" : "0.1.2"
+        "revision" : "e69ca729a392f2d3a08b392b93fe2a20dcfd901c",
+        "version" : "0.1.3"
       }
     }
   ],

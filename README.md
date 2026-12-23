@@ -90,7 +90,7 @@ swift package unedit swift-melgeek-made90
 
 | 模块路径 | 职责与核心接口 |
 | --- | --- |
-| [`Package.swift`](Package.swift) | SwiftPM 包清单（Swift 6 严格并发：`AgentDeckCore`、`AgentDeck`、`AgentDeckTests` 及 [`swift-melgeek-made90`](https://github.com/TsichiChang/swift-melgeek-made90) `0.1.2+` 的 `Made90Lighting` 模块） |
+| [`Package.swift`](Package.swift) | 为 `AgentDeckCore`、`AgentDeck` 和 `AgentDeckTests` 启用 Swift 6 严格并发检查。通过 SwiftPM 引入 [`swift-melgeek-made90`](https://github.com/TsichiChang/swift-melgeek-made90) 的 `Made90Lighting` 模块，最低版本为 `0.1.3` |
 | [`Vendor/agent-monitor/`](Vendor/agent-monitor) | `src/serve.js` 统一处理 CLI 与内置进程的快照推送和关闭。`src/observe.js` 负责扫描、失败重试和停止扫描 |
 | [`Sources/AgentDeck/AgentDeckMain.swift`](Sources/AgentDeck/AgentDeckMain.swift) | 极薄 `@main` 可执行入口，确保 `swift test` 不触发 `NSApplication.shared.run()` |
 | [`Sources/AgentDeckCore/AppRuntime.swift`](Sources/AgentDeckCore/AppRuntime.swift) | CLI 参数分发、macOS 主菜单、多窗口与浮窗协同、热键回调及退出期 400ms 同步释放 |

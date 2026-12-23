@@ -17,7 +17,7 @@ let package = Package(
         )
     ],
     dependencies: [
-        .package(url: "https://github.com/TsichiChang/swift-melgeek-made90.git", from: "0.1.2")
+        .package(url: "https://github.com/TsichiChang/swift-melgeek-made90.git", from: "0.1.3")
     ],
     targets: [
         .target(
