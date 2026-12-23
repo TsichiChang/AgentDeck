@@ -35,7 +35,12 @@ function parseDaemonArgs(args) {
 
 async function runDaemon(args) {
   try {
-    await serve({ ...parseDaemonArgs(args), parentInput: process.stdin })
+    const options = parseDaemonArgs(args)
+    if (options.harnesses.includes('agy')) {
+      const { createT3AgyScanner } = await import('./agentdeck-t3-agy.mjs')
+      options.scanners = [createT3AgyScanner()]
+    }
+    await serve({ ...options, parentInput: process.stdin })
   } catch (error) {
     const code = error?.code ?? 'LISTEN_FAILED'
     process.stderr.write(

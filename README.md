@@ -69,7 +69,14 @@ swift test -c release --filter ProjectionPerformanceTests
 
 [agent-monitor](https://github.com/TsichiChang/agent-monitor) 是独立仓库。Agent Deck 直接跟踪 [`Vendor/agent-monitor/`](Vendor/agent-monitor/) 下的源码副本，构建时把它打进应用。两个仓库的提交和推送互相独立。
 
-当前内置副本的 `serve.js` 和 `observe.js` 与上游 [`53569aa`](https://github.com/TsichiChang/agent-monitor/commit/53569aa72dc177a6305cd9cad3781903e2123090) 一致。修改通用监控逻辑时，先在独立仓库运行 `npm test`，再同步相关文件并在 Agent Deck 运行 `./test.sh`。同步时保留 Agent Deck 的宿主入口 `agentdeck-monitor-host.mjs`、Hook 调用进程识别和无需 Python 的 Codex 扫描实现。
+内置监控基于上游 [`2278443`](https://github.com/TsichiChang/agent-monitor/commit/2278443a3bb3dbe68541b2544d7b780ce2032fac)。修改通用逻辑时，在独立仓库运行 `npm test`，同步相关文件后在 Agent Deck 运行 `./test.sh`。保留 Agent Deck 的 `agentdeck-*.mjs` 宿主入口、Hook 调用进程识别和无需 Python 的 Codex 扫描实现。
+
+### 核对 T3 的工作状态
+
+Agent Deck 通过原生会话编号关联 T3 线程，工作状态由内置监控提供。T3 线程列表可能包含已结束的任务，子代理的工作状态会汇总到所属会话。
+
+- Codex 可能先取得写锁，再把线程写入索引。部分线程还没有索引时，监控会先显示已经读到的会话，并继续重试。
+- T3 使用独立的 Antigravity 配置目录。[`agentdeck-t3-agy.mjs`](Vendor/agent-monitor/agentdeck-t3-agy.mjs) 检查同一个 Antigravity 进程是否同时打开索引和会话数据库，再读取原生状态。普通 `agy` 客户端仍按自己的活跃列表扫描。
 
 ### 联调本地 Made90Lighting
 

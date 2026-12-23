@@ -121,6 +121,8 @@ final class CodeReviewFixesTests: XCTestCase {
         let closedThreadId = "019a0000-cccc-7222-8333-444455556666"
 
         let activeLockPath = locksDir.appendingPathComponent("\(activeThreadId).lock").path
+        // T3 may keep a transient writer open without ever adding it to state_5.sqlite.
+        let transientLockPath = locksDir.appendingPathComponent("t3-transient.lock").path
         let readOnlyLockPath = locksDir.appendingPathComponent("\(readOnlyThreadId).lock").path
         let closedLockPath = locksDir.appendingPathComponent("\(closedThreadId).lock").path
         FileManager.default.createFile(atPath: activeLockPath, contents: Data())
@@ -155,12 +157,15 @@ final class CodeReviewFixesTests: XCTestCase {
             open(my $w, "+<", $ARGV[0]) or die $!;
             flock($w, LOCK_EX) or die $!;
             open(my $r, "<", $ARGV[1]) or die $!;
+            open(my $transient, "+>", $ARGV[2]) or die $!;
+            flock($transient, LOCK_EX) or die $!;
             $| = 1;
             print "READY\\n";
             sleep 30;
             """,
             activeLockPath,
-            readOnlyLockPath
+            readOnlyLockPath,
+            transientLockPath
         ]
         let readyPipe = Pipe()
         lockHolder.standardOutput = readyPipe
@@ -210,7 +215,7 @@ final class CodeReviewFixesTests: XCTestCase {
 
         let stdoutData = outPipe.fileHandleForReading.readDataToEndOfFile()
         let parsed = try XCTUnwrap(JSONSerialization.jsonObject(with: stdoutData) as? [[String: Any]])
-        XCTAssertEqual(parsed.count, 1, "Only write-locked thread must be reported active (read-only & closed ignored)")
+        XCTAssertEqual(parsed.count, 1, "Only the indexed writer should be visible alongside a transient T3 lock")
         XCTAssertEqual(parsed[0]["instance_id"] as? String, "codex:\(activeThreadId)")
         let payload = try XCTUnwrap(parsed[0]["payload"] as? [String: Any])
         let procInfo = try XCTUnwrap(payload["process"] as? [String: Any], "flock(2) writer PID must be resolved via /usr/sbin/lsof")

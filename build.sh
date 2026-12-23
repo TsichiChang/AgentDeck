@@ -8,6 +8,7 @@ for required in \
   "Vendor/agent-monitor/src/serve.js" \
   "Vendor/agent-monitor/src/observe.js" \
   "Vendor/agent-monitor/src/validators.cjs" \
+  "Vendor/agent-monitor/agentdeck-t3-agy.mjs" \
   "Vendor/agent-monitor/agentdeck-monitor-host.mjs"; do
   if [ ! -f "$required" ]; then
     echo "Missing embedded agent-monitor runtime file: $required" >&2
