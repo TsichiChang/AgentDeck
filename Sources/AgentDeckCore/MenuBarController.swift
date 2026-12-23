@@ -10,6 +10,16 @@ public struct MenuBarStatusSignature: Equatable, Sendable {
     public let hasSyncError: Bool
     public let style: MenuBarDisplayStyle
     public let ambientActive: Bool
+    private(set) var lightBar: MenuBarLight?
+
+    /// The menu, its backdrop and Settings previews always report the same group.
+    var indicator: (tone: MenuBarSemanticTone, count: Int) {
+        if errors > 0 { return (.error, errors) }
+        if pending > 0 { return (.waiting, pending) }
+        if running > 0 { return (.running, running) }
+        if finished > 0 { return (.finished, finished) }
+        return (hasSyncError ? .syncWarning : .idle, 0)
+    }
 
     public init(
         running: Int,
@@ -19,7 +29,8 @@ public struct MenuBarStatusSignature: Equatable, Sendable {
         unknown: Int = 0,
         hasSyncError: Bool,
         style: MenuBarDisplayStyle,
-        ambientActive: Bool
+        ambientActive: Bool,
+        lighting: AmbientLightingConfig? = .standard
     ) {
         self.running = running
         self.pending = pending
@@ -29,6 +40,9 @@ public struct MenuBarStatusSignature: Equatable, Sendable {
         self.hasSyncError = hasSyncError
         self.style = style
         self.ambientActive = ambientActive
+        if style == .lightBar, let lighting {
+            lightBar = MenuBarLight(tone: indicator.tone, lighting: lighting)
+        }
     }
 
     public init(snapshot: DeckSurfaceSnapshot) {
@@ -40,7 +54,8 @@ public struct MenuBarStatusSignature: Equatable, Sendable {
             unknown: snapshot.sessions.count(where: \.isStale),
             hasSyncError: snapshot.hasMonitorError,
             style: snapshot.menuBarStyle,
-            ambientActive: snapshot.ambientHardwareActive
+            ambientActive: snapshot.ambientHardwareActive,
+            lighting: snapshot.ambientEnabled ? snapshot.lighting : nil
         )
     }
 }
@@ -67,21 +82,12 @@ public enum MenuBarSemanticTone: Equatable, Sendable {
 
 public enum StatusBarIconSurface {
     public static func tone(for state: MenuBarStatusSignature) -> MenuBarSemanticTone {
-        if state.errors > 0 { return .error }
-        if state.pending > 0 { return .waiting }
-        if state.running > 0 { return .running }
-        if state.finished > 0 { return .finished }
-        if state.hasSyncError { return .syncWarning }
-        return .idle
+        state.indicator.tone
     }
 
     public static func badgeTitle(for state: MenuBarStatusSignature) -> String {
-        guard state.style == .smartCount else { return "" }
-        if state.errors > 0 { return " \(state.errors)" }
-        if state.pending > 0 { return " \(state.pending)" }
-        if state.running > 0 { return " \(state.running)" }
-        if state.finished > 0 { return " \(state.finished)" }
-        return ""
+        let count = state.indicator.count
+        return state.style.showsCount && count > 0 ? " \(count)" : ""
     }
 
     public static func tooltip(for state: MenuBarStatusSignature) -> String {
@@ -99,9 +105,9 @@ public enum StatusBarIconSurface {
         return "AgentDeck · " + parts.joined(separator: " · ")
     }
 
-    static func makeIcon(for state: MenuBarStatusSignature) -> NSImage {
+    static func makeIcon(for state: MenuBarStatusSignature, lightVisible: Bool = false) -> NSImage {
         let semantic = tone(for: state)
-        let showDot = state.style != .iconOnly && semantic.dotColor != nil
+        let showDot = state.style != .iconOnly && !lightVisible && semantic.dotColor != nil
         let symbolName = (semantic == .error || semantic == .waiting) ? "command.square.fill" : "command.square"
         let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
 
@@ -212,6 +218,7 @@ final class MenuBarController: NSObject, DisplaySurface {
     private let permissions: DeckPermissionsMonitor
     private let actions: Actions
     private let statusItem: NSStatusItem
+    private let lightBar = MenuBarLightController()
     private let visibility = DeckWindowVisibility(isVisible: false)
     private let interaction = PopoverInteractionModel()
     private var panel: MenuBarPanel?
@@ -238,6 +245,7 @@ final class MenuBarController: NSObject, DisplaySurface {
             button.action = #selector(handleStatusItemClick(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
+        lightBar.visibilityChanged = { [weak self] in self?.updateStatusItem(force: true) }
         store.registerSurface(interaction)
         store.registerSurface(self)
         updateStatusItem(force: true)
@@ -258,9 +266,10 @@ final class MenuBarController: NSObject, DisplaySurface {
     private func applyStatusSignature(_ signature: MenuBarStatusSignature, force: Bool) {
         if !force, lastSignature == signature { return }
         lastSignature = signature
+        lightBar.update(signature.lightBar)
 
         guard let button = statusItem.button else { return }
-        button.image = StatusBarIconSurface.makeIcon(for: signature)
+        button.image = StatusBarIconSurface.makeIcon(for: signature, lightVisible: lightBar.isVisible)
         let titleText = StatusBarIconSurface.badgeTitle(for: signature)
         if titleText.isEmpty {
             button.title = ""
@@ -350,6 +359,7 @@ final class MenuBarController: NSObject, DisplaySurface {
 
     func shutdown() {
         closePanel()
+        lightBar.update(nil)
         NSStatusBar.system.removeStatusItem(statusItem)
     }
 

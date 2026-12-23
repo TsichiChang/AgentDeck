@@ -89,14 +89,18 @@ public enum MenuBarDisplayStyle: String, Codable, CaseIterable, Identifiable, Se
     case smartCount
     case statusDot
     case iconOnly
+    case lightBar
 
     public var id: String { rawValue }
+
+    var showsCount: Bool { self == .smartCount || self == .lightBar }
 
     public var title: String {
         switch self {
         case .smartCount: "图标与计数"
         case .statusDot: "图标与光点"
         case .iconOnly: "极简图标"
+        case .lightBar: "顶部灯带"
         }
     }
 
@@ -105,6 +109,7 @@ public enum MenuBarDisplayStyle: String, Codable, CaseIterable, Identifiable, Se
         case .smartCount: "显示状态和数量"
         case .statusDot: "隐藏数量"
         case .iconOnly: "不显示状态或数量"
+        case .lightBar: "菜单栏背光与计数"
         }
     }
 }

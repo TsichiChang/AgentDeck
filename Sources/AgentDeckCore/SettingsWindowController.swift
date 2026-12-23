@@ -85,7 +85,7 @@ public enum SettingsSearchIndex {
     public static let all: [SettingsSearchEntry] = [
         // General
         SettingsSearchEntry(id: "appearance", pane: .general, title: "外观", subtitle: "跟随系统、浅色或深色", keywords: ["theme", "dark", "light", "appearance", "暗黑", "深色", "浅色", "主题"]),
-        SettingsSearchEntry(id: "menubar-style", pane: .general, title: "菜单栏样式", subtitle: "选择是否显示状态和数量", keywords: ["menubar", "status", "icon", "badge", "notch", "菜单栏", "图标", "计数", "光点"]),
+        SettingsSearchEntry(id: "menubar-style", pane: .general, title: "菜单栏样式", subtitle: "选择图标、计数或屏幕顶部灯带", keywords: ["menubar", "menu bar", "light", "status", "icon", "badge", "notch", "菜单栏灯带", "灯箱", "背光", "光点", "灯光"]),
         SettingsSearchEntry(id: "launch-window", pane: .general, title: "启动时打开控制台", subtitle: "关闭后只显示菜单栏图标", keywords: ["startup", "launch", "window", "silent", "静默", "启动", "窗口", "主控制台"]),
         SettingsSearchEntry(id: "login-item", pane: .general, title: "登录时自动启动", subtitle: "登录 Mac 后启动 AgentDeck", keywords: ["login", "autostart", "boot", "smappservice", "开机", "自启", "登录"]),
 

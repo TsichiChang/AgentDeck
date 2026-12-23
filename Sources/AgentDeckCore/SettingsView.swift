@@ -266,6 +266,7 @@ private struct HostActionEditorCard: View {
 // MARK: - Dedicated Native macOS Settings Window View
 
 struct SettingsWindowView: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var scheme
     @ObservedObject var store: DeckStore
     @ObservedObject var ui: DeckViewState
@@ -911,12 +912,25 @@ struct SettingsWindowView: View {
                 "菜单栏样式",
                 icon: "menubar.rectangle"
             ) {
-                HStack(alignment: .top, spacing: 10) {
-                    ForEach(MenuBarDisplayStyle.allCases) { style in
-                        menuBarStyleCard(style)
+                let status = MenuBarStatusSignature(snapshot: store.surfaceSnapshot)
+                VStack(spacing: 10) {
+                    HStack(alignment: .top, spacing: 8) {
+                        ForEach(MenuBarDisplayStyle.allCases) { style in
+                            menuBarStyleCard(style, status: status)
+                        }
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    if store.preferences.menuBarStyle == .lightBar {
+                        HStack {
+                            Text(lightBarHint(status))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(DeckPalette.textSecondary)
+                            Spacer(minLength: 4)
+                            Button("调整灯效…", action: openLighting)
+                                .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                        }
                     }
                 }
-                .fixedSize(horizontal: false, vertical: true)
             }
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -1078,37 +1092,47 @@ struct SettingsWindowView: View {
         }
     }
 
-    private func menuBarStyleCard(_ style: MenuBarDisplayStyle) -> some View {
+    private func lightBarHint(_ status: MenuBarStatusSignature) -> String {
+        if reduceTransparency { return "系统已开启“降低透明度”，改用光点和计数。" }
+        if !store.preferences.ambientEnabled || (status.indicator.count > 0 && status.lightBar == nil) {
+            return "当前灯效已关闭，改用光点和计数。"
+        }
+        return "灯带随会话状态变色，空闲时熄灭。"
+    }
+
+    private func menuBarStyleCard(_ style: MenuBarDisplayStyle, status: MenuBarStatusSignature) -> some View {
         let selected = store.preferences.menuBarStyle == style
-        let previewCount = store.errorCount > 0 ? store.errorCount : (store.pendingCount > 0 ? store.pendingCount : max(1, store.runningCount))
-        let previewDotHex = store.errorCount > 0 ? "FF3B30" : (store.pendingCount > 0 ? "FF9F0A" : "0A84FF")
+        let (tone, count) = status.indicator
+        let previewTone: MenuBarSemanticTone = count > 0 ? tone : .running
+        let previewLight = MenuBarLight(tone: previewTone, lighting: store.preferences.lighting)
+        let tint = Color(deckHex: previewLight?.rule.color ?? "2484FF")
 
         return Button {
             _ = store.edit(.menuBarStyle(style))
         } label: {
             VStack(alignment: .leading, spacing: 7) {
                 // Realistic mini macOS Menu Bar slice preview
-                HStack(spacing: 6) {
-                    Spacer(minLength: 2)
+                HStack(spacing: 5) {
+                    Spacer(minLength: 0)
                     HStack(spacing: 3) {
                         ZStack(alignment: .topTrailing) {
-                            Image(systemName: style == .iconOnly ? "command.square" : "command.square.fill")
+                            Image(systemName: previewTone == .error || previewTone == .waiting ? "command.square.fill" : "command.square")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(DeckPalette.textPrimary)
-                            if style != .iconOnly {
+                            if style == .smartCount || style == .statusDot {
                                 Circle()
-                                    .fill(Color(deckHex: previewDotHex))
+                                    .fill(Color(nsColor: previewTone.dotColor ?? .systemBlue))
                                     .frame(width: 4.8, height: 4.8)
                                     .offset(x: 2, y: -1.5)
                             }
                         }
-                        if style == .smartCount {
-                            Text("\(previewCount)")
+                        if style.showsCount {
+                            Text(count > 0 ? "\(count)" : "2")
                                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(DeckPalette.textPrimary)
                         }
                     }
-                    .padding(.horizontal, 6.5)
+                    .padding(.horizontal, 5)
                     .padding(.vertical, 3)
                     .background(
                         RoundedRectangle(cornerRadius: 5, style: .continuous)
@@ -1116,19 +1140,24 @@ struct SettingsWindowView: View {
                     )
                     .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(DeckPalette.borderStrong, lineWidth: 0.7))
 
-                    Image(systemName: "wifi")
-                        .font(.system(size: 9, weight: .medium))
-                        .foregroundStyle(DeckPalette.textTertiary.opacity(0.75))
                     Text("19:42")
                         .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(DeckPalette.textTertiary.opacity(0.75))
+                        .foregroundStyle(DeckPalette.textSecondary)
                 }
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 6)
                 .padding(.vertical, 6.5)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(scheme == .dark ? Color.black.opacity(0.35) : Color.black.opacity(0.055))
-                )
+                .background {
+                    ZStack {
+                        scheme == .dark ? Color.black.opacity(0.35) : Color.black.opacity(0.055)
+                        if style == .lightBar {
+                            LinearGradient(colors: [tint.opacity(0.94), tint.opacity(0.45), tint.opacity(0.08)],
+                                           startPoint: .top, endPoint: .bottom)
+                                .mask(LinearGradient(colors: [.white.opacity(0.3), .white, .white.opacity(0.3)],
+                                                     startPoint: .leading, endPoint: .trailing))
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 4) {
@@ -1176,6 +1205,9 @@ struct SettingsWindowView: View {
             .shadow(color: selected ? DeckPalette.accent.opacity(scheme == .dark ? 0.22 : 0.14) : .clear, radius: 7, x: 0, y: 2)
         }
         .buttonStyle(TactilePadStyle(scale: 0.98))
+        .accessibilityLabel(style.title)
+        .accessibilityHint(style.subtitle)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     // MARK: - Pane 2: 4-Harness Health Check & One-Click Onboarding
