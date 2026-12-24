@@ -4,6 +4,7 @@ public struct SessionBoard: Equatable, Sendable {
     public private(set) var sessions: [DeckSession] = []
     public private(set) var filter: UUID?
     public private(set) var hostFilter: DeckHostKind?
+    public private(set) var harnessFilter: DeckHarness?
     public private(set) var selectedID: String?
     private var favorites: Set<String> = []
 
@@ -21,6 +22,7 @@ public struct SessionBoard: Equatable, Sendable {
         lhs.sessions == rhs.sessions
             && lhs.filter == rhs.filter
             && lhs.hostFilter == rhs.hostFilter
+            && lhs.harnessFilter == rhs.harnessFilter
             && lhs.selectedID == rhs.selectedID
             && lhs.favorites == rhs.favorites
     }
@@ -37,6 +39,9 @@ public struct SessionBoard: Equatable, Sendable {
             let old = sessions.compactMap { byID[$0.id] }
             let known = Set(old.map(\.id))
             sessions = old + byID.values.filter { !known.contains($0.id) }.sorted { Self.earlier($0, $1, favorites: favorites) }
+        }
+        if let harnessFilter, !sessions.contains(where: { $0.harness == harnessFilter }) {
+            self.harnessFilter = nil
         }
         rebuildAll()
     }
@@ -66,6 +71,11 @@ public struct SessionBoard: Equatable, Sendable {
         rebuildVisibleAndSelection()
     }
 
+    public mutating func setHarnessFilter(_ harness: DeckHarness?) {
+        harnessFilter = harness
+        rebuildVisibleAndSelection()
+    }
+
     public mutating func selectVisible(at index: Int) {
         guard visible.indices.contains(index) else { return }
         let target = visible[index]
@@ -85,6 +95,9 @@ public struct SessionBoard: Equatable, Sendable {
             }
             if let hostFilter, hostFilter != match.host.kind {
                 self.hostFilter = nil
+            }
+            if let harnessFilter, harnessFilter != match.harness {
+                self.harnessFilter = nil
             }
             selectedID = match.id
             rebuildVisibleAndSelection()
@@ -150,13 +163,14 @@ public struct SessionBoard: Equatable, Sendable {
     }
 
     private mutating func rebuildVisibleAndSelection() {
-        if filter == nil && hostFilter == nil {
+        if filter == nil && hostFilter == nil && harnessFilter == nil {
             visible = sessions
         } else {
             visible = sessions.filter { session in
                 let projectOK = (filter == nil || session.project.id == filter)
                 let hostOK = (hostFilter == nil || session.host.kind == hostFilter)
-                return projectOK && hostOK
+                let harnessOK = (harnessFilter == nil || session.harness == harnessFilter)
+                return projectOK && hostOK && harnessOK
             }
         }
 

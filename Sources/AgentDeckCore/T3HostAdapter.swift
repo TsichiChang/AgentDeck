@@ -159,7 +159,31 @@ public final class T3SQLiteIdentityReader: T3IdentityReading, @unchecked Sendabl
             LEFT JOIN orchestration_v2_projection_runs r
               ON r.thread_id = pt.thread_id AND r.ordinal = pt.last_run_ordinal
             """ : ""
+            // A fork owns its visits and deep link even when rootThreadId points to
+            // the original conversation. Only subagents inherit their parent's
+            // visible thread. Walk down from owners so cycles cannot recurse.
             let sql = """
+            WITH RECURSIVE lineage(thread_id, parent_id, fork_source) AS (
+              SELECT thread_id, CASE WHEN json_valid(payload_json) THEN
+                CASE WHEN json_extract(payload_json, '$.lineage.relationshipToParent') = 'subagent'
+                  THEN COALESCE(
+                    json_extract(payload_json, '$.lineage.parentThreadId'),
+                    json_extract(payload_json, '$.lineage.rootThreadId')
+                  )
+                END
+              END,
+              CASE WHEN json_valid(payload_json) THEN
+                CASE WHEN json_extract(payload_json, '$.lineage.relationshipToParent') = 'fork'
+                  THEN json_extract(payload_json, '$.lineage.parentThreadId')
+                END
+              END
+              FROM orchestration_v2_projection_threads
+            ), owners(thread_id, target_id, fork_source) AS (
+              SELECT thread_id, thread_id, fork_source FROM lineage WHERE parent_id IS NULL
+              UNION ALL
+              SELECT child.thread_id, owner.target_id, owner.fork_source
+              FROM owners owner JOIN lineage child ON child.parent_id = owner.thread_id
+            )
             SELECT
               COALESCE(
                 CASE WHEN json_valid(pt.payload_json) THEN json_extract(pt.payload_json, '$.nativeThreadRef.nativeId') END,
@@ -191,15 +215,15 @@ public final class T3SQLiteIdentityReader: T3IdentityReading, @unchecked Sendabl
               CASE WHEN json_valid(COALESCE(rt.payload_json, t.payload_json))
                 THEN json_extract(COALESCE(rt.payload_json, t.payload_json), '$.lastVisitedAt')
               END AS last_visited_at,
-              \(hasRuns ? "r.thread_id, r.completed_at" : "NULL, NULL")
+              \(hasRuns ? "r.thread_id, r.completed_at" : "NULL, NULL"),
+              owners.fork_source, origin.title
             FROM orchestration_v2_projection_provider_threads pt
             JOIN orchestration_v2_projection_threads t ON t.thread_id = pt.thread_id
             \(runJoin)
-            LEFT JOIN orchestration_v2_projection_threads rt ON rt.thread_id = COALESCE(
-              CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.lineage.rootThreadId') END,
-              CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.lineage.parentThreadId') END,
-              t.thread_id
-            )
+            LEFT JOIN owners ON owners.thread_id = t.thread_id
+            LEFT JOIN orchestration_v2_projection_threads rt ON rt.thread_id = owners.target_id
+            LEFT JOIN orchestration_v2_projection_threads origin
+              ON origin.thread_id = owners.fork_source AND origin.deleted_at IS NULL AND origin.archived_at IS NULL
             LEFT JOIN projection_projects p ON p.project_id = COALESCE(rt.project_id, t.project_id)
             WHERE (
               (json_valid(pt.payload_json) AND json_extract(pt.payload_json, '$.nativeThreadRef.nativeId') IS NOT NULL)
@@ -241,6 +265,8 @@ public final class T3SQLiteIdentityReader: T3IdentityReading, @unchecked Sendabl
                 let identity = T3ThreadIdentity(
                     threadId: targetThreadId,
                     sourceThreadId: columnText(2),
+                    forkedFromThreadId: columnText(13),
+                    forkedFromTitle: columnText(14),
                     projectId: columnText(4),
                     title: columnText(5),
                     workspaceRoot: columnText(6).map(T3Paths.normalizePath),

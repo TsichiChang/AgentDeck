@@ -233,6 +233,25 @@ public protocol DisplaySurface: AnyObject {
     func render(snapshot: DeckSurfaceSnapshot)
 }
 
+extension DeckSession {
+    // T3 owns thread relationships. For monitor-only sessions, a child's
+    // inherited history must never turn its containing session into a fork.
+    var branchLabel: String? {
+        if case .t3(let identity) = host, let thread = identity.threadId {
+            let child = identity.sourceThreadId.map { $0 != thread } ?? false
+            guard let source = identity.forkedFromThreadId else { return child ? "子代理" : nil }
+            let name = identity.forkedFromTitle ?? String(source.suffix(8))
+            return (child ? "分支子代理" : "分支") + " · 来自 " + name
+        }
+        guard let root = instances.first(where: { $0.instanceId == (rootInstanceId ?? id) }) else { return nil }
+        if let source = root.forkedFrom?.nonEmptyTrimmed {
+            let native = MonitorSessionProjector.extractNativeSessionID(from: source, harness: harness)
+            return "分支 · 来自 " + native.suffix(8)
+        }
+        return root.role == "fork" ? "分支" : nil
+    }
+}
+
 /// Projected active Session item consumed by graphical Display Surfaces (Menu Bar Popover & Main Dashboard).
 public struct DeckSurfaceSessionItem: Equatable, Identifiable, Sendable {
     public let session: DeckSession
@@ -250,7 +269,7 @@ public struct DeckSurfaceSessionItem: Equatable, Identifiable, Sendable {
 
     var sessionHelp: String {
         let path = workspacePath == DeckProject.unspecifiedPath ? nil : workspacePath
-        return [session.title, session.host.displayName, path].compactMap { $0 }.joined(separator: " · ")
+        return [session.title, session.branchLabel, session.host.displayName, path].compactMap { $0 }.joined(separator: " · ")
     }
 
     public init(
@@ -272,7 +291,7 @@ public struct DeckSurfaceSessionItem: Equatable, Identifiable, Sendable {
         self.workspacePath = workspacePath
         let workspace = workspacePath == DeckProject.unspecifiedPath || workspaceName == session.title ? nil : workspaceName
         let host = showHost ? session.host.shortLabel : nil
-        self.subtitle = [workspace, host].compactMap { $0 }.joined(separator: " · ").nonEmptyTrimmed
+        self.subtitle = [session.branchLabel, workspace, host].compactMap { $0 }.joined(separator: " · ").nonEmptyTrimmed
         self.state = state
         self.stateColorHex = stateColorHex
         self.blockingSummary = blockingSummary
@@ -286,7 +305,12 @@ public final class DashboardSurfaceModel: ObservableObject, DisplaySurface {
     public let surfaceID: String = "main-dashboard"
     @Published public private(set) var snapshot: DeckSurfaceSnapshot = .empty
     @Published public var selectedProjectID: UUID? = nil
-    @Published public var selectedHarness: DeckHarness? = nil
+    var onHarnessFilterChange: ((DeckHarness?) -> Void)?
+    @Published public var selectedHarness: DeckHarness? {
+        didSet {
+            if oldValue != selectedHarness { onHarnessFilterChange?(selectedHarness) }
+        }
+    }
     @Published public var selectedHostKind: DeckHostKind? = nil
 
     public init() {}

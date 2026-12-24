@@ -103,6 +103,7 @@ public struct MonitorProcessFingerprint: Codable, Equatable, Hashable, Sendable 
 }
 
 public struct MonitorInstanceMetadata: Codable, Equatable, Hashable, Sendable {
+    public var completionRead: Bool?
     public var cwd: String?
     public var workspaceRoot: String?
     public var title: String?
@@ -110,12 +111,14 @@ public struct MonitorInstanceMetadata: Codable, Equatable, Hashable, Sendable {
     public var harnessVersion: String?
 
     public init(
+        completionRead: Bool? = nil,
         cwd: String? = nil,
         workspaceRoot: String? = nil,
         title: String? = nil,
         model: String? = nil,
         harnessVersion: String? = nil
     ) {
+        self.completionRead = completionRead
         self.cwd = cwd
         self.workspaceRoot = workspaceRoot
         self.title = title
@@ -124,6 +127,7 @@ public struct MonitorInstanceMetadata: Codable, Equatable, Hashable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
+        case completionRead = "completion_read"
         case cwd
         case workspaceRoot = "workspace_root"
         case title

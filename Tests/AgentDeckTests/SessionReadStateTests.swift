@@ -129,6 +129,137 @@ final class SessionReadStateTests: XCTestCase {
         XCTAssertEqual(store.attentionQueue.map(\.id), [agy.sessionId])
     }
 
+    func testDSHForksKeepSeparateUnreadResultsAcrossProfilesAndTurns() throws {
+        let root = try fixture()
+        let store = DeckStore(persistence: PreferenceStore(url: root.appendingPathComponent("preferences.json")), defaultProject: nil)
+        var rows: [MonitorSessionAggregate] = []
+        for profile in ["dsh", "dsh-desktop"] {
+            let harness = try XCTUnwrap(DeckHarness(rawValue: profile))
+            let original = session(profile + ":original", harness)
+            var branch = session(profile + ":branch", harness)
+            branch.instances[0].role = "fork"
+            var nested = session(profile + ":nested", harness)
+            nested.instances[0].forkedFrom = branch.sessionId
+            rows += [original, branch, nested]
+        }
+        store.ingestSnapshot(.init(capturedAt: finishedAt, sessions: rows))
+        let items = store.dashboardSurface.items
+        XCTAssertEqual(items.filter { $0.subtitle?.hasPrefix("分支") == true }.count, 4)
+        XCTAssertEqual(items.filter { $0.subtitle?.hasPrefix("分支 · 来自 branch") == true }.count, 2)
+        rows[1].instances[0].metadata.completionRead = true
+        let encoded = try JSONEncoder().encode(MonitorSnapshot(capturedAt: finishedAt, sessions: rows))
+        let line = String(decoding: encoded, as: UTF8.self)
+        XCTAssertTrue(line.contains("\"completion_read\":true"))
+        store.ingestSnapshot(try XCTUnwrap(MonitorSnapshot.decodeNDJSONLine(line)))
+        XCTAssertEqual(store.finishedCount, 5)
+        store.selectSession("dsh-desktop:nested")
+        XCTAssertEqual(Set(store.attentionQueue.map(\.id)), ["dsh:original", "dsh:nested", "dsh-desktop:original", "dsh-desktop:branch"])
+        rows[1].instances[0].metadata.completionRead = false
+        store.ingestSnapshot(.init(capturedAt: finishedAt, sessions: rows))
+        XCTAssertEqual(store.finishedCount, 4)
+        rows[1].instances[0].turnGeneration += 1
+        store.ingestSnapshot(.init(capturedAt: finishedAt, sessions: rows))
+        XCTAssertEqual(store.finishedCount, 5)
+        XCTAssertTrue(store.attentionQueue.contains { $0.id == "dsh:branch" })
+    }
+
+    func testT3ForkVisitClearsItsOwnResultsWithoutReadingTheOriginalThread() async throws {
+        let root = try fixture()
+        try "env-test".write(to: root.appendingPathComponent("environment-id"), atomically: true, encoding: .utf8)
+        let path = root.appendingPathComponent("statev2.sqlite").path
+        try Ticket5SeamsTests.createT3StateV2Fixture(at: path)
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let sql = """
+        PRAGMA journal_mode=WAL;
+        UPDATE orchestration_v2_projection_threads SET payload_json =
+            '{"lineage":{"relationshipToParent":"fork","parentThreadId":"t3-top-claude","rootThreadId":"t3-top-claude"}}'
+            WHERE thread_id='t3-codex-persisted';
+        UPDATE orchestration_v2_projection_threads SET payload_json =
+            '{"lineage":{"relationshipToParent":"subagent","parentThreadId":"t3-codex-persisted","rootThreadId":"t3-top-claude"}}'
+            WHERE thread_id='thread:subagent:child-1';
+        """
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        let store = DeckStore(
+            persistence: PreferenceStore(url: root.appendingPathComponent("preferences.json")), defaultProject: nil,
+            hostResolver: HostResolver(t3Reader: T3SQLiteIdentityReader(userdataDirectoryPath: root.path))
+        )
+        let original = session("claude:native-claude-top", .claude)
+        let fork = session("codex:native-codex-ended-active", .codex)
+        let child = session("agy:native-agy-child", .agy)
+        let snapshot = MonitorSnapshot(capturedAt: finishedAt, sessions: [original, fork, child])
+        store.startMonitoring()
+        defer { store.stopMonitoring() }
+        store.ingestSnapshot(snapshot)
+        XCTAssertEqual(store.finishedCount, 3)
+        XCTAssertEqual(store.sessions.first { $0.id == fork.sessionId }?.host.t3ThreadId, "t3-codex-persisted")
+        XCTAssertEqual(store.sessions.first { $0.id == child.sessionId }?.host.t3ThreadId, "t3-codex-persisted")
+        let items = store.dashboardSurface.items
+        XCTAssertTrue(items.first { $0.id == fork.sessionId }?.subtitle?.hasPrefix("分支 · 来自 Claude Top Thread") == true)
+        XCTAssertTrue(items.first { $0.id == child.sessionId }?.subtitle?.hasPrefix("分支子代理") == true)
+        for id in [fork.sessionId, child.sessionId] {
+            let row = try XCTUnwrap(store.sessions.first { $0.id == id })
+            XCTAssertEqual(row.title, "Codex Persisted")
+            XCTAssertEqual(row.externalLink, "t3code://threads/env-test/t3-codex-persisted")
+        }
+
+        // Visiting the fork in T3 does not emit a monitor snapshot.
+        XCTAssertEqual(sqlite3_exec(db, """
+            UPDATE orchestration_v2_projection_threads SET payload_json =
+                json_set(payload_json, '$.lastVisitedAt', '2026-12-21T07:00:01Z')
+            WHERE thread_id='t3-codex-persisted'
+            """, nil, nil, nil), SQLITE_OK)
+        await Ticket3SeamsTests.waitUntil(timeout: .seconds(3)) { store.finishedCount == 1 }
+        XCTAssertEqual(store.attentionQueue.map(\.id), [original.sessionId])
+        XCTAssertEqual(MenuBarStatusSignature(snapshot: store.surfaceSnapshot).finished, 1)
+
+        // A later visit to the original must not read a new result in the fork.
+        var next = snapshot
+        next.sessions[1].instances[0].stateSince = "2026-12-21T07:00:02Z"
+        next.sessions[1].instances[0].turnGeneration += 1
+        XCTAssertEqual(sqlite3_exec(db, """
+            UPDATE orchestration_v2_projection_threads SET payload_json =
+                json_set(payload_json, '$.lastVisitedAt', '2026-12-21T07:00:03Z')
+            WHERE thread_id='t3-top-claude'
+            """, nil, nil, nil), SQLITE_OK)
+        store.ingestSnapshot(next)
+        XCTAssertEqual(store.attentionQueue.map(\.id), [fork.sessionId])
+    }
+
+    func testNestedForkKeepsItsOwnTargetEvenWhenOriginalIsArchived() throws {
+        let root = try fixture()
+        let path = root.appendingPathComponent("statev2.sqlite").path
+        try Ticket5SeamsTests.createT3StateV2Fixture(at: path)
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let sql = """
+        UPDATE orchestration_v2_projection_threads SET payload_json =
+          '{"lineage":{"relationshipToParent":"fork","parentThreadId":"t3-codex-archived","rootThreadId":"t3-codex-archived"},"lastVisitedAt":"2026-12-21T07:01:00Z"}'
+          WHERE thread_id='t3-top-claude';
+        UPDATE orchestration_v2_projection_threads SET payload_json =
+          '{"lineage":{"relationshipToParent":"fork","parentThreadId":"t3-top-claude","rootThreadId":"t3-codex-archived"}}'
+          WHERE thread_id='t3-codex-persisted';
+        UPDATE orchestration_v2_projection_threads SET payload_json =
+          '{"lineage":{"relationshipToParent":"subagent","parentThreadId":"t3-codex-persisted","rootThreadId":"t3-codex-archived"}}'
+          WHERE thread_id='t3-root-agy';
+        """
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        let catalog = T3SQLiteIdentityReader(userdataDirectoryPath: root.path).snapshot()
+        let first = try XCTUnwrap(catalog.match(harness: .claude, nativeSessionIDs: ["native-claude-top"]))
+        XCTAssertTrue(first.isActive)
+        XCTAssertNotNil(first.lastVisitedAt)
+        XCTAssertNil(first.identity.forkedFromTitle)
+        for (harness, id) in [(DeckHarness.codex, "native-codex-ended-active"), (.agy, "native-agy-child")] {
+            let match = try XCTUnwrap(catalog.match(harness: harness, nativeSessionIDs: [id]))
+            XCTAssertTrue(match.isActive)
+            XCTAssertEqual(match.identity.threadId, "t3-codex-persisted")
+            XCTAssertEqual(match.identity.forkedFromThreadId, "t3-top-claude")
+            XCTAssertNil(match.lastVisitedAt)
+        }
+    }
+
     func testAlreadyVisitedCompletionDoesNotNotifyOrClearBlockersOrErrors() throws {
         let root = try fixture()
         let path = root.appendingPathComponent("statev2.sqlite").path

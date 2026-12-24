@@ -233,6 +233,7 @@ public final class QuickSwitcherModel: ObservableObject, DisplaySurface {
         let session = projected.session
         let fields: [(text: String, weight: Int)] = [
             (session.title.lowercased(), 120),
+            ((session.branchLabel ?? "").lowercased(), 90),
             (projected.workspaceName.lowercased(), 105),
             (anchors.map { $0.label.lowercased() }.joined(separator: " "), 95),
             (session.harness.displayName.lowercased() + " " + session.harness.shortLabel.lowercased() + " " + session.harness.rawValue.lowercased(), 85),

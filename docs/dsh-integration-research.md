@@ -45,6 +45,8 @@
 [只读插件](../Vendor/agent-monitor/src/adapters/dsh.js)通过 [Cordis](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/docs/architecture.md#events) 订阅 Agent 和回合事件。只传标识、目录、状态、时间和父子关系，不转发对话、工具参数、答案或错误原文。
 
 - 插件根据 `profileContext.name` 区分客户端。Web 沿用 `dsh:<session.id>`，Desktop 使用 `dsh-desktop:<session.id>`。两端原生 ID 相同时，提醒和父子关系仍各自独立。只有明确标记为 `subagent` 的子会话才按 `parentSession` 归入父会话。
+- 普通分支独立显示。旧版保留来源 ID 时用 `forked_from` 标明来源，新版只有 `isSeeded` 时标为「分支」。继承的历史和补写的结束事件不产生待验收提醒。
+- 若宿主提供 `sessionStatus.follow`，插件只订阅已读状态。当前会话的 `readTurn`、`completedTurn` 和插件记录的成功完成轮次一致，且没有手动未读标记时，AgentDeck 清除此轮提醒。AgentDeck 的本地已读操作不会写回 DSH。
 - 每 250 毫秒读取[网关待处理事件](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/api/gateway/README.md#L37)。同类请求全部处理完才解除提醒。网关临时不可用时保留上一次状态。两次采样之间已结束的请求可能不会显示，处理结果以 DSH 为准。
 - 按[回合结束原因](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/core/session/src/types.ts#L201-L233)区分完成、中止和失败。回合结束后保留在线会话，实例释放后才移出看板。
 - 监控进程重启后，插件重连并发送内存中的活跃快照。DSH 服务重启后，只能按当前 Agent 和待处理请求恢复观测，无法补报停机期间结束的回合。

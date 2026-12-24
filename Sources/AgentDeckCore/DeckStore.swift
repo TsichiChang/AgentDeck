@@ -101,6 +101,11 @@ public final class DeckStore: ObservableObject {
         message = loaded.warning
         board.setFavorites(preferences.favorites)
         surfaceSnapshot = buildSurfaceSnapshot(ambientHardwareActive: false)
+        dashboardSurface.onHarnessFilterChange = { [weak self] harness in
+            guard let self, board.harnessFilter != harness else { return }
+            board.setHarnessFilter(harness)
+            publishBoardUpdate()
+        }
         registerSurface(dashboardSurface)
 
         hostResolver.setWorkspaceProbeUpdatedHandler { [weak self] in
@@ -455,17 +460,22 @@ public final class DeckStore: ObservableObject {
     }
 
     private func applyHostVisits(_ visits: [String: Date], to sessions: inout [DeckSession]) {
-        guard !visits.isEmpty else { return }
         var changes: [String: SessionStateWatermark] = [:]
         for index in sessions.indices where sessions[index].hasUnseenFinished {
             let session = sessions[index]
-            guard let visited = visits[session.id],
-                  let completed = DeckSession.parseISO8601(session.stateSince),
-                  visited >= completed else { continue }
+            let confirmedByRoot = session.instances.contains {
+                $0.instanceId == (session.rootInstanceId ?? session.id) &&
+                    $0.primaryState == .finished && $0.metadata.completionRead == true
+            }
+            if !confirmedByRoot {
+                guard let visited = visits[session.id],
+                      let completed = DeckSession.parseISO8601(session.stateSince),
+                      visited >= completed else { continue }
+            }
             sessions[index].hasUnseenFinished = false
             changes[session.id] = session.watermark
         }
-        recordAcknowledgements(changes, sessions: sessions)
+        if !changes.isEmpty { recordAcknowledgements(changes, sessions: sessions) }
     }
 
     private func recordAcknowledgements(_ changes: [String: SessionStateWatermark], sessions: [DeckSession]) {
@@ -555,8 +565,8 @@ public final class DeckStore: ObservableObject {
         if dashboardSurface.selectedHostKind != next.hostFilter {
             dashboardSurface.selectedHostKind = next.hostFilter
         }
-        if let harness = dashboardSurface.selectedHarness, harness != target.harness {
-            dashboardSurface.selectedHarness = nil
+        if dashboardSurface.selectedHarness != next.harnessFilter {
+            dashboardSurface.selectedHarness = next.harnessFilter
         }
         publishBoardUpdate()
     }

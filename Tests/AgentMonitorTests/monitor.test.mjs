@@ -67,10 +67,18 @@ for (const [profile, harness] of [['web', 'dsh'], ['desktop', 'dsh-desktop']]) {
     const session = { id: 'session', header: { cwd: '/project' } }
     const previous = process.env.AGENT_MONITOR_SOCKET
     let dispose
+    let stopReads
+    const read = Promise.withResolvers()
     try {
       process.env.AGENT_MONITOR_SOCKET = monitor.path
       observeDSH({
         profileContext: { name: profile },
+        inject(_, start) {
+          start({
+            sessionStatus: { async *follow() { yield await read.promise } },
+            effect(start) { stopReads = start() },
+          })
+        },
         agents: { list: () => [{ id: session.id, session, status: 'running' }] },
         typertGateway: { getPendingRemoteEvents: () => [{ agentId: session.id, event: 'user-questions/request' }] },
         on: (name, fn) => bus.on(name, fn),
@@ -84,9 +92,30 @@ for (const [profile, harness] of [['web', 'dsh'], ['desktop', 'dsh-desktop']]) {
       const [done] = await monitor.next()
       assert.equal(done.aggregated_state, 'finished')
       assert.equal(done.instances[0].lifecycle, 'alive')
+      read.resolve({ type: 'changed', state: { sessionId: 'session', readTurn: 1, completedTurn: 1 } })
+      const [acknowledged] = await monitor.next()
+      assert.equal(acknowledged.instances[0].metadata.completion_read, true)
+      assert.equal(acknowledged.instances[0].state_since, done.instances[0].state_since)
+      const fork = { id: 'fork', header: { cwd: '/project', isSeeded: true } }
+      const nested = { id: 'nested', header: { isSeeded: true, parentSession: fork.id } }
+      const worker = { id: 'worker', header: { isSeeded: true, origin: 'subagent', parentSession: nested.id } }
+      for (const child of [fork, nested, worker]) {
+        bus.emit('agent/created', { agent: { id: child.id, session: child, status: 'idle' } })
+      }
+      let rows
+      do { rows = await monitor.next() } while (!rows.some(row => row.instances.length === 2))
+      const find = id => rows.find(row => row.session_id === harness + ':' + id)
+      assert.equal(rows.length, 3)
+      assert.equal(find('session').aggregated_state, 'finished')
+      assert.equal(find('fork').aggregated_state, 'idle')
+      assert.equal(find('fork').instances[0].role, 'fork')
+      const tree = find('nested').instances
+      assert.equal(tree.find(i => i.instance_id === harness + ':nested').forked_from, harness + ':fork')
+      assert.equal(tree.find(i => i.instance_id === harness + ':worker').parent_instance_id, harness + ':nested')
     } finally {
       if (previous === undefined) delete process.env.AGENT_MONITOR_SOCKET
       else process.env.AGENT_MONITOR_SOCKET = previous
+      stopReads?.()
       await dispose?.()
     }
     await monitor.stop()

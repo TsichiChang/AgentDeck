@@ -507,6 +507,7 @@ struct DashboardView: View {
         let signal = DeckSessionSignal(session: session)
 
         let metaItems = [
+            session.branchLabel,
             session.model,
             DeckTimeFormatter.shortRelative(session.updatedAt)
         ].compactMap { $0 }

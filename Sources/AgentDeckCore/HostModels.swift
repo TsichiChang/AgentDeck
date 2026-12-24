@@ -89,6 +89,8 @@ public enum DeckHostKind: String, Codable, CaseIterable, Identifiable, Hashable,
 public struct T3ThreadIdentity: Codable, Equatable, Hashable, Sendable {
     public var threadId: String?
     public var sourceThreadId: String?
+    public var forkedFromThreadId: String?
+    public var forkedFromTitle: String?
     public var projectId: String?
     public var title: String?
     public var workspaceRoot: String?
@@ -99,6 +101,8 @@ public struct T3ThreadIdentity: Codable, Equatable, Hashable, Sendable {
     public init(
         threadId: String? = nil,
         sourceThreadId: String? = nil,
+        forkedFromThreadId: String? = nil,
+        forkedFromTitle: String? = nil,
         projectId: String? = nil,
         title: String? = nil,
         workspaceRoot: String? = nil,
@@ -108,6 +112,8 @@ public struct T3ThreadIdentity: Codable, Equatable, Hashable, Sendable {
     ) {
         self.threadId = threadId?.nonEmptyTrimmed
         self.sourceThreadId = sourceThreadId?.nonEmptyTrimmed
+        self.forkedFromThreadId = forkedFromThreadId?.nonEmptyTrimmed
+        self.forkedFromTitle = forkedFromTitle?.nonEmptyTrimmed
         self.projectId = projectId?.nonEmptyTrimmed
         self.title = title?.nonEmptyTrimmed
         self.workspaceRoot = workspaceRoot?.nonEmptyTrimmed

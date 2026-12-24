@@ -29,9 +29,62 @@ final class DynamicHarnessTests: XCTestCase {
         XCTAssertEqual(store.dashboardSurface.attentionItems.map(\.session.id), [row.sessionId])
         store.ingestSnapshot(.init(capturedAt: row.updatedAt, sessions: [try XCTUnwrap(sample("claude"))]))
         XCTAssertNil(store.dashboardSurface.selectedHarness)
+        XCTAssertEqual(store.selection?.harness, .claude)
         for invalid in ["", "../foo", "Bad", "two words", "1foo", String(repeating: "a", count: 33)] {
             XCTAssertNil(try sample(invalid))
         }
+    }
+
+    func testHarnessSwitchSelectsVisibleSessionWithoutReadingResults() throws {
+        let web = Ticket4SeamsTests.aggregate(
+            id: "dsh:shared", harness: try XCTUnwrap(DeckHarness(rawValue: "dsh")),
+            state: .finished, reason: "turn_completed", cwd: "/tmp/web", title: "Web"
+        )
+        let desktop = Ticket4SeamsTests.aggregate(
+            id: "dsh-desktop:shared", harness: try XCTUnwrap(DeckHarness(rawValue: "dsh-desktop")),
+            state: .error, reason: "agent_error", cwd: "/tmp/desktop", title: "Desktop"
+        )
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = DeckStore(persistence: PreferenceStore(url: url), defaultProject: nil)
+        let snapshot = MonitorSnapshot(capturedAt: web.updatedAt, sessions: [web, desktop])
+        store.ingestSnapshot(snapshot)
+        for row in [web, desktop, web] {
+            store.dashboardSurface.selectedHarness = row.harness
+            XCTAssertEqual(store.visible.map(\.id), [row.sessionId])
+            XCTAssertEqual(store.selection?.id, row.sessionId)
+            XCTAssertEqual(store.selectedID, store.dashboardSurface.items.first?.id)
+            XCTAssertEqual(store.attentionQueue.map(\.id), [desktop.sessionId, web.sessionId])
+        }
+
+        store.dashboardSurface.selectedHarness = nil
+        XCTAssertEqual(store.selection?.id, web.sessionId)
+        store.filter = try XCTUnwrap(store.selection?.project.id)
+        store.dashboardSurface.selectedHarness = desktop.harness
+        XCTAssertTrue(store.dashboardSurface.items.isEmpty)
+        XCTAssertNil(store.selection)
+        XCTAssertNil(store.selectedID)
+        store.filter = nil
+        XCTAssertEqual(store.selection?.id, desktop.sessionId)
+        XCTAssertEqual(store.attentionQueue.count, 2)
+    }
+
+    func testSnapshotKeepsSelectionWithinHarnessWhenSessionDisappears() throws {
+        let desktop = try XCTUnwrap(sample("dsh-desktop"))
+        let web = try XCTUnwrap(sample("dsh"))
+        let other = Ticket4SeamsTests.aggregate(
+            id: "dsh:other", harness: web.harness, state: .idle, cwd: "/tmp/shared", title: "Other"
+        )
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = DeckStore(persistence: PreferenceStore(url: url), defaultProject: nil)
+        store.ingestSnapshot(.init(capturedAt: web.updatedAt, sessions: [web, desktop, other]))
+        store.selectSession(web.sessionId)
+        store.dashboardSurface.selectedHarness = web.harness
+        store.ingestSnapshot(.init(capturedAt: web.updatedAt, sessions: [desktop, other]))
+        XCTAssertEqual(store.selection?.id, other.sessionId)
+        XCTAssertEqual(store.dashboardSurface.selectedHarness, web.harness)
+        store.selectSession(desktop.sessionId)
+        XCTAssertNil(store.dashboardSurface.selectedHarness)
+        XCTAssertEqual(store.selection?.id, desktop.sessionId)
     }
 
     func testPluginCommandUsesSyncedPatchWithQuotedPath() throws {
