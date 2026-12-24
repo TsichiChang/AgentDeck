@@ -2,6 +2,45 @@
 
 面向 macOS 的本地多端 AI 编程会话状态面板与灯光提醒工具。开箱即用，支持在菜单栏、桌面面板和 MelGeek MADE90 键盘上实时查看多个 AI 会话的工作、审批、完成与异常状态。
 
+## Write for Agent（让 AI 一键安装与接入）
+
+> **Write for Agent**：直接复制下方 Prompt 发给你的本地 AI 助手（Claude Code、Codex、Cursor、Antigravity 等），即可自动下载校验最新 Release、安装 `/Applications/AgentDeck.app` 并安全接入本机已安装的 AI Agent。
+
+````markdown
+请帮我在这台 Mac 上安装并接入 AgentDeck（仓库：https://github.com/TsichiChang/agent-deck）。请严格按以下步骤执行，不要手工覆盖我原有的 Agent 配置文件：
+
+1. **下载并校验最新 Release**
+   - 检查本机系统（要求 macOS 14+）和芯片架构（`uname -m`）。
+   - 请求 `https://api.github.com/repos/TsichiChang/agent-deck/releases/latest`，获取适配当前架构的 `.zip` 安装包和 `SHA256SUMS.txt`。
+   - 下载到临时目录，用 `shasum -a 256` 核对压缩包哈希与 `SHA256SUMS.txt` 一致后再继续（不一致立即中止）。
+
+2. **安装并启动 `/Applications/AgentDeck.app`**
+   - 用 `ditto -x -k` 解压，校验内部 `AgentDeck.app` 的 `codesign --verify --deep --strict`。
+   - 如果已有 AgentDeck 在运行，先用 `osascript -e 'tell application "AgentDeck" to quit'` 优雅退出，等待进程结束后再替换到 `/Applications/AgentDeck.app`。
+   - 执行 `open -a /Applications/AgentDeck.app` 启动应用，等待约 2~3 秒，确认内置运行时已同步到：
+     - `NODE="$HOME/Library/Application Support/AgentDeck/agent-monitor/runtime/bin/node"`
+     - `HOST="$HOME/Library/Application Support/AgentDeck/agent-monitor/agentdeck-monitor-host.mjs"`
+
+3. **使用官方 `setup-rpc` 检测并接入本机 AI Agent（带自动备份与冲突保护）**
+   - 先只读检测本机已安装哪些 Agent（`claude`、`codex`、`agy`、`pi`、`dsh`、`dsh-desktop`）：
+     ```sh
+     printf '%s\n' '{"action":"inspect"}' | "$NODE" "$HOST" setup-rpc
+     ```
+   - 对本机存在且尚未接入的工具，运行 `planSetup` 预览将要修改的文件（不要直接手改 `~/.claude/settings.json`、`~/.codex/hooks.json` 或 `~/.dsh/...`）：
+     ```sh
+     printf '%s\n' '{"action":"planSetup","harnesses":["<检测到的工具ID>"]}' | "$NODE" "$HOST" setup-rpc
+     ```
+   - 将检测结果、拟修改文件路径及是否存在冲突展示给我确认；待我确认后，再执行 `{"action":"applySetup","harnesses":[...]}` 完成只读 Hook/插件接入。
+
+4. **检查硬件与运行状态（可选）**
+   - 核对 `AgentDeck` 主进程与内置 `agentdeck-monitor-host.mjs` 守护进程正常运行。
+   - 如检测到我连接了 MelGeek MADE90 键盘（有线 USB 或 2.4G 普通模式），可运行只读诊断 `/Applications/AgentDeck.app/Contents/MacOS/AgentDeck --made90-doctor` 检查识别状态。
+
+5. **最后给我一份简短汇总**
+   - 安装的版本号、已接入的 Agent 列表、自动备份目录路径；
+   - 提醒我哪些客户端需要重启生效（例如 DSH Web 需重启 `dsh web` 且无需再带 `--patch`，DSH Desktop 需完全退出重开），以及在哪里开启「设置 → Mac 顶部灯带」或「设置 → MADE90 灯光」。
+````
+
 ## 1. 下载与安装
 
 1. 前往 [GitHub Releases](https://github.com/TsichiChang/agent-deck/releases/latest) 下载最新的 `AgentDeck-v*-macos-arm64.zip`（要求 macOS 14+）。
