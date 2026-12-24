@@ -29,12 +29,18 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: main
 
-      - name: Validate version
+      - name: Enforce main branch & validate version
         id: version
+        env:
+          RAW_VERSION: ${{ inputs.version }}
         run: |
-          VERSION="${{ inputs.version }}"
-          VERSION="${VERSION#v}"
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "Releases must be dispatched from the main branch (got ${GITHUB_REF})." >&2
+            exit 1
+          fi
+          VERSION="${RAW_VERSION#v}"
           if ! printf '%s' "$VERSION" | /usr/bin/grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
             echo "Invalid version: $VERSION" >&2
             exit 1
@@ -44,7 +50,13 @@ jobs:
             echo "Tag ${TAG} already exists." >&2
             exit 1
           fi
-          BUILD_NUMBER="$(git rev-list --count HEAD)"
+          CURRENT_PLIST_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)"
+          COMMIT_COUNT="$(git rev-list --count HEAD)"
+          if [ "$CURRENT_PLIST_VERSION" != "$VERSION" ]; then
+            BUILD_NUMBER="$((COMMIT_COUNT + 1))"
+          else
+            BUILD_NUMBER="$COMMIT_COUNT"
+          fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "build=${BUILD_NUMBER}" >> "$GITHUB_OUTPUT"
@@ -59,12 +71,16 @@ jobs:
 
       - name: Import signing certificate (optional)
         id: signing
-        if: ${{ secrets.MACOS_CODESIGN_P12_BASE64 != '' && secrets.MACOS_CODESIGN_PASSWORD != '' }}
         env:
           P12_BASE64: ${{ secrets.MACOS_CODESIGN_P12_BASE64 }}
           P12_PASSWORD: ${{ secrets.MACOS_CODESIGN_PASSWORD }}
           SIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
         run: |
+          if [ -z "$P12_BASE64" ] || [ -z "$P12_PASSWORD" ]; then
+            echo "No signing certificate secrets configured; using ad-hoc signing (-)."
+            echo "identity=-" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           KEYCHAIN_PATH="$RUNNER_TEMP/agentdeck-signing.keychain-db"
           KEYCHAIN_PASSWORD="$(uuidgen)"
           CERT_PATH="$RUNNER_TEMP/cert.p12"
@@ -76,13 +92,13 @@ jobs:
           security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
           security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           rm -f "$CERT_PATH"
-          echo "identity=${SIGN_IDENTITY}" >> "$GITHUB_OUTPUT"
+          echo "identity=${SIGN_IDENTITY:--}" >> "$GITHUB_OUTPUT"
 
       - name: Build & sign AgentDeck.app
         env:
           AGENTDECK_VERSION: ${{ steps.version.outputs.version }}
           AGENTDECK_BUILD_NUMBER: ${{ steps.version.outputs.build }}
-          AGENTDECK_CODESIGN_IDENTITY: ${{ steps.signing.outputs.identity || '-' }}
+          AGENTDECK_CODESIGN_IDENTITY: ${{ steps.signing.outputs.identity }}
         run: |
           ./build.sh
           /usr/bin/codesign --verify --deep --strict dist/AgentDeck.app
@@ -97,14 +113,35 @@ jobs:
           (cd "dist/release/${TAG}" && /usr/bin/shasum -a 256 "${ZIP_NAME}" > SHA256SUMS.txt)
           cat "dist/release/${TAG}/SHA256SUMS.txt"
 
+      - name: Update Info.plist and push main before publishing
+        id: push_main
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          BUILD_NUMBER: ${{ steps.version.outputs.build }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          CURRENT_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)"
+          CURRENT_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Info.plist)"
+          if [ "$CURRENT_VER" != "$VERSION" ] || [ "$CURRENT_BUILD" != "$BUILD_NUMBER" ]; then
+            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" Info.plist
+            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER}" Info.plist
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Info.plist
+            git commit -m "chore: release ${TAG}"
+            git push origin HEAD:main
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
+          RELEASE_SHA: ${{ steps.push_main.outputs.sha }}
           IS_PRERELEASE: ${{ inputs.prerelease }}
           IS_DRAFT: ${{ inputs.draft }}
         run: |
-          ARGS=(release create "$TAG" "dist/release/${TAG}/AgentDeck-${TAG}-macos-arm64.zip" "dist/release/${TAG}/SHA256SUMS.txt" --title "AgentDeck ${TAG}" --target "${GITHUB_SHA}" --generate-notes)
+          ARGS=(release create "$TAG" "dist/release/${TAG}/AgentDeck-${TAG}-macos-arm64.zip" "dist/release/${TAG}/SHA256SUMS.txt" --title "AgentDeck ${TAG}" --target "${RELEASE_SHA}" --generate-notes)
           if [ "$IS_PRERELEASE" = "true" ] || printf '%s' "$TAG" | /usr/bin/grep -q '-'; then
             ARGS+=(--prerelease)
           fi

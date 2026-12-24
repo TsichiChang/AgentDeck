@@ -21,6 +21,7 @@ Options:
   --install              Install the built release into /Applications/AgentDeck.app
   --dry-run              Build, sign, package, and verify locally without committing/pushing/publishing
   --allow-dirty          Allow running with uncommitted changes (for local dry runs / testing)
+  --allow-branch         Allow releasing from a branch other than main
   --skip-tests           Skip ./test.sh before building
   -h, --help             Show this help message
 EOF
@@ -39,6 +40,7 @@ DRAFT=0
 INSTALL_LOCAL=0
 DRY_RUN=0
 ALLOW_DIRTY=0
+ALLOW_BRANCH=0
 SKIP_TESTS=0
 
 while [ "$#" -gt 0 ]; do
@@ -73,6 +75,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --allow-dirty)
       ALLOW_DIRTY=1
+      shift
+      ;;
+    --allow-branch)
+      ALLOW_BRANCH=1
       shift
       ;;
     --skip-tests)
@@ -120,6 +126,19 @@ if [ "$DRY_RUN" -eq 0 ] && [ "$ALLOW_DIRTY" -eq 0 ]; then
 fi
 
 if [ "$DRY_RUN" -eq 0 ]; then
+  BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+  if [ "$ALLOW_BRANCH" -eq 0 ] && [ "$BRANCH" != "main" ]; then
+    echo "Releases must run from the 'main' branch (current: ${BRANCH}). Switch to main or pass --allow-branch." >&2
+    exit 1
+  fi
+  echo "==> Checking remote ${BRANCH} sync"
+  git fetch origin "$BRANCH"
+  if git rev-parse -q --verify "refs/remotes/origin/${BRANCH}" >/dev/null 2>&1; then
+    if ! git merge-base --is-ancestor "origin/${BRANCH}" HEAD; then
+      echo "Local ${BRANCH} is behind origin/${BRANCH}. Pull/rebase first so main stays up to date." >&2
+      exit 1
+    fi
+  fi
   if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
     echo "Git tag ${TAG} already exists locally." >&2
     exit 1
@@ -206,9 +225,17 @@ cat "$SHA_PATH"
 
 if [ "$DRY_RUN" -eq 0 ]; then
   BRANCH="$(git rev-parse --abbrev-ref HEAD)"
-  echo "==> Tagging ${TAG} and pushing ${BRANCH}"
-  git tag -a "$TAG" -m "AgentDeck ${TAG}"
+  echo "==> Pushing ${BRANCH} first so main is up to date"
   git push origin "$BRANCH"
+  LOCAL_HEAD="$(git rev-parse HEAD)"
+  REMOTE_HEAD="$(git ls-remote --exit-code origin "refs/heads/${BRANCH}" | cut -f1)"
+  if [ "$LOCAL_HEAD" != "$REMOTE_HEAD" ]; then
+    echo "Remote ${BRANCH} (${REMOTE_HEAD}) does not match local HEAD (${LOCAL_HEAD}). Aborting before tagging/publishing." >&2
+    exit 1
+  fi
+
+  echo "==> Tagging ${TAG} and pushing tag"
+  git tag -a "$TAG" -m "AgentDeck ${TAG}"
   git push origin "$TAG"
 
   echo "==> Publishing GitHub Release ${TAG}"
