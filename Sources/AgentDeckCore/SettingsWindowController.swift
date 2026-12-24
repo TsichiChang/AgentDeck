@@ -93,6 +93,7 @@ public enum SettingsSearchIndex {
             SettingsSearchEntry(id: "menubar-style", pane: .general, title: "菜单栏样式", subtitle: "选择图标、计数或屏幕顶部灯带", keywords: ["menubar", "menu bar", "light", "status", "icon", "badge", "notch", "菜单栏灯带", "灯箱", "背光", "光点", "灯光"]),
             SettingsSearchEntry(id: "launch-window", pane: .general, title: "启动时打开控制台", subtitle: "关闭后只显示菜单栏图标", keywords: ["startup", "launch", "window", "silent", "静默", "启动", "窗口", "主控制台"]),
             SettingsSearchEntry(id: "login-item", pane: .general, title: "登录时自动启动", subtitle: "登录 Mac 后启动 AgentDeck", keywords: ["login", "autostart", "boot", "smappservice", "开机", "自启", "登录"]),
+            SettingsSearchEntry(id: "software-updates", pane: .general, title: "软件更新", subtitle: "通过 GitHub Releases 自动检查并安装新版本", keywords: ["update", "upgrade", "release", "github", "version", "auto", "更新", "升级", "版本", "自动更新", "检查更新"]),
 
             // Harnesses (Integration Health & Onboarding + T3 Host Integration)
             SettingsSearchEntry(id: "harness-onboarding", pane: .harnesses, title: "接入 Agent", subtitle: "检查接入状态，配置或移除只读插件", keywords: ["harness", "hook", "extension", "setup", "uninstall", "backup", "agent-monitor", "接入", "健康", "备份", "卸载", "预览", "插件"] + catalog.definitions.flatMap { [$0.id.rawValue, $0.displayName, catalog.shortLabel(for: $0.id)] }),
@@ -221,6 +222,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let navigation = SettingsNavigationState()
     private let loginManager = LaunchAtLoginManager()
     private let harnessOnboarding: HarnessOnboardingController
+    private let updater: AppUpdater
     private let visibility = DeckWindowVisibility(isVisible: false)
     private let onOpenQuickSwitcher: () -> Void
     private let onOpenLighting: () -> Void
@@ -232,6 +234,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         permissions: DeckPermissionsMonitor,
         hotkeyCenter: HotkeyCenter,
         harnessOnboarding: HarnessOnboardingController,
+        updater: AppUpdater,
         onOpenQuickSwitcher: @escaping () -> Void = {},
         onOpenLighting: @escaping () -> Void
     ) {
@@ -239,6 +242,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         self.permissions = permissions
         self.hotkeyCenter = hotkeyCenter
         self.harnessOnboarding = harnessOnboarding
+        self.updater = updater
         self.onOpenQuickSwitcher = onOpenQuickSwitcher
         self.onOpenLighting = onOpenLighting
         super.init()
@@ -246,10 +250,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     var isVisible: Bool { visibility.isVisible }
 
-    func open(pane: SettingsPane? = nil) {
+    func open(pane: SettingsPane? = nil, highlight entryID: String? = nil) {
         if let pane {
-            navigation.selectedPane = pane
             navigation.searchQuery = ""
+            navigation.navigate(to: pane, highlight: entryID)
         }
         ensureWindow()
         permissions.refresh()
@@ -273,6 +277,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             navigation: navigation,
             loginManager: loginManager,
             harnessOnboarding: harnessOnboarding,
+            updater: updater,
             visibility: visibility,
             openQuickSwitcher: { [weak self] in self?.onOpenQuickSwitcher() },
             openLighting: { [weak self] in self?.onOpenLighting() }

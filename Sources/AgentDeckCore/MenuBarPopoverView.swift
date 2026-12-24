@@ -177,6 +177,7 @@ struct MenuBarPopoverView: View {
     @ObservedObject var visibility: DeckWindowVisibility
     @ObservedObject var permissions: DeckPermissionsMonitor
     @ObservedObject var interaction: PopoverInteractionModel
+    @ObservedObject var updater: AppUpdater
     @AppStorage("agentdeck.appearance") private var appearanceRaw = DeckAppearance.system.rawValue
 
     let onOpenDashboard: () -> Void
@@ -184,9 +185,40 @@ struct MenuBarPopoverView: View {
     let onInspectSession: (DeckSession) -> Void
     let onPrepareCommand: (DeckSession, String) -> Void
     let onOpenSettings: (SettingsPane) -> Void
+    var onOpenUpdates: (Bool) -> Void = { _ in }
     let onOpenLighting: () -> Void
     let onDismissIfUnpinned: () -> Void
     let onQuit: () -> Void
+
+    private func updateAvailableStrip(_ update: AvailableUpdate) -> some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(DeckPalette.signalGreen)
+                .frame(width: 6, height: 6)
+            Text("发现新版本 \(update.tagName)")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(DeckPalette.textPrimary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Button("查看更新") {
+                onOpenUpdates(false)
+            }
+            .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+            Button {
+                updater.skipAvailableVersion()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(DeckPalette.textTertiary)
+                    .frame(width: 18, height: 18)
+            }
+            .buttonStyle(.plain)
+            .help("忽略此版本提醒")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(DeckPalette.signalGreen.opacity(scheme == .dark ? 0.12 : 0.08))
+    }
 
     private var appearance: DeckAppearance {
         DeckAppearance(rawValue: appearanceRaw) ?? .system
@@ -265,6 +297,10 @@ struct MenuBarPopoverView: View {
                 alertStripSection
             }
             sessionListSection
+            if updater.hasUnignoredUpdate, let update = updater.availableUpdate {
+                popoverDivider
+                updateAvailableStrip(update)
+            }
             popoverDivider
             quickControlsSection
             popoverDivider

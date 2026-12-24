@@ -9,6 +9,7 @@ struct SettingsGeneralPane: View {
     @ObservedObject var store: DeckStore
     @ObservedObject var navigation: SettingsNavigationState
     @ObservedObject var loginManager: LaunchAtLoginManager
+    @ObservedObject var updater: AppUpdater
     @Binding var appearanceRaw: String
     let openLighting: () -> Void
 
@@ -108,6 +109,222 @@ struct SettingsGeneralPane: View {
                 }
             }
             .settingsSearchHighlight(["launch-window", "login-item"], highlightedID: navigation.highlightedEntryID)
+
+            softwareUpdatesCard
+                .settingsSearchHighlight(["software-updates"], highlightedID: navigation.highlightedEntryID)
+        }
+    }
+
+    private var softwareUpdatesCard: some View {
+        StudioSectionCard(
+            "软件更新",
+            subtitle: "当前版本 v\(updater.currentVersion.description)（build \(updater.currentBuildNumber)）· GitHub Releases",
+            icon: "arrow.down.circle.fill"
+        ) {
+            VStack(alignment: .leading, spacing: 11) {
+                StudioToggleRow(
+                    title: "自动检查更新",
+                    subtitle: "启动后与后台定期检查 GitHub Releases 新版本。",
+                    isOn: Binding(
+                        get: { store.preferences.autoCheckUpdates },
+                        set: { value in
+                            if store.edit(.autoCheckUpdates(value)) {
+                                navigation.showNotice(value ? "已开启自动检查更新" : "已关闭自动检查更新")
+                            }
+                        }
+                    )
+                )
+
+                StudioDivider()
+
+                updateStatusContent
+
+                HStack(spacing: 8) {
+                    if case .available(let update) = updater.state {
+                        if update.canInstallAutomatically {
+                            Button {
+                                Task { await updater.downloadAndInstallUpdate() }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "arrow.down.to.line")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                    Text("下载并更新到 v\(update.version.description)")
+                                }
+                            }
+                            .buttonStyle(DeckProminentButtonStyle(compact: true))
+                        } else {
+                            Button("前往 GitHub 下载") {
+                                updater.openReleasePage()
+                            }
+                            .buttonStyle(DeckProminentButtonStyle(compact: true))
+                        }
+
+                        if updater.skippedVersion != update.version.description {
+                            Button("跳过此版本") {
+                                updater.skipAvailableVersion()
+                                navigation.showNotice("已忽略 v\(update.version.description) 提醒")
+                            }
+                            .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                        }
+                    } else {
+                        Button {
+                            Task { await updater.checkForUpdates(manual: true) }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                Text(updater.state == .checking ? "正在检查…" : "检查更新")
+                            }
+                        }
+                        .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                        .disabled(updater.isBusy)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Button("发行说明") {
+                        updater.openReleasePage()
+                    }
+                    .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var updateStatusContent: some View {
+        switch updater.state {
+        case .idle:
+            HStack(spacing: 6) {
+                Text(updater.lastCheckedAt.map { "上次检查：\($0.formatted(date: .abbreviated, time: .shortened))" } ?? "尚未检查更新。")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(DeckPalette.textSecondary)
+                Spacer(minLength: 4)
+            }
+
+        case .checking:
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("正在连接 GitHub Releases 检查最新版本…")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(DeckPalette.textSecondary)
+            }
+
+        case .upToDate(let checkedAt, _):
+            HStack(spacing: 7) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(DeckPalette.signalGreen)
+                Text("已是最新版本（\(checkedAt.formatted(date: .abbreviated, time: .shortened))）")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(DeckPalette.textSecondary)
+            }
+
+        case .available(let update):
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(DeckPalette.signalGreen)
+                        .frame(width: 6, height: 6)
+                    Text("发现新版本 \(update.tagName)")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(DeckPalette.textPrimary)
+                    if let size = update.formattedSize {
+                        Text(size)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(DeckPalette.textTertiary)
+                    }
+                    Spacer(minLength: 4)
+                    if let published = update.publishedAt {
+                        Text(published.formatted(date: .abbreviated, time: .omitted))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(DeckPalette.textTertiary)
+                    }
+                }
+                if !update.notes.isEmpty {
+                    ScrollView {
+                        Text(update.notes)
+                            .font(.system(size: 11))
+                            .foregroundStyle(DeckPalette.textSecondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    }
+                    .frame(maxHeight: 96)
+                }
+                if !update.canInstallAutomatically {
+                    Text("该版本未附带适配当前架构或 SHA-256 校验包，请点击下方按钮前往 GitHub 手动下载。")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(DeckPalette.signalAmber)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(10)
+            .background(DeckPalette.surfaceRecessed, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(DeckPalette.signalGreen.opacity(0.35), lineWidth: 0.9))
+
+        case .downloading(let update, let progress):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("正在下载 AgentDeck \(update.tagName)…")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(DeckPalette.textPrimary)
+                    Spacer()
+                    if let progress {
+                        Text("\(Int((progress * 100).rounded()))%")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(DeckPalette.textSecondary)
+                    }
+                }
+                if let progress {
+                    ProgressView(value: progress, total: 1.0)
+                        .progressViewStyle(.linear)
+                } else {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+            }
+            .padding(10)
+            .background(DeckPalette.surfaceRecessed, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+        case .verifying(let update):
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("正在校验 \(update.tagName) 的 SHA-256 与代码签名…")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(DeckPalette.textSecondary)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(DeckPalette.surfaceRecessed, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+        case .installing(let update):
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("正在替换为 \(update.tagName) 并重启 AgentDeck…")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(DeckPalette.textPrimary)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(DeckPalette.surfaceRecessed, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+        case .failed(let message, _):
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(DeckPalette.signalAmber)
+                    .padding(.top, 1)
+                Text(message)
+                    .font(.system(size: 11))
+                    .foregroundStyle(DeckPalette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+            }
+            .padding(10)
+            .background(DeckPalette.surfaceRecessed, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
     }
 

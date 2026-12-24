@@ -222,12 +222,14 @@ final class MenuBarController: NSObject, DisplaySurface {
         let inspectSession: (DeckSession) -> Void
         let prepareCommand: (DeckSession, String) -> Void
         let openSettings: (SettingsPane) -> Void
+        let openUpdates: (Bool) -> Void
         let openLighting: () -> Void
         let quit: () -> Void
     }
 
     private let store: DeckStore
     private let permissions: DeckPermissionsMonitor
+    private let updater: AppUpdater
     private let actions: Actions
     private let statusItem: NSStatusItem
     private let lightBar = MenuBarLightController()
@@ -244,9 +246,10 @@ final class MenuBarController: NSObject, DisplaySurface {
     var onVisibilityChanged: ((Bool) -> Void)?
     var isPinned: Bool { interaction.isPinned }
 
-    init(store: DeckStore, permissions: DeckPermissionsMonitor, actions: Actions) {
+    init(store: DeckStore, permissions: DeckPermissionsMonitor, updater: AppUpdater, actions: Actions) {
         self.store = store
         self.permissions = permissions
+        self.updater = updater
         self.actions = actions
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         super.init()
@@ -385,6 +388,7 @@ final class MenuBarController: NSObject, DisplaySurface {
             visibility: visibility,
             permissions: permissions,
             interaction: interaction,
+            updater: updater,
             onOpenDashboard: { [weak self] in
                 self?.closePanel()
                 self?.actions.openDashboard()
@@ -404,6 +408,10 @@ final class MenuBarController: NSObject, DisplaySurface {
             onOpenSettings: { [weak self] pane in
                 self?.closePanel()
                 self?.actions.openSettings(pane)
+            },
+            onOpenUpdates: { [weak self] triggerCheck in
+                self?.closePanel()
+                self?.actions.openUpdates(triggerCheck)
             },
             onOpenLighting: { [weak self] in
                 self?.closePanel()
@@ -694,6 +702,16 @@ final class MenuBarController: NSObject, DisplaySurface {
 
         menu.addItem(.separator())
 
+        let updateTitle: String
+        if let available = updater.availableUpdate {
+            updateTitle = "发现新版本 \(available.tagName)…"
+        } else {
+            updateTitle = "检查更新…"
+        }
+        let updateItem = NSMenuItem(title: updateTitle, action: #selector(contextCheckForUpdates), keyEquivalent: "")
+        updateItem.target = self
+        menu.addItem(updateItem)
+
         let settingsItem = NSMenuItem(title: "设置…", action: #selector(contextOpenSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
@@ -718,6 +736,7 @@ final class MenuBarController: NSObject, DisplaySurface {
         guard let raw = sender.representedObject as? String else { return }
         UserDefaults.standard.set(raw, forKey: "agentdeck.appearance")
     }
+    @objc private func contextCheckForUpdates() { actions.openUpdates(true) }
     @objc private func contextOpenSettings() { actions.openSettings(.general) }
     @objc private func contextQuit() { actions.quit() }
     @objc private func contextApplyProfile(_ sender: NSMenuItem) {

@@ -129,6 +129,7 @@ public struct DeckPreferences: Codable, Sendable {
     public var nativeAmbient: Bool = false
     public var menuBarStyle: MenuBarDisplayStyle = .smartCount
     public var openWindowOnLaunch: Bool = true
+    public var autoCheckUpdates: Bool = true
     public var colors: [String: String] = [:]
     public var lighting: AmbientLightingConfig = .standard
     public var profiles: [DeckProfile] = []
@@ -196,6 +197,7 @@ extension DeckPreferences {
         case nativeAmbient
         case menuBarStyle
         case openWindowOnLaunch
+        case autoCheckUpdates
         case colors
         case lighting
         case profiles
@@ -229,6 +231,7 @@ extension DeckPreferences {
         nativeAmbient = try values.decodeIfPresent(Bool.self, forKey: .nativeAmbient) ?? false
         menuBarStyle = try values.decodeIfPresent(MenuBarDisplayStyle.self, forKey: .menuBarStyle) ?? .smartCount
         openWindowOnLaunch = try values.decodeIfPresent(Bool.self, forKey: .openWindowOnLaunch) ?? true
+        autoCheckUpdates = try values.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
         colors = try values.decodeIfPresent([String: String].self, forKey: .colors) ?? [:]
         lighting = try values.decodeIfPresent(AmbientLightingConfig.self, forKey: .lighting) ?? .standard
         profiles = try values.decodeIfPresent([DeckProfile].self, forKey: .profiles) ?? []
@@ -249,6 +252,7 @@ extension DeckPreferences {
         try container.encode(nativeAmbient, forKey: .nativeAmbient)
         try container.encode(menuBarStyle, forKey: .menuBarStyle)
         try container.encode(openWindowOnLaunch, forKey: .openWindowOnLaunch)
+        try container.encode(autoCheckUpdates, forKey: .autoCheckUpdates)
         try container.encode(colors, forKey: .colors)
         try container.encode(lighting, forKey: .lighting)
         try container.encode(profiles, forKey: .profiles)
@@ -265,7 +269,7 @@ public enum PreferenceEdit {
     case setAttentionIndicatorMode(Made90KeyIndicatorMode)
     case upsertAnchor(DeckAnchor), removeAnchor(UUID), clearAnchors
     case clearAllHotkeys
-    case menuBarStyle(MenuBarDisplayStyle), openWindowOnLaunch(Bool)
+    case menuBarStyle(MenuBarDisplayStyle), openWindowOnLaunch(Bool), autoCheckUpdates(Bool)
     case ambientEnabled(Bool), color(DeckState, String), resetColors
     case keyMatrixEnabled(Bool), keyMatrixBackgroundColor(String)
     case updateLighting(AmbientLightingConfig), applyLightingPreset(AmbientLightingConfig), resetLighting
@@ -389,6 +393,7 @@ public struct PreferenceStore {
         case .nativeAmbient(let value): next.nativeAmbient = value
         case .menuBarStyle(let style): next.menuBarStyle = style
         case .openWindowOnLaunch(let value): next.openWindowOnLaunch = value
+        case .autoCheckUpdates(let value): next.autoCheckUpdates = value
         case .ambientEnabled(let value): next.ambientEnabled = value
         case .color(let state, let raw):
             guard let color = Self.validColor(raw) else { throw Rejection(message: "请输入六位十六进制色值。") }; next.colors[state.rawValue] = color

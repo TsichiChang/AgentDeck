@@ -11,6 +11,7 @@ struct SettingsWindowView: View {
     @ObservedObject var navigation: SettingsNavigationState
     @ObservedObject var loginManager: LaunchAtLoginManager
     @ObservedObject var harnessOnboarding: HarnessOnboardingController
+    @ObservedObject var updater: AppUpdater
     @ObservedObject var visibility: DeckWindowVisibility
     @AppStorage("agentdeck.appearance") private var appearanceRaw = DeckAppearance.system.rawValue
     @FocusState private var searchFocused: Bool
@@ -203,7 +204,7 @@ struct SettingsWindowView: View {
     }
 
     private var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.0"
+        updater.currentVersion.description
     }
 
     private var sidebarNavigationGroups: some View {
@@ -290,6 +291,17 @@ struct SettingsWindowView: View {
     @ViewBuilder
     private func sidebarTrailingBadge(for pane: SettingsPane) -> some View {
         switch pane {
+        case .general:
+            if updater.hasUnignoredUpdate {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(DeckPalette.signalGreen)
+                        .frame(width: 5.5, height: 5.5)
+                    Text("新版本")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(DeckPalette.signalGreen)
+                }
+            }
         case .harnesses:
             if let report = harnessOnboarding.report {
                 let installed = report.harnesses.filter { $0.status == .installed }.count
@@ -552,6 +564,7 @@ struct SettingsWindowView: View {
                 store: store,
                 navigation: navigation,
                 loginManager: loginManager,
+                updater: updater,
                 appearanceRaw: $appearanceRaw,
                 openLighting: openLighting
             )

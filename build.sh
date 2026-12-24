@@ -1,6 +1,39 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
+
+version_override="${AGENTDECK_VERSION:-}"
+build_override="${AGENTDECK_BUILD_NUMBER:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --version)
+      version_override="${2:-}"
+      shift 2
+      ;;
+    --build)
+      build_override="${2:-}"
+      shift 2
+      ;;
+    -h|--help)
+      cat <<'EOF'
+Usage: ./build.sh [--version X.Y.Z] [--build N]
+
+Builds and signs dist/AgentDeck.app with the embedded agent-monitor runtime.
+Environment variables:
+  AGENTDECK_VERSION            Override CFBundleShortVersionString in built Info.plist
+  AGENTDECK_BUILD_NUMBER       Override CFBundleVersion in built Info.plist
+  AGENTDECK_CODESIGN_IDENTITY  Override codesign identity (default: auto-select local cert)
+  AGENTDECK_EMBED_NODE         Override standalone Node.js (>= 22.5) binary path
+EOF
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
 mkdir -p dist/AgentDeck.app/Contents/MacOS dist/AgentDeck.app/Contents/Resources
 for required in \
   "Vendor/agent-monitor/package.json" \
@@ -28,6 +61,14 @@ swift build -c release --product AgentDeck
 bin_path="$(swift build -c release --show-bin-path)/AgentDeck"
 cp "$bin_path" dist/AgentDeck.app/Contents/MacOS/AgentDeck
 cp Info.plist dist/AgentDeck.app/Contents/Info.plist
+if [ -n "$version_override" ]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${version_override#v}" dist/AgentDeck.app/Contents/Info.plist
+fi
+if [ -n "$build_override" ]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${build_override}" dist/AgentDeck.app/Contents/Info.plist
+fi
+built_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' dist/AgentDeck.app/Contents/Info.plist)"
+built_build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' dist/AgentDeck.app/Contents/Info.plist)"
 rm -rf dist/AgentDeck.app/Contents/Resources/agent-monitor
 cp -R Vendor/agent-monitor dist/AgentDeck.app/Contents/Resources/agent-monitor
 chmod 0755 \
@@ -176,4 +217,4 @@ fi
 
 /usr/bin/codesign --force --sign "$sign_identity" dist/AgentDeck.app/Contents/Resources/agent-monitor/runtime/bin/node
 /usr/bin/codesign --force --deep --sign "$sign_identity" dist/AgentDeck.app
-printf '\nBuilt: %s (signed: %s, bundled node: %s)\n' "$PWD/dist/AgentDeck.app" "$sign_label" "$embed_node_path"
+printf '\nBuilt: %s (v%s build %s, signed: %s, bundled node: %s)\n' "$PWD/dist/AgentDeck.app" "$built_version" "$built_build" "$sign_label" "$embed_node_path"

@@ -12,6 +12,7 @@ import SwiftUI
     private var window: NSWindow!
     private var menuBar: MenuBarController!
     private var settingsWindow: SettingsWindowController!
+    private var updater: AppUpdater!
     private var hotkeyCenter: HotkeyCenter!
     private var quickSwitcher: QuickSwitcherPanelController!
     private var commandConfirmationPanel: CommandConfirmationPanelController!
@@ -68,11 +69,14 @@ import SwiftUI
         quickSwitcher = QuickSwitcherPanelController(store: store)
         commandConfirmationPanel = CommandConfirmationPanelController(store: store)
 
+        updater = AppUpdater.live(onTerminateForInstall: { NSApp.terminate(nil) })
+
         settingsWindow = SettingsWindowController(
             store: store,
             permissions: permissions,
             hotkeyCenter: hotkeyCenter,
             harnessOnboarding: HarnessOnboardingController(service: monitorRuntime.makeSetupService()),
+            updater: updater,
             onOpenQuickSwitcher: { [weak self] in self?.quickSwitcher.show() },
             onOpenLighting: { [weak self] in self?.showDashboard(tab: 2) }
         )
@@ -80,6 +84,7 @@ import SwiftUI
         menuBar = MenuBarController(
             store: store,
             permissions: permissions,
+            updater: updater,
             actions: .init(
                 openDashboard: { [weak self] in self?.showDashboard(tab: 0) },
                 openQuickSwitcher: { [weak self] in self?.quickSwitcher.show() },
@@ -97,6 +102,7 @@ import SwiftUI
                     self.showDashboard(tab: 0)
                 },
                 openSettings: { [weak self] pane in self?.openSettings(pane: pane) },
+                openUpdates: { [weak self] triggerCheck in self?.openUpdates(triggerCheck: triggerCheck) },
                 openLighting: { [weak self] in self?.showDashboard(tab: 2) },
                 quit: { [weak self] in self?.quit() }
             )
@@ -168,6 +174,7 @@ import SwiftUI
         appMenu.addItem(withTitle: "控制台", action: #selector(openMainWindow), keyEquivalent: "o")
         appMenu.addItem(withTitle: "搜索会话…", action: #selector(openQuickSwitcherMenuAction), keyEquivalent: "")
         appMenu.addItem(withTitle: "设置…", action: #selector(openSettingsMenuAction), keyEquivalent: ",")
+        appMenu.addItem(withTitle: "检查更新…", action: #selector(checkForUpdatesMenuAction), keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "隐藏 AgentDeck", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         let hideOthers = appMenu.addItem(withTitle: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
@@ -175,7 +182,7 @@ import SwiftUI
         appMenu.addItem(withTitle: "全部显示", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "退出 AgentDeck", action: #selector(quit), keyEquivalent: "q")
-        for item in appMenu.items where item.target == nil && (item.action == #selector(openMainWindow) || item.action == #selector(openQuickSwitcherMenuAction) || item.action == #selector(openSettingsMenuAction) || item.action == #selector(quit)) {
+        for item in appMenu.items where item.target == nil && (item.action == #selector(openMainWindow) || item.action == #selector(openQuickSwitcherMenuAction) || item.action == #selector(openSettingsMenuAction) || item.action == #selector(checkForUpdatesMenuAction) || item.action == #selector(quit)) {
             item.target = self
         }
         appItem.submenu = appMenu
@@ -281,8 +288,19 @@ import SwiftUI
         openSettings(pane: nil)
     }
 
+    @objc private func checkForUpdatesMenuAction() {
+        openUpdates(triggerCheck: true)
+    }
+
     private func openSettings(pane: SettingsPane?) {
         settingsWindow.open(pane: pane)
+    }
+
+    private func openUpdates(triggerCheck: Bool) {
+        settingsWindow.open(pane: .general, highlight: "software-updates")
+        if triggerCheck, let updater, !updater.isBusy, updater.availableUpdate == nil {
+            Task { await updater.checkForUpdates(manual: true) }
+        }
     }
 
     @objc private func refresh() { store.input(.refresh) }
@@ -290,6 +308,7 @@ import SwiftUI
 
     private func updatePreferences(requestPermission: Bool = true) {
         hotkeyCenter?.sync()
+        updater?.setAutomaticChecksEnabled(store.preferences.autoCheckUpdates)
         if store.isT3Enabled != lastT3AcpScanEnabled {
             lastT3AcpScanEnabled = store.isT3Enabled
             monitorService?.setT3AcpScanEnabled(store.isT3Enabled)
@@ -338,6 +357,7 @@ import SwiftUI
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ notification: Notification) {
+        updater?.stop()
         quickSwitcher?.close()
         commandConfirmationPanel?.close()
         menuBar?.shutdown()

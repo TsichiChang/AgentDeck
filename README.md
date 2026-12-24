@@ -38,6 +38,26 @@ open dist/AgentDeck.app
 open -a "$PWD/dist/AgentDeck.app" --args --project /path/to/workspace
 ```
 
+### 发布新版与 GitHub Releases 自动更新
+
+发布新版本可直接运行本地一键发布脚本（会自动运行测试、更新 `Info.plist` 版本号、用本机签名证书构建并打包 `.zip` 与 `SHA256SUMS.txt`、打 tag 推送并创建 GitHub Release）：
+
+```sh
+# 本地签名构建、推送 tag、发布 GitHub Release，并同步更新本机 /Applications/AgentDeck.app
+./scripts/release.sh v0.2.0 --install
+
+# 仅本地试构建与打包校验（不提交、不推送、不发布）
+./scripts/release.sh v0.2.0 --dry-run
+```
+
+也可在 GitHub Actions 中手动触发 [`.github/workflows/release.yml`](.github/workflows/release.yml)（`workflow_dispatch`）构建并发布 macOS Release。
+
+应用内置基于 GitHub Releases 的自动更新（[`AppUpdater.swift`](Sources/AgentDeckCore/AppUpdater.swift)）：
+
+- 默认开启后台定期检查，也可从菜单栏右键「检查更新…」或「设置 → 通用与菜单栏 → 软件更新」手动检查。
+- 仅信任 GitHub 官方域名（HTTPS）下载安装包，严格校验 `SHA256SUMS.txt`（或 GitHub Release Asset SHA-256 摘要）、解压后的 `CFBundleIdentifier`、版本号与 `codesign --verify --deep --strict`。
+- 更新安装前会正常退出当前进程（确保 MADE90 释放灯光控制权、内置监控退出），原子替换 `.app` 包（失败自动回滚）并重新启动新版本。
+
 ### 接入 DSH Web 与 Desktop
 
 打开「设置 → 接入 Agent」，在需要的客户端旁点「接入」。两端可以分别预览、接入、更新和移除。
@@ -134,6 +154,7 @@ swift package unedit swift-melgeek-made90
 | [`Vendor/agent-monitor/`](Vendor/agent-monitor) | `src/serve.js` 统一处理 CLI 与内置进程的快照推送和关闭。`src/observe.js` 负责扫描、失败重试和停止扫描 |
 | [`Sources/AgentDeck/AgentDeckMain.swift`](Sources/AgentDeck/AgentDeckMain.swift) | 极薄 `@main` 可执行入口，确保 `swift test` 不触发 `NSApplication.shared.run()` |
 | [`Sources/AgentDeckCore/AppRuntime.swift`](Sources/AgentDeckCore/AppRuntime.swift) | CLI 参数分发、macOS 主菜单、多窗口与浮窗协同、热键回调及退出期 400ms 同步释放 |
+| [`Sources/AgentDeckCore/AppUpdater.swift`](Sources/AgentDeckCore/AppUpdater.swift) | 基于 GitHub Releases 的版本比较、ETag 检查、流式下载、SHA-256 与代码签名校验及原子替换重启 |
 | [`Sources/AgentDeckCore/SubprocessRunner.swift`](Sources/AgentDeckCore/SubprocessRunner.swift) | 统一有界子进程执行器（无管道死锁、结构化取消 `SIGTERM→SIGKILL`）、`T3Paths` 路径发现与只读 WAL SQLite 快照缓存 |
 | [`Sources/AgentDeckCore/AgentMonitorRuntime.swift`](Sources/AgentDeckCore/AgentMonitorRuntime.swift) | 选择 Node，检查并同步运行文件。每次订阅分别管理进程启动、停止和异常重启 |
 | [`Sources/AgentDeckCore/MonitorDaemon.swift`](Sources/AgentDeckCore/MonitorDaemon.swift) | 读取单个子进程的输出，按行解码快照，读完剩余输出再报告断开 |
