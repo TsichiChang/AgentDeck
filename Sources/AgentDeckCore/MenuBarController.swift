@@ -10,14 +10,20 @@ public struct MenuBarStatusSignature: Equatable, Sendable {
     public let hasSyncError: Bool
     public let style: MenuBarDisplayStyle
     public let ambientActive: Bool
+    public let priorityOrder: [AmbientStateKey]
     private(set) var lightBar: MenuBarLight?
 
-    /// The menu, its backdrop and Settings previews always report the same group.
+    /// The menu icon, count badge, light strip, and Settings previews always follow the same priority order.
     var indicator: (tone: MenuBarSemanticTone, count: Int) {
-        if errors > 0 { return (.error, errors) }
-        if pending > 0 { return (.waiting, pending) }
-        if running > 0 { return (.running, running) }
-        if finished > 0 { return (.finished, finished) }
+        for key in priorityOrder {
+            switch key {
+            case .error where errors > 0: return (.error, errors)
+            case .waitingInput where pending > 0: return (.waiting, pending)
+            case .finished where finished > 0: return (.finished, finished)
+            case .working where running > 0: return (.running, running)
+            case .error, .waitingInput, .finished, .working, .idle: break
+            }
+        }
         return (hasSyncError ? .syncWarning : .idle, 0)
     }
 
@@ -30,7 +36,8 @@ public struct MenuBarStatusSignature: Equatable, Sendable {
         hasSyncError: Bool,
         style: MenuBarDisplayStyle,
         ambientActive: Bool,
-        lighting: AmbientLightingConfig? = .standard
+        lighting: AmbientLightingConfig? = .standard,
+        priorityOrder: [AmbientStateKey]? = nil
     ) {
         self.running = running
         self.pending = pending
@@ -40,6 +47,10 @@ public struct MenuBarStatusSignature: Equatable, Sendable {
         self.hasSyncError = hasSyncError
         self.style = style
         self.ambientActive = ambientActive
+        let resolvedOrder = priorityOrder
+            ?? lighting?.normalized().priorityOrder
+            ?? AmbientLightingConfig.defaultPriorityOrder
+        self.priorityOrder = resolvedOrder
         if style == .lightBar, let lighting {
             lightBar = MenuBarLight(tone: indicator.tone, lighting: lighting)
         }
@@ -55,7 +66,8 @@ public struct MenuBarStatusSignature: Equatable, Sendable {
             hasSyncError: snapshot.hasMonitorError,
             style: snapshot.menuBarStyle,
             ambientActive: snapshot.ambientHardwareActive,
-            lighting: snapshot.ambientEnabled ? snapshot.lighting : nil
+            lighting: snapshot.ambientEnabled ? snapshot.lighting : nil,
+            priorityOrder: snapshot.lighting.priorityOrder
         )
     }
 }

@@ -20,7 +20,27 @@ final class MenuBarLightTests: XCTestCase {
         }
     }
 
-    func testLightFollowsMenuCountEvenWhenKeyboardPrioritiesDiffer() {
+    func testLightAndMenuCountFollowConfiguredLightingPriorityOrder() {
+        // Default priority puts unseen finished (green) above working (blue) so completed
+        // sessions alert immediately even while another session is still running.
+        let defaultSig = MenuBarStatusSignature(snapshot: DeckSurfaceSnapshot(
+            sessions: [], attentionQueue: [], waitingInputCount: 0, unseenErrorCount: 0,
+            workingCount: 3, unseenFinishedCount: 2, menuBarStyle: .lightBar, lighting: .standard
+        ))
+        XCTAssertEqual(StatusBarIconSurface.tone(for: defaultSig), .finished)
+        XCTAssertEqual(StatusBarIconSurface.badgeTitle(for: defaultSig), " 2")
+        XCTAssertEqual(defaultSig.lightBar?.rule, AmbientLightingConfig.standard.rule(for: .finished))
+
+        // After the finished sessions are read, the light and count fall back to working (blue).
+        let afterReadSig = MenuBarStatusSignature(snapshot: DeckSurfaceSnapshot(
+            sessions: [], attentionQueue: [], waitingInputCount: 0, unseenErrorCount: 0,
+            workingCount: 3, unseenFinishedCount: 0, menuBarStyle: .lightBar, lighting: .standard
+        ))
+        XCTAssertEqual(StatusBarIconSurface.tone(for: afterReadSig), .running)
+        XCTAssertEqual(StatusBarIconSurface.badgeTitle(for: afterReadSig), " 3")
+        XCTAssertEqual(afterReadSig.lightBar?.rule, AmbientLightingConfig.standard.rule(for: .working))
+
+        // Customizing lighting.priorityOrder controls both the badge count and light strip in sync.
         var config = AmbientLightingConfig.standard
         config.priorityOrder = [.finished, .working, .waitingInput, .error, .idle]
         config.brightness = 0.65
@@ -29,20 +49,20 @@ final class MenuBarLightTests: XCTestCase {
         working.style = .flowRight
         config.setRule(working, for: .working)
 
-        func check(_ errors: Int, _ pending: Int, _ running: Int, key: AmbientStateKey, badge: String) {
+        func check(_ errors: Int, _ pending: Int, _ running: Int, _ finished: Int, key: AmbientStateKey, badge: String) {
             let signature = MenuBarStatusSignature(snapshot: DeckSurfaceSnapshot(
                 sessions: [], attentionQueue: [], waitingInputCount: pending, unseenErrorCount: errors,
-                workingCount: running, unseenFinishedCount: 4, menuBarStyle: .lightBar, lighting: config
+                workingCount: running, unseenFinishedCount: finished, menuBarStyle: .lightBar, lighting: config
             ))
             XCTAssertEqual(StatusBarIconSurface.badgeTitle(for: signature), badge)
             XCTAssertEqual(signature.lightBar?.rule, config.rule(for: key))
             XCTAssertEqual(signature.lightBar?.brightness, 0.65)
             XCTAssertFalse(signature.ambientActive)
         }
-        check(1, 2, 3, key: .error, badge: " 1")
-        check(0, 2, 3, key: .waitingInput, badge: " 2")
-        check(0, 0, 3, key: .working, badge: " 3")
-        check(0, 0, 0, key: .finished, badge: " 4")
+        check(1, 2, 3, 4, key: .finished, badge: " 4")
+        check(1, 2, 3, 0, key: .working, badge: " 3")
+        check(1, 2, 0, 0, key: .waitingInput, badge: " 2")
+        check(1, 0, 0, 0, key: .error, badge: " 1")
     }
 
     func testQuietStatesAndDisabledLightsDoNotCreateABackdrop() {

@@ -220,7 +220,7 @@ public struct DeckSurfaceSnapshot: Equatable, Sendable {
     }
 
     /// Distills the single global highest-priority macro state across all active non-stale sessions
-    /// according to `lighting.priorityOrder` (default: unseen `error` > `waiting_input` > `working` > unseen `finished` > `idle`).
+    /// according to `lighting.priorityOrder` (default: unseen `error` > `waiting_input` > unseen `finished` > `working` > `idle`).
     public static func resolveMacroState(
         sessions: [DeckSession],
         lighting: AmbientLightingConfig = .standard

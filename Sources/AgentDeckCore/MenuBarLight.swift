@@ -1,8 +1,8 @@
 import AppKit
 import QuartzCore
 
-/// Keep the light and the number on the same status, even when the keyboard's
-/// priority order differs. Neither an attached keyboard nor an open window is required.
+/// Keep the menu bar light and badge count aligned with the configured lighting
+/// priority order. Neither an attached keyboard nor an open window is required.
 struct MenuBarLight: Equatable, Sendable {
     let rule: AmbientStateRule
     let brightness: Double

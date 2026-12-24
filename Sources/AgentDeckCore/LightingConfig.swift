@@ -188,7 +188,7 @@ public struct AmbientStateRule: Codable, Equatable, Sendable {
 }
 
 public struct AmbientLightingConfig: Codable, Equatable, Sendable {
-    public static let defaultPriorityOrder: [AmbientStateKey] = [.error, .waitingInput, .working, .finished, .idle]
+    public static let defaultPriorityOrder: [AmbientStateKey] = [.error, .waitingInput, .finished, .working, .idle]
     public static let defaultKeyMatrixBackgroundColor = "0E1117"
 
     public var brightness: Double = 1.0

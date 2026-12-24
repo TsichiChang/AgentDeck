@@ -96,7 +96,7 @@ final class Ticket4SeamsTests: XCTestCase {
         XCTAssertEqual(
             postIngest.macroState,
             .error,
-            "Default macro state priority distills unseen error > waiting_input > working > finished > idle"
+            "Default macro state priority distills unseen error > waiting_input > unseen finished > working > idle"
         )
 
         // 3. Acknowledging unseen error immediately broadcasts updated macroState (.waitingInput)
@@ -104,7 +104,14 @@ final class Ticket4SeamsTests: XCTestCase {
         XCTAssertEqual(surface.lastSnapshot?.macroState, .waitingInput)
         XCTAssertEqual(surface.lastSnapshot?.attentionQueue.map(\.id), ["pi:1001:wait1", "agy:fin1"])
 
-        // 4. Customizing lighting priorityOrder (promoting .working above .waitingInput) broadcasts immediately
+        // 3b. With waiting_input absent, unseen finished takes precedence over working by default,
+        // and acknowledging finished falls back to working.
+        let finishedOverWorking = DeckSurfaceSnapshot.resolveMacroState(
+            sessions: postIngest.sessions.filter { $0.id == "claude:w1" || $0.id == "agy:fin1" }
+        )
+        XCTAssertEqual(finishedOverWorking, .finished)
+
+        // 4. Customizing lighting priorityOrder (promoting .working above .waitingInput and .finished) broadcasts immediately
         var customLighting = store.preferences.lighting
         customLighting.movePriority(.working, by: -2)
         XCTAssertTrue(store.edit(.updateLighting(customLighting)))
@@ -282,8 +289,8 @@ final class Ticket4SeamsTests: XCTestCase {
         XCTAssertTrue(store.edit(.updateLighting(config)))
         XCTAssertEqual(store.ambientLive.snapshot.rgb.map { Array($0.prefix(3)) }, [0x00, 0xAA, 0xFF])
 
-        // 2. When waiting_input resolves, working (2 sessions) wins over unseen finished (2 sessions):
-        //    Spatial ping-pong varies brightness across the 201 LEDs while keeping 100% single-hue #0088FF (r == 0).
+        // 2. When waiting_input resolves, unseen finished (2 sessions) wins over working (2 sessions) by default:
+        //    Configurable `finished` rule (#00CC66) projects uniformly across all 201 LEDs.
         clock.advance(by: .milliseconds(350))
         store.ingestSnapshot(MonitorSnapshot(
             capturedAt: "2026-12-21T08:00:10.000Z",
@@ -295,6 +302,19 @@ final class Ticket4SeamsTests: XCTestCase {
             ]
         ))
         await adapter.syncAndSendNow()
+        let finishedAmbientColors = try Self.extractLatestAmbientColors(from: conn.snapshotWrites())
+        XCTAssertEqual(finishedAmbientColors.count, 201)
+        XCTAssertTrue(
+            finishedAmbientColors.allSatisfy { $0 == Made90Color(r: 0x00, g: 0xCC, b: 0x66) },
+            "Configurable finished rule must drive all 201 LEDs when unseen finished outranks working"
+        )
+
+        // 3. Acknowledging unseen finished immediately yields back to working (2 sessions):
+        //    Spatial ping-pong varies brightness across the 201 LEDs while keeping 100% single-hue #0088FF (r == 0).
+        store.acknowledgeSession("agy:fin1")
+        store.acknowledgeSession("claude:fin2")
+        clock.advance(by: .milliseconds(250))
+        await adapter.syncAndSendNow()
         let workingAmbientColors = try Self.extractLatestAmbientColors(from: conn.snapshotWrites())
         XCTAssertEqual(workingAmbientColors.count, 201)
         XCTAssertTrue(workingAmbientColors.allSatisfy { $0.r == 0 && $0.b > $0.g })
@@ -302,8 +322,7 @@ final class Ticket4SeamsTests: XCTestCase {
         let minBlue = workingAmbientColors.map(\.b).min() ?? 255
         XCTAssertGreaterThan(maxBlue, minBlue, "Ping-pong spatial waveform must modulate across the 201-LED lightbox")
 
-        // 3. When working finishes, the configurable `finished` rule (#00CC66) projects uniformly across all 201 LEDs.
-        clock.advance(by: .milliseconds(250))
+        // 4. When remaining sessions settle to idle, macro state releases native lighting (.releaseNative -> 0x85(0)).
         store.ingestSnapshot(MonitorSnapshot(
             capturedAt: "2026-12-21T08:00:20.000Z",
             sessions: [
@@ -311,16 +330,6 @@ final class Ticket4SeamsTests: XCTestCase {
                 Self.aggregate(id: "codex:idle1", harness: .codex, state: .idle, reason: "initialized", cwd: "/tmp/f", title: "Idle 1")
             ]
         ))
-        await adapter.syncAndSendNow()
-        let finishedAmbientColors = try Self.extractLatestAmbientColors(from: conn.snapshotWrites())
-        XCTAssertEqual(finishedAmbientColors.count, 201)
-        XCTAssertTrue(
-            finishedAmbientColors.allSatisfy { $0 == Made90Color(r: 0x00, g: 0xCC, b: 0x66) },
-            "Configurable finished rule must drive all 201 LEDs when unseen finished is highest priority"
-        )
-
-        // 4. Acknowledging the finished session drops macro state to idle (.releaseNative -> 0x85(0)).
-        store.acknowledgeSession("agy:fin1")
         clock.advance(by: .milliseconds(100))
         await adapter.syncAndSendNow()
         XCTAssertFalse(adapter.snapshot().active)

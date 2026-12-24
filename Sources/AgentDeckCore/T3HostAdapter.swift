@@ -793,7 +793,10 @@ public final class T3HostAdapter: @unchecked Sendable {
             THEN json_extract(COALESCE(rt.payload_json, t.payload_json), '$.lastVisitedAt')
           END AS last_visited_at,
           \(hasRuns ? "r.thread_id, r.completed_at" : "NULL, NULL"),
-          owners.fork_source, origin.title
+          owners.fork_source, origin.title,
+          CASE WHEN json_valid(COALESCE(rt.payload_json, t.payload_json))
+            THEN json_extract(COALESCE(rt.payload_json, t.payload_json), '$.opens.openedAt')
+          END AS opened_at_ms
         FROM orchestration_v2_projection_provider_threads pt
         JOIN orchestration_v2_projection_threads t ON t.thread_id = pt.thread_id
         \(runJoin)
@@ -823,14 +826,28 @@ public final class T3HostAdapter: @unchecked Sendable {
             return String(cString: ptr).nonEmptyTrimmed
         }
 
+        func columnEpochMillisecondsDate(_ index: Int32) -> Date? {
+            let type = sqlite3_column_type(stmt, index)
+            guard type == SQLITE_INTEGER || type == SQLITE_FLOAT else { return nil }
+            let ms = sqlite3_column_double(stmt, index)
+            guard ms.isFinite, ms > 0 else { return nil }
+            return Date(timeIntervalSince1970: ms / 1000.0)
+        }
+
         func resultVisit() -> Date? {
-            guard let visit = DeckSession.parseISO8601(columnText(10)) else { return nil }
+            guard let visited = DeckSession.parseISO8601(columnText(10)) else { return nil }
+            // T3 clamps `$.lastVisitedAt` to the thread's latest T3 activity timestamp, while
+            // recording the wall-clock click timestamp in `$.opens.openedAt` (epoch ms).
+            // Require `lastVisitedAt` to exist (subagent rows inherit `opens.openedAt` without a visit),
+            // then take `max(lastVisitedAt, openedAt)` so selecting a finished thread in T3 still
+            // clears unread state when Codex's `stateSince` lands slightly after T3's `updatedAt`.
+            let effectiveVisit = columnEpochMillisecondsDate(15).map { max(visited, $0) } ?? visited
             // Codex can round a completion down to whole seconds. If T3 knows the run,
             // a visit must also cover its precise completion, never an in-flight reply.
             if sqlite3_column_type(stmt, 11) != SQLITE_NULL {
-                guard let completed = DeckSession.parseISO8601(columnText(12)), visit >= completed else { return nil }
+                guard let completed = DeckSession.parseISO8601(columnText(12)), effectiveVisit >= completed else { return nil }
             }
-            return visit
+            return effectiveVisit
         }
 
         var loaded: [T3IdentityMatch] = []

@@ -77,7 +77,7 @@ struct SettingsProfilesPane: View {
                             let isCurrentMatch = profile.matches(store.preferences)
                             HStack(spacing: 10) {
                                 HStack(spacing: 4) {
-                                    ForEach([AmbientStateKey.error, .waitingInput, .working, .finished, .idle], id: \.self) { k in
+                                    ForEach([AmbientStateKey.error, .waitingInput, .finished, .working, .idle], id: \.self) { k in
                                         StatusLEDOrb(hex: cfg.rule(for: k).color, size: 6.5, active: true, pulse: false)
                                             .frame(width: 9, height: 9)
                                     }

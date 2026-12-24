@@ -400,4 +400,159 @@ final class SessionReadStateTests: XCTestCase {
         XCTAssertEqual(engine.errorCount, 0)
         XCTAssertTrue(engine.attentionQueue.isEmpty)
     }
+
+    func testT3OpenedAtClearsFinishedWhenLastVisitedAtClampsBehindCodexStateSince() async throws {
+        let root = try fixture()
+        let path = root.appendingPathComponent("statev2.sqlite").path
+        try Ticket5SeamsTests.createT3StateV2Fixture(at: path)
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, "PRAGMA journal_mode=WAL", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(db, """
+            CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, ordinal INTEGER, completed_at TEXT);
+            INSERT INTO orchestration_v2_projection_runs VALUES
+                ('t3-codex-persisted', 1, '2026-12-21T07:00:00.500Z');
+            """, nil, nil, nil), SQLITE_OK)
+
+        let t3Host = T3HostAdapter(
+            userdataDirectoryPath: root.path,
+            applicationDirectories: [],
+            cliSearchPaths: [],
+            system: NoopT3SystemBackend()
+        )
+        let store = DeckStore(
+            t3Host: t3Host,
+            persistence: PreferenceStore(url: root.appendingPathComponent("preferences.json")),
+            defaultProject: nil,
+            hostResolver: HostResolver(t3Host: t3Host)
+        )
+        store.startMonitoring()
+        defer { store.stopMonitoring() }
+
+        // Codex rollout/hook stamped completion 300ms after T3's run completed_at.
+        var codexFinished = session("codex:native-codex-ended-active", .codex, state: .finished)
+        codexFinished.instances[0].stateSince = "2026-12-21T07:00:00.800Z"
+        let working = session("agy:native-agy-child", .agy, state: .working)
+        let snapshot = MonitorSnapshot(capturedAt: "2026-12-21T07:00:01.000Z", sessions: [codexFinished, working])
+
+        // 1. Subagent-style copied opens.openedAt without lastVisitedAt must NOT falsely acknowledge.
+        let futureClickMs = Int64(try XCTUnwrap(DeckSession.parseISO8601("2026-12-21T07:00:05.000Z")).timeIntervalSince1970 * 1000)
+        XCTAssertEqual(sqlite3_exec(db, """
+            UPDATE orchestration_v2_projection_threads
+            SET payload_json = '{"opens":{"openedAt":\(futureClickMs)}}'
+            WHERE thread_id = 't3-codex-persisted'
+            """, nil, nil, nil), SQLITE_OK)
+        store.ingestSnapshot(snapshot)
+        XCTAssertEqual(store.finishedCount, 1)
+        XCTAssertEqual(store.surfaceSnapshot.macroState, .finished, "Default priority alerts finished (green) over working (blue)")
+        XCTAssertEqual(StatusBarIconSurface.tone(for: MenuBarStatusSignature(snapshot: store.surfaceSnapshot)), .finished)
+
+        // 2. An in-flight click BEFORE run.completed_at must NOT acknowledge even with both fields set.
+        let beforeCompleteMs = Int64(try XCTUnwrap(DeckSession.parseISO8601("2026-12-21T07:00:00.200Z")).timeIntervalSince1970 * 1000)
+        XCTAssertEqual(sqlite3_exec(db, """
+            UPDATE orchestration_v2_projection_threads
+            SET payload_json = '{"lastVisitedAt":"2026-12-21T07:00:00.200Z","opens":{"openedAt":\(beforeCompleteMs)}}'
+            WHERE thread_id = 't3-codex-persisted'
+            """, nil, nil, nil), SQLITE_OK)
+        store.ingestSnapshot(snapshot)
+        XCTAssertEqual(store.finishedCount, 1)
+
+        // 3. User clicks the thread in T3 at 07:00:05Z: T3 clamps lastVisitedAt to 07:00:00.500Z (< stateSince 07:00:00.800Z)
+        // while writing the real click time into opens.openedAt. AgentDeck clears finished and falls back to working (blue).
+        XCTAssertEqual(sqlite3_exec(db, """
+            UPDATE orchestration_v2_projection_threads
+            SET payload_json = '{"lastVisitedAt":"2026-12-21T07:00:00.500Z","opens":{"openedAt":\(futureClickMs)}}'
+            WHERE thread_id = 't3-codex-persisted'
+            """, nil, nil, nil), SQLITE_OK)
+        await Ticket3SeamsTests.waitUntil(timeout: .seconds(3)) { store.finishedCount == 0 }
+        XCTAssertTrue(store.attentionQueue.isEmpty)
+        XCTAssertEqual(store.surfaceSnapshot.macroState, .working)
+        XCTAssertEqual(StatusBarIconSurface.tone(for: MenuBarStatusSignature(snapshot: store.surfaceSnapshot)), .running)
+    }
+
+    func testT3FallbackClassifiedFinishedSessionStartsVisitMonitoringAndClearsWhenSQLiteCatchesUp() async throws {
+        let root = try fixture()
+        let path = root.appendingPathComponent("statev2.sqlite").path
+        try Ticket5SeamsTests.createT3StateV2Fixture(at: path)
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, "PRAGMA journal_mode=WAL", nil, nil, nil), SQLITE_OK)
+
+        struct FakeT3ProcessInspector: ProcessInspecting {
+            func inspectProcess(pid: Int) -> ProcessEnvironmentSnapshot? {
+                if pid == 9001 {
+                    return ProcessEnvironmentSnapshot(
+                        pid: 9001,
+                        ppid: 9000,
+                        routingEnv: [:],
+                        bundleIdentifier: nil,
+                        localizedAppName: "codex"
+                    )
+                }
+                if pid == 9000 {
+                    return ProcessEnvironmentSnapshot(
+                        pid: 9000,
+                        ppid: 1,
+                        routingEnv: [:],
+                        bundleIdentifier: "com.t3tools.t3code.beta",
+                        localizedAppName: "T3 Code (Beta)"
+                    )
+                }
+                return nil
+            }
+        }
+
+        let t3Host = T3HostAdapter(
+            userdataDirectoryPath: root.path,
+            applicationDirectories: [],
+            cliSearchPaths: [],
+            system: NoopT3SystemBackend()
+        )
+        let resolver = HostResolver(
+            t3Host: t3Host,
+            processInspector: FakeT3ProcessInspector()
+        )
+        let store = DeckStore(
+            t3Host: t3Host,
+            persistence: PreferenceStore(url: root.appendingPathComponent("preferences.json")),
+            defaultProject: nil,
+            hostResolver: resolver
+        )
+        store.startMonitoring()
+        defer { store.stopMonitoring() }
+
+        // Initial snapshot arrives before provider_threads contains `native-codex-late`, so HostResolver
+        // classifies it via T3 process ancestry (`host = .t3(threadId: nil)`, `hasPersistentHostEntry = false`).
+        var late = session("codex:native-codex-late", .codex, state: .finished)
+        late.instances[0].process = MonitorProcessFingerprint(pid: 9001, startedAt: finishedAt, shared: true)
+        store.ingestSnapshot(MonitorSnapshot(capturedAt: finishedAt, sessions: [late]))
+        XCTAssertEqual(store.finishedCount, 1)
+        let initial = try XCTUnwrap(store.sessions.first)
+        XCTAssertEqual(initial.host.kind, .t3)
+        XCTAssertNil(initial.host.t3ThreadId)
+        XCTAssertFalse(initial.hasPersistentHostEntry)
+
+        // Subsequently T3 flushes both the thread mapping and the user's visit into statev2.sqlite.
+        // Without any new agent-monitor snapshot, hostVisitTask must detect the WAL change and clear unread.
+        let sql = """
+        INSERT INTO orchestration_v2_projection_threads (
+            thread_id, project_id, title, default_provider, created_at, updated_at, archived_at, deleted_at, payload_json
+        ) VALUES (
+            't3-late-codex', 'proj-1', 'Late Codex', 'codex', '2026-12-21T06:59:00.000Z', '2026-12-21T07:00:05.000Z', NULL, NULL,
+            '{"lastVisitedAt":"2026-12-21T07:00:05.000Z"}'
+        );
+        INSERT INTO orchestration_v2_projection_provider_threads (
+            provider_thread_id, thread_id, provider, provider_session_id, status, last_run_ordinal, updated_at, payload_json, driver
+        ) VALUES (
+            'pt-late', 't3-late-codex', 'codex', 'native-codex-late', 'idle', 1, '2026-12-21T07:00:05.000Z',
+            '{"nativeThreadRef":{"driver":"codex","nativeId":"native-codex-late"}}', 'codex'
+        );
+        """
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        await Ticket3SeamsTests.waitUntil(timeout: .seconds(3)) { store.finishedCount == 0 }
+        XCTAssertEqual(store.sessions.first?.host.t3ThreadId, "t3-late-codex")
+        XCTAssertTrue(store.sessions.first?.hasPersistentHostEntry == true)
+    }
 }
