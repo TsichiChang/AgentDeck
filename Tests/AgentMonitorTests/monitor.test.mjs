@@ -9,10 +9,9 @@ import { createInterface } from 'node:readline'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { serve } from '../../Vendor/agent-monitor/src/serve.js'
+import { HARNESSES, SCAN_HARNESSES, serve } from '../../Vendor/agent-monitor/src/host.js'
 import { sendOnce } from '../../Vendor/agent-monitor/src/transport.js'
 import { apply as observeDSH } from '../../Vendor/agent-monitor/src/adapters/dsh.js'
-import { HARNESSES, SCAN_HARNESSES } from '../../Vendor/agent-monitor/src/setup/constants.js'
 
 // This test process writes only to the private sockets created below.
 delete process.env.AGENT_MONITOR_DISABLED
@@ -296,4 +295,70 @@ test('an already closed parent cannot leave an orphaned listener', { timeout: 30
   assert.equal(stopped, true)
   assert(!existsSync(path))
   assert.equal(output.readableLength, 0)
+})
+
+test('daemon accepts --no-t3-acp and AGENTDECK_T3_ACP_SCAN=0 to disable T3 ACP scanning cleanly', { timeout: 5000 }, async t => {
+  for (const variant of [
+    { extraArgs: ['--no-t3-acp'], extraEnv: {} },
+    { extraArgs: [], extraEnv: { AGENTDECK_T3_ACP_SCAN: '0' } },
+  ]) {
+    const home = await mkdtemp('/tmp/agent-deck-t3-gate-')
+    const path = home + '/ingest.sock'
+    const child = spawn(process.execPath, [
+      'agentdeck-monitor-host.mjs', 'daemon', '--socket', path,
+      '--harnesses', 'agy', '--scan-interval-ms', '200', ...variant.extraArgs,
+    ], {
+      cwd: root,
+      env: { HOME: home, PATH: '/bin:/usr/bin', T3CODE_HOME: home + '/t3', ...variant.extraEnv },
+    })
+    const exit = once(child, 'close')
+    let stderr = ''
+    child.stderr.on('data', chunk => { stderr += chunk })
+    t.after(async () => {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+      await exit
+      await rm(home, { recursive: true, force: true })
+    })
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
+    const first = await lines.next()
+    assert(!first.done, 'Daemon exited early: ' + stderr)
+    assert.deepEqual(JSON.parse(first.value).sessions, [])
+    child.stdin.end()
+    assert.deepEqual(await exit, [0, null], stderr)
+  }
+})
+
+test('setup-rpc redacts DSH profile secrets across inspect, plan and apply', { timeout: 5000 }, async t => {
+  const home = await mkdtemp('/tmp/agent-deck-rpc-')
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const dshDir = home + '/.dsh/profiles/web'
+  const { mkdir } = await import('node:fs/promises')
+  await mkdir(dshDir, { recursive: true })
+  await writeFile(dshDir + '/cordis.patch.yml', '- id: auth\n  token: "SUPER_SECRET_TOKEN"\n', { mode: 0o600 })
+
+  const callRpc = async request => {
+    const child = spawn(process.execPath, ['agentdeck-monitor-host.mjs', 'setup-rpc'], {
+      cwd: root,
+      env: { HOME: home, PATH: '/bin:/usr/bin' },
+    })
+    let out = ''
+    let err = ''
+    child.stdout.on('data', c => { out += c })
+    child.stderr.on('data', c => { err += c })
+    child.stdin.end(JSON.stringify(request))
+    const [code] = await once(child, 'close')
+    assert.equal(code, 0, err)
+    assert.doesNotMatch(out, /SUPER_SECRET_TOKEN/)
+    return JSON.parse(out)
+  }
+
+  const base = { homeDir: home, repoDir: root, pathEnv: '', isolateEnv: true, harnesses: ['dsh'] }
+  const plan = await callRpc({ ...base, action: 'plan-setup' })
+  assert.equal(plan.hasChanges, true)
+  assert.equal(plan.files[0].content, undefined)
+  const applied = await callRpc({ ...base, action: 'apply-setup' })
+  assert.equal(applied.inspection.harnesses[0].status, 'installed')
+  const removed = await callRpc({ ...base, action: 'apply-uninstall' })
+  assert.equal(removed.inspection.harnesses[0].status, 'not_installed')
+  assert.match(await readFile(dshDir + '/cordis.patch.yml', 'utf8'), /SUPER_SECRET_TOKEN/)
 })

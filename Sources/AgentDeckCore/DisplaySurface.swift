@@ -119,6 +119,7 @@ public struct DeckSurfaceSnapshot: Equatable, Sendable {
     public let stateColors: [String: String]
     public let keyIndicators: [Made90Key: DeckKeyIndicator]
     public let keyColors: [Made90Key: Made90Color]
+    public let harnessCatalog: HarnessCatalog
 
     public init(
         sessions: [DeckSession],
@@ -135,7 +136,8 @@ public struct DeckSurfaceSnapshot: Equatable, Sendable {
         ambientHardwareActive: Bool = false,
         lighting: AmbientLightingConfig = .standard,
         colorOverrides: [String: String] = [:],
-        keyIndicators: [Made90Key: DeckKeyIndicator] = [:]
+        keyIndicators: [Made90Key: DeckKeyIndicator] = [:],
+        harnessCatalog: HarnessCatalog = .bundledDefault
     ) {
         let normalizedLighting = lighting.normalized()
         let resolvedStateColors = normalizedLighting.effectiveKeyColors(overrides: colorOverrides)
@@ -174,6 +176,7 @@ public struct DeckSurfaceSnapshot: Equatable, Sendable {
         self.stateColors = resolvedStateColors
         self.keyIndicators = keyIndicators
         self.keyColors = resolvedKeys
+        self.harnessCatalog = harnessCatalog
     }
 
     public static let empty = DeckSurfaceSnapshot(sessions: [], attentionQueue: [])
@@ -186,7 +189,7 @@ public struct DeckSurfaceSnapshot: Equatable, Sendable {
         DeckSurfaceSessionItem(
             session: session,
             harness: session.harness,
-            harnessLabel: session.harness.shortLabel,
+            harnessLabel: harnessCatalog.shortLabel(for: session.harness),
             workspaceName: session.project.name,
             workspacePath: session.workspacePath ?? session.project.path,
             state: session.state,
@@ -234,14 +237,11 @@ public protocol DisplaySurface: AnyObject {
 }
 
 extension DeckSession {
-    // T3 owns thread relationships. For monitor-only sessions, a child's
-    // inherited history must never turn its containing session into a fork.
+    // When a Host authoritatively owns thread lineage, defer to it. For monitor-only sessions,
+    // a child's inherited history must never turn its containing session into a fork.
     var branchLabel: String? {
-        if case .t3(let identity) = host, let thread = identity.threadId {
-            let child = identity.sourceThreadId.map { $0 != thread } ?? false
-            guard let source = identity.forkedFromThreadId else { return child ? "子代理" : nil }
-            let name = identity.forkedFromTitle ?? String(source.suffix(8))
-            return (child ? "分支子代理" : "分支") + " · 来自 " + name
+        if let hostLineage = host.lineageMetadata {
+            return hostLineage.branchLabel
         }
         guard let root = instances.first(where: { $0.instanceId == (rootInstanceId ?? id) }) else { return nil }
         if let source = root.forkedFrom?.nonEmptyTrimmed {
@@ -300,56 +300,58 @@ public struct DeckSurfaceSessionItem: Equatable, Identifiable, Sendable {
 }
 
 /// Built-in graphical Display Surface backing the Main Dashboard's unbounded concurrent active Session stage.
+/// Purely read-only snapshot view model: all filtering, selection, Attention Queue ordering, and counts
+/// are computed authoritatively by `SessionStateEngine` and pushed one-way from `DeckStore`.
 @MainActor
 public final class DashboardSurfaceModel: ObservableObject, DisplaySurface {
     public let surfaceID: String = "main-dashboard"
     @Published public private(set) var snapshot: DeckSurfaceSnapshot = .empty
-    @Published public var selectedProjectID: UUID? = nil
-    var onHarnessFilterChange: ((DeckHarness?) -> Void)?
-    @Published public var selectedHarness: DeckHarness? {
-        didSet {
-            if oldValue != selectedHarness { onHarnessFilterChange?(selectedHarness) }
-        }
-    }
-    @Published public var selectedHostKind: DeckHostKind? = nil
+    @Published public private(set) var board: SessionBoardState = .empty
+    private var hasBoardProjection = false
 
     public init() {}
 
     public func render(snapshot: DeckSurfaceSnapshot) {
+        guard self.snapshot != snapshot else { return }
         self.snapshot = snapshot
-        if let selectedHarness, !snapshot.sessions.contains(where: { $0.harness == selectedHarness }) {
-            self.selectedHarness = nil
+        if !hasBoardProjection {
+            self.board = SessionStateEngine.boardState(from: snapshot)
         }
     }
 
-    public var activeHarnesses: [DeckHarness] {
-        let present = Set(snapshot.sessions.map(\.harness))
-        return present.sorted { $0.rawValue < $1.rawValue }
+    public func render(board: SessionBoardState, snapshot: DeckSurfaceSnapshot? = nil) {
+        hasBoardProjection = true
+        if self.board != board {
+            self.board = board
+        }
+        if let snapshot, self.snapshot != snapshot {
+            self.snapshot = snapshot
+        }
     }
 
-    public var activeHostKinds: [DeckHostKind] {
-        let present = Set(snapshot.sessions.map { $0.host.kind })
-        return DeckHostKind.allCases.filter { present.contains($0) }
-    }
+    public var visibleSessions: [DeckSession] { board.visibleSessions }
+    public var visibleAttentionQueue: [DeckSession] { board.visibleAttentionQueue }
+    public var selectedSessionID: String? { board.selectedSessionID }
+    public var projectFilter: UUID? { board.projectFilter }
+    public var hostFilter: DeckHostKind? { board.hostFilter }
+    public var harnessFilter: DeckHarness? { board.harnessFilter }
+    public var activeHarnesses: [DeckHarness] { board.activeHarnesses }
+    public var activeHostKinds: [DeckHostKind] { board.activeHostKinds }
+    public var workspaceCounts: [UUID: Int] { board.workspaceCounts }
+    public var hostCounts: [DeckHostKind: Int] { board.hostCounts }
+    public var harnessCounts: [DeckHarness: Int] { board.harnessCounts }
+    public var pendingCount: Int { board.pendingCount }
+    public var runningCount: Int { board.runningCount }
+    public var finishedCount: Int { board.finishedCount }
+    public var errorCount: Int { board.errorCount }
 
     public var items: [DeckSurfaceSessionItem] {
-        snapshot.projectedItems.filter(matchesFilter)
+        let ranks = snapshot.attentionRankMap
+        return board.visibleSessions.map { snapshot.projectItem(for: $0, attentionRanks: ranks) }
     }
 
     public var attentionItems: [DeckSurfaceSessionItem] {
-        snapshot.projectedAttentionItems.filter(matchesFilter)
-    }
-
-    private func matchesFilter(_ item: DeckSurfaceSessionItem) -> Bool {
-        if let selectedProjectID, item.session.project.id != selectedProjectID {
-            return false
-        }
-        if let selectedHarness, item.harness != selectedHarness {
-            return false
-        }
-        if let selectedHostKind, item.session.host.kind != selectedHostKind {
-            return false
-        }
-        return true
+        let ranks = snapshot.attentionRankMap
+        return board.visibleAttentionQueue.map { snapshot.projectItem(for: $0, attentionRanks: ranks) }
     }
 }

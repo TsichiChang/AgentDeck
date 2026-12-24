@@ -5,6 +5,9 @@ import SwiftUI
 @preconcurrency import UserNotifications
 
 @MainActor final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private let monitorRuntime = AgentMonitorRuntime()
+    private var monitorService: SupervisedAgentMonitorService!
+    private var lastT3AcpScanEnabled = true
     private var store: DeckStore!
     private var window: NSWindow!
     private var menuBar: MenuBarController!
@@ -24,16 +27,19 @@ import SwiftUI
         NSApp.setActivationPolicy(.accessory)
         setupMainMenu()
         let defaultProject = defaultProjectPath()
+        monitorService = monitorRuntime.makeMonitorService()
+        let t3Host = T3HostAdapter.live()
         store = DeckStore(
-            monitor: SupervisedAgentMonitorService(),
-            client: T3HostActionService.discover(),
+            monitor: monitorService,
+            t3Host: t3Host,
             persistence: .standard(),
             defaultProject: defaultProject,
-            desktop: MacT3DesktopController(),
-            hostResolver: HostResolver.live(),
+            hostResolver: HostResolver.live(t3Host: t3Host),
             hostRouter: HostRouter(),
-            t3AvailabilityDetector: LocalT3AvailabilityDetector()
+            harnessCatalog: monitorRuntime.harnessCatalog
         )
+        lastT3AcpScanEnabled = store.isT3Enabled
+        monitorService.setT3AcpScanEnabled(store.isT3Enabled)
         let hosting = NSHostingController(rootView: DeckView(
             store: store,
             ui: deckUI,
@@ -57,18 +63,16 @@ import SwiftUI
 
         hotkeyCenter = HotkeyCenter(
             store: store,
-            registrar: MacCarbonHotkeyRegistrar(),
-            symbolicProvider: MacSymbolicHotKeyProvider(),
-            symbolicModeManager: MacSymbolicHotKeyModeManager()
+            backend: MacHotkeyPlatformBackend()
         )
         quickSwitcher = QuickSwitcherPanelController(store: store)
         commandConfirmationPanel = CommandConfirmationPanelController(store: store)
 
         settingsWindow = SettingsWindowController(
             store: store,
-            deckUI: deckUI,
             permissions: permissions,
             hotkeyCenter: hotkeyCenter,
+            harnessOnboarding: HarnessOnboardingController(service: monitorRuntime.makeSetupService()),
             onOpenQuickSwitcher: { [weak self] in self?.quickSwitcher.show() },
             onOpenLighting: { [weak self] in self?.showDashboard(tab: 2) }
         )
@@ -286,6 +290,11 @@ import SwiftUI
 
     private func updatePreferences(requestPermission: Bool = true) {
         hotkeyCenter?.sync()
+        if store.isT3Enabled != lastT3AcpScanEnabled {
+            lastT3AcpScanEnabled = store.isT3Enabled
+            monitorService?.setT3AcpScanEnabled(store.isT3Enabled)
+            store.restartMonitoring()
+        }
         if store.preferences.notifications != notificationsEnabled {
             notificationsEnabled = store.preferences.notifications
             notificationAllowed = permissions.snapshot.notifications.isGranted
@@ -334,6 +343,7 @@ import SwiftUI
         menuBar?.shutdown()
         ambient.stopSynchronously()
         store.stopMonitoring(synchronously: true)
+        hotkeyCenter?.endRecording()
         hotkeyCenter?.unregisterAll()
     }
 }

@@ -89,8 +89,14 @@ final class SessionReadStateTests: XCTestCase {
             XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
         }
         let preferences = PreferenceStore(url: root.appendingPathComponent("preferences.json"))
-        let resolver = HostResolver(t3Reader: T3SQLiteIdentityReader(userdataDirectoryPath: root.path))
-        let store = DeckStore(persistence: preferences, defaultProject: nil, hostResolver: resolver)
+        let t3Host = T3HostAdapter(
+            userdataDirectoryPath: root.path,
+            applicationDirectories: [],
+            cliSearchPaths: [],
+            system: NoopT3SystemBackend()
+        )
+        let resolver = HostResolver(t3Host: t3Host)
+        let store = DeckStore(t3Host: t3Host, persistence: preferences, defaultProject: nil, hostResolver: resolver)
         store.startMonitoring()
         defer { store.stopMonitoring() }
         let agy = session("agy:native-agy-child", .agy)
@@ -181,9 +187,17 @@ final class SessionReadStateTests: XCTestCase {
             WHERE thread_id='thread:subagent:child-1';
         """
         XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        let t3Host = T3HostAdapter(
+            userdataDirectoryPath: root.path,
+            applicationDirectories: [],
+            cliSearchPaths: [],
+            system: NoopT3SystemBackend()
+        )
         let store = DeckStore(
-            persistence: PreferenceStore(url: root.appendingPathComponent("preferences.json")), defaultProject: nil,
-            hostResolver: HostResolver(t3Reader: T3SQLiteIdentityReader(userdataDirectoryPath: root.path))
+            t3Host: t3Host,
+            persistence: PreferenceStore(url: root.appendingPathComponent("preferences.json")),
+            defaultProject: nil,
+            hostResolver: HostResolver(t3Host: t3Host)
         )
         let original = session("claude:native-claude-top", .claude)
         let fork = session("codex:native-codex-ended-active", .codex)
@@ -246,7 +260,12 @@ final class SessionReadStateTests: XCTestCase {
           WHERE thread_id='t3-root-agy';
         """
         XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
-        let catalog = T3SQLiteIdentityReader(userdataDirectoryPath: root.path).snapshot()
+        let catalog = T3HostAdapter(
+            userdataDirectoryPath: root.path,
+            applicationDirectories: [],
+            cliSearchPaths: [],
+            system: NoopT3SystemBackend()
+        ).identityCatalog()
         let first = try XCTUnwrap(catalog.match(harness: .claude, nativeSessionIDs: ["native-claude-top"]))
         XCTAssertTrue(first.isActive)
         XCTAssertNotNil(first.lastVisitedAt)
@@ -276,9 +295,17 @@ final class SessionReadStateTests: XCTestCase {
         """
         XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
 
+        let t3Host = T3HostAdapter(
+            userdataDirectoryPath: root.path,
+            applicationDirectories: [],
+            cliSearchPaths: [],
+            system: NoopT3SystemBackend()
+        )
         let store = DeckStore(
-            persistence: PreferenceStore(url: root.appendingPathComponent("preferences.json")), defaultProject: nil,
-            hostResolver: HostResolver(t3Reader: T3SQLiteIdentityReader(userdataDirectoryPath: root.path))
+            t3Host: t3Host,
+            persistence: PreferenceStore(url: root.appendingPathComponent("preferences.json")),
+            defaultProject: nil,
+            hostResolver: HostResolver(t3Host: t3Host)
         )
         var notifications: [DeckState] = []
         store.didTransition = { notifications.append($0.state) }
@@ -303,5 +330,74 @@ final class SessionReadStateTests: XCTestCase {
         report(.error)
         XCTAssertEqual(store.errorCount, 1)
         XCTAssertEqual(notifications, [.waitingInput, .error])
+    }
+
+    func testDSHCompletionReadRequiresRootInstanceAndSuppressesFalseTransition() throws {
+        let dsh = try XCTUnwrap(DeckHarness(rawValue: "dsh"))
+        let readStore = InMemorySessionReadStateStore()
+        var engine = SessionStateEngine(readStateStore: readStore)
+
+        let rootWorking = session("dsh:root", dsh, state: .working)
+        let base = engine.ingest(snapshot: MonitorSnapshot(capturedAt: finishedAt, sessions: [rootWorking]))
+        XCTAssertTrue(base.transitionedSessions.isEmpty)
+
+        // Child instance completionRead == true must NOT suppress unread status or transition for root.
+        var childRead = session("dsh:root", dsh, state: .finished)
+        var childInstance = childRead.instances[0]
+        childInstance.instanceId = "dsh:subagent-1"
+        childInstance.metadata.completionRead = true
+        childRead.instances.append(childInstance)
+        let childUpdate = engine.ingest(snapshot: MonitorSnapshot(capturedAt: finishedAt, sessions: [childRead]))
+        XCTAssertEqual(childUpdate.transitionedSessions.map(\.id), ["dsh:root"])
+        XCTAssertEqual(engine.finishedCount, 1)
+        XCTAssertTrue(readStore.watermarks.isEmpty)
+
+        // Root instance completionRead == true on a new working -> finished transition reconciles in single pass with ZERO notification.
+        engine.ingest(snapshot: MonitorSnapshot(capturedAt: finishedAt, sessions: [rootWorking]))
+        var rootRead = session("dsh:root", dsh, state: .finished)
+        rootRead.instances[0].turnGeneration = 2
+        rootRead.instances[0].metadata.completionRead = true
+        let rootUpdate = engine.ingest(snapshot: MonitorSnapshot(capturedAt: finishedAt, sessions: [rootRead]))
+        XCTAssertTrue(rootUpdate.transitionedSessions.isEmpty)
+        XCTAssertEqual(engine.finishedCount, 0)
+        XCTAssertEqual(readStore.watermarks["dsh:root"]?.turnGeneration, 2)
+    }
+
+    func testSessionStateEnginePrunesOldestInactiveWatermarksAndSurfacesSaveError() throws {
+        struct DiskFullError: Error {}
+
+        var initial: [String: SessionStateWatermark] = [:]
+        for idx in 0..<(SessionStateEngine.watermarkRetentionLimit + 4) {
+            let minute = String(format: "%02d", idx % 60)
+            let hour = String(format: "%02d", (idx / 60) % 24)
+            let day = String(format: "%02d", 1 + (idx / 1440))
+            initial["codex:old-\(idx)"] = SessionStateWatermark(
+                state: .finished,
+                stateSince: "2026-12-\(day)T\(hour):\(minute):00.000Z",
+                turnGeneration: 1
+            )
+        }
+        let readStore = InMemorySessionReadStateStore(initial: initial)
+        var engine = SessionStateEngine(readStateStore: readStore)
+
+        let active = session("codex:active", .codex, state: .finished)
+        engine.ingest(snapshot: MonitorSnapshot(capturedAt: finishedAt, sessions: [active]))
+        let ack = engine.acknowledge(sessionID: active.sessionId)
+        XCTAssertTrue(ack.boardChanged)
+        XCTAssertNil(ack.readStateSaveError)
+        XCTAssertEqual(readStore.watermarks.count, SessionStateEngine.watermarkRetentionLimit)
+        XCTAssertNotNil(readStore.watermarks[active.sessionId])
+        XCTAssertNil(readStore.watermarks["codex:old-0"], "Oldest inactive watermark must be pruned first")
+        XCTAssertNotNil(readStore.watermarks["codex:old-\(SessionStateEngine.watermarkRetentionLimit + 3)"])
+
+        // When persistence fails, in-memory acknowledgement still clears unread state while surfacing the error.
+        readStore.setSaveFailure(DiskFullError())
+        let another = session("claude:err", .claude, state: .error)
+        engine.ingest(snapshot: MonitorSnapshot(capturedAt: finishedAt, sessions: [active, another]))
+        let failedSave = engine.acknowledge(sessionID: another.sessionId)
+        XCTAssertTrue(failedSave.boardChanged)
+        XCTAssertNotNil(failedSave.readStateSaveError)
+        XCTAssertEqual(engine.errorCount, 0)
+        XCTAssertTrue(engine.attentionQueue.isEmpty)
     }
 }

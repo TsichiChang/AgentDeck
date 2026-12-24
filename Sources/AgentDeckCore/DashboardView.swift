@@ -72,7 +72,7 @@ struct DashboardView: View {
     // MARK: - Top Filter, Attention Queue & Sort Row
 
     private var toolbarRow: some View {
-        let count = surface.items.count
+        let count = surface.visibleSessions.count
         let total = surface.snapshot.sessions.count
         return HStack(spacing: 10) {
             Menu {
@@ -188,14 +188,17 @@ struct DashboardView: View {
                 .fixedSize()
             }
 
-            if surface.activeHarnesses.count > 1 {
+            if surface.activeHarnesses.count > 1 || surface.harnessFilter != nil {
                 HStack(spacing: 3) {
-                    harnessFilterPill(title: "全部", selected: surface.selectedHarness == nil) {
-                        surface.selectedHarness = nil
+                    harnessFilterPill(title: "全部", selected: surface.harnessFilter == nil) {
+                        store.harnessFilter = nil
                     }
                     ForEach(surface.activeHarnesses) { harness in
-                        harnessFilterPill(title: harness.shortLabel, selected: surface.selectedHarness == harness) {
-                            surface.selectedHarness = (surface.selectedHarness == harness) ? nil : harness
+                        harnessFilterPill(
+                            title: surface.snapshot.harnessCatalog.shortLabel(for: harness),
+                            selected: surface.harnessFilter == harness
+                        ) {
+                            store.harnessFilter = (surface.harnessFilter == harness) ? nil : harness
                         }
                     }
                 }
@@ -276,7 +279,7 @@ struct DashboardView: View {
             if !projectedItems.isEmpty {
                 LazyVGrid(columns: sessionColumns, spacing: 11) {
                     ForEach(projectedItems) { item in
-                        let selected = item.id == store.selectedID
+                        let selected = item.id == surface.selectedSessionID
                         let isFavorite = store.preferences.favorites.contains(item.id)
                         let anchorBadges = store.anchors(matching: item.session)
 

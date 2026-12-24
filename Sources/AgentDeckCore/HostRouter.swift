@@ -1,5 +1,4 @@
 import AppKit
-import Darwin
 import Foundation
 
 public struct HostCommandResult: Equatable, Sendable {
@@ -141,31 +140,13 @@ public struct HostRouter: HostRouting, Sendable {
             return await jumpToKitty(windowId: windowId, listenOn: listenOn)
 
         case .vscode(let workspacePath):
-            return await jumpToEditor(
-                kind: .vscode,
-                cliName: "code",
-                candidates: Self.vscodeCandidates,
-                reuseFlag: "-r",
-                workspacePath: workspacePath ?? session.workspacePath
-            )
+            return await jumpToEditor(kind: .vscode, workspacePath: workspacePath ?? session.workspacePath)
 
         case .cursor(let workspacePath):
-            return await jumpToEditor(
-                kind: .cursor,
-                cliName: "cursor",
-                candidates: Self.cursorCandidates(),
-                reuseFlag: "-r",
-                workspacePath: workspacePath ?? session.workspacePath
-            )
+            return await jumpToEditor(kind: .cursor, workspacePath: workspacePath ?? session.workspacePath)
 
         case .zed(let workspacePath):
-            return await jumpToEditor(
-                kind: .zed,
-                cliName: "zed",
-                candidates: Self.zedCandidates,
-                reuseFlag: nil,
-                workspacePath: workspacePath ?? session.workspacePath
-            )
+            return await jumpToEditor(kind: .zed, workspacePath: workspacePath ?? session.workspacePath)
 
         case .statusOnly(_, _, _):
             return .statusOnly(
@@ -207,7 +188,7 @@ public struct HostRouter: HostRouting, Sendable {
             guard t3Enabled else {
                 return .failed(host: .t3, message: "T3 集成未启用。")
             }
-            guard let exe = backend.resolveExecutable(named: "t3", candidates: Self.t3Candidates()) else {
+            guard let exe = resolveCLI(for: .t3) else {
                 return .failed(host: .t3, message: "未找到 t3 CLI，无法打开工作区。")
             }
             do {
@@ -221,14 +202,17 @@ public struct HostRouter: HostRouting, Sendable {
                     let detail = res.stderr.nonEmptyTrimmed ?? "退出码 \(res.exitCode)"
                     return .failed(host: .t3, message: "t3 app 打开工作区失败：\(detail)")
                 }
-                _ = await backend.activateApplication(bundleIdentifier: "com.t3tools.t3code")
+                if let bundleId = DeckHostKind.t3.bundleIdentifier {
+                    _ = await backend.activateApplication(bundleIdentifier: bundleId)
+                }
                 return .jumped(host: .t3, detail: "t3 app \(normalized)")
             } catch {
                 return .failed(host: .t3, message: "t3 app 执行失败：\(error.localizedDescription)")
             }
 
         case .codexDesktop:
-            if let exe = backend.resolveExecutable(named: "codex", candidates: Self.codexCandidates()) {
+            let codexBundleId = DeckHostKind.codexDesktop.bundleIdentifier
+            if let exe = resolveCLI(for: .codexDesktop) {
                 do {
                     let res = try await backend.runCLI(
                         executable: exe,
@@ -237,7 +221,9 @@ public struct HostRouter: HostRouting, Sendable {
                         timeout: 8
                     )
                     if res.exitCode == 0 {
-                        _ = await backend.activateApplication(bundleIdentifier: "com.openai.codex")
+                        if let codexBundleId {
+                            _ = await backend.activateApplication(bundleIdentifier: codexBundleId)
+                        }
                         return .jumped(host: .codexDesktop, detail: "codex app \(normalized)")
                     }
                 } catch {
@@ -250,37 +236,13 @@ public struct HostRouter: HostRouting, Sendable {
             components.path = "/new"
             components.queryItems = [URLQueryItem(name: "path", value: normalized)]
             if let url = components.url,
-               await backend.openURL(url, applicationBundleIdentifier: "com.openai.codex") {
+               await backend.openURL(url, applicationBundleIdentifier: codexBundleId) {
                 return .jumped(host: .codexDesktop, detail: url.absoluteString)
             }
             return .failed(host: .codexDesktop, message: "未能打开 Codex Desktop 工作区。")
 
-        case .vscode:
-            return await jumpToEditor(
-                kind: .vscode,
-                cliName: "code",
-                candidates: Self.vscodeCandidates,
-                reuseFlag: "-r",
-                workspacePath: normalized
-            )
-
-        case .cursor:
-            return await jumpToEditor(
-                kind: .cursor,
-                cliName: "cursor",
-                candidates: Self.cursorCandidates(),
-                reuseFlag: "-r",
-                workspacePath: normalized
-            )
-
-        case .zed:
-            return await jumpToEditor(
-                kind: .zed,
-                cliName: "zed",
-                candidates: Self.zedCandidates,
-                reuseFlag: nil,
-                workspacePath: normalized
-            )
+        case .vscode, .cursor, .zed:
+            return await jumpToEditor(kind: preferredHost, workspacePath: normalized)
 
         case .terminalApp, .iterm2, .ghostty, .unknownTerminal, .observer:
             return .statusOnly(hostName: preferredHost.displayName, message: DeckHost.statusOnlyHint)
@@ -292,6 +254,11 @@ public struct HostRouter: HostRouting, Sendable {
 
     // MARK: - Specific Host Handlers
 
+    private func resolveCLI(for kind: DeckHostKind) -> String? {
+        guard let cli = kind.descriptor.cli else { return nil }
+        return backend.resolveExecutable(named: cli.binaryName, candidates: cli.candidatePaths())
+    }
+
     @MainActor
     private func jumpToT3(
         identity: T3ThreadIdentity,
@@ -301,16 +268,17 @@ public struct HostRouter: HostRouting, Sendable {
         guard t3Enabled else {
             return .failed(host: .t3, message: "T3 集成已关闭。")
         }
+        let t3BundleId = DeckHostKind.t3.bundleIdentifier
         if let deepLink = identity.deepLink,
            let url = URL(string: deepLink),
-           await backend.openURL(url, applicationBundleIdentifier: T3Paths.bundleIdentifier) {
+           await backend.openURL(url, applicationBundleIdentifier: t3BundleId) {
             return .jumped(host: .t3, detail: deepLink)
         }
         if let workspace = identity.preferredWorkspacePath ?? fallbackWorkspace?.nonEmptyTrimmed {
             return await openNewSessionInHost(workspacePath: workspace, preferredHost: .t3, t3Enabled: true)
         }
-        if await backend.activateApplication(bundleIdentifier: T3Paths.bundleIdentifier) {
-            return .jumped(host: .t3, detail: "activate \(T3Paths.bundleIdentifier)")
+        if let t3BundleId, await backend.activateApplication(bundleIdentifier: t3BundleId) {
+            return .jumped(host: .t3, detail: "activate \(t3BundleId)")
         }
         return .failed(host: .t3, message: "未能打开 T3 Code，请确认应用正在运行。")
     }
@@ -323,7 +291,7 @@ public struct HostRouter: HostRouting, Sendable {
         if let id = nativeSessionId.nonEmptyTrimmed,
            let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
            let url = URL(string: "codex://threads/\(encoded)"),
-           await backend.openURL(url, applicationBundleIdentifier: "com.openai.codex") {
+           await backend.openURL(url, applicationBundleIdentifier: DeckHostKind.codexDesktop.bundleIdentifier) {
             return .jumped(host: .codexDesktop, detail: url.absoluteString)
         }
         if let workspace = fallbackWorkspace?.nonEmptyTrimmed {
@@ -338,7 +306,7 @@ public struct HostRouter: HostRouting, Sendable {
         socketPath: String?,
         outerAppBundleId: String?
     ) async -> HostJumpOutcome {
-        guard let exe = backend.resolveExecutable(named: "tmux", candidates: Self.tmuxCandidates) else {
+        guard let exe = resolveCLI(for: .tmux) else {
             return .failed(host: .tmux, message: "未找到 tmux CLI。")
         }
         let prefix: [String] = {
@@ -433,7 +401,7 @@ public struct HostRouter: HostRouting, Sendable {
         paneId: String?,
         socketPath: String?
     ) async -> HostJumpOutcome {
-        guard let exe = backend.resolveExecutable(named: "cmux", candidates: Self.cmuxCandidates) else {
+        guard let exe = resolveCLI(for: .cmux) else {
             return .failed(host: .cmux, message: "未找到 cmux CLI。")
         }
         var env: [String: String] = [:]
@@ -459,7 +427,9 @@ public struct HostRouter: HostRouting, Sendable {
                     timeout: 5
                 )
             }
-            _ = await backend.activateApplication(bundleIdentifier: "com.cmuxterm.app")
+            if let bundleId = DeckHostKind.cmux.bundleIdentifier {
+                _ = await backend.activateApplication(bundleIdentifier: bundleId)
+            }
             return .jumped(host: .cmux, detail: "cmux select-workspace --workspace \(workspaceId)")
         } catch {
             return .failed(host: .cmux, message: "cmux 跳转失败：\(error.localizedDescription)")
@@ -471,7 +441,7 @@ public struct HostRouter: HostRouting, Sendable {
         paneId: String,
         unixSocket: String?
     ) async -> HostJumpOutcome {
-        guard let exe = backend.resolveExecutable(named: "wezterm", candidates: Self.weztermCandidates) else {
+        guard let exe = resolveCLI(for: .wezterm) else {
             return .failed(host: .wezterm, message: "未找到 wezterm CLI。")
         }
         var env: [String: String] = [:]
@@ -485,7 +455,9 @@ public struct HostRouter: HostRouting, Sendable {
                 environmentOverrides: env,
                 timeout: 5
             )
-            _ = await backend.activateApplication(bundleIdentifier: "com.github.wez.wezterm")
+            if let bundleId = DeckHostKind.wezterm.bundleIdentifier {
+                _ = await backend.activateApplication(bundleIdentifier: bundleId)
+            }
             guard res.exitCode == 0 else {
                 let err = res.stderr.nonEmptyTrimmed ?? "退出码 \(res.exitCode)"
                 return .failed(host: .wezterm, message: "WezTerm 切换窗格失败：\(err)")
@@ -501,7 +473,7 @@ public struct HostRouter: HostRouting, Sendable {
         windowId: String,
         listenOn: String?
     ) async -> HostJumpOutcome {
-        guard let exe = backend.resolveExecutable(named: "kitten", candidates: Self.kittyCandidates) else {
+        guard let exe = resolveCLI(for: .kitty) else {
             return .failed(host: .kitty, message: "未找到 kitten CLI。")
         }
         var args = ["@"]
@@ -517,7 +489,9 @@ public struct HostRouter: HostRouting, Sendable {
                 environmentOverrides: [:],
                 timeout: 5
             )
-            _ = await backend.activateApplication(bundleIdentifier: "net.kovidgoyal.kitty")
+            if let bundleId = DeckHostKind.kitty.bundleIdentifier {
+                _ = await backend.activateApplication(bundleIdentifier: bundleId)
+            }
             if res.exitCode != 0 {
                 return .jumped(
                     host: .kitty,
@@ -534,29 +508,29 @@ public struct HostRouter: HostRouting, Sendable {
     @MainActor
     private func jumpToEditor(
         kind: DeckHostKind,
-        cliName: String,
-        candidates: [String],
-        reuseFlag: String?,
         workspacePath: String?
     ) async -> HostJumpOutcome {
+        let descriptor = kind.descriptor
         guard let rawPath = workspacePath?.nonEmptyTrimmed else {
-            if let bundleId = kind.bundleIdentifier,
+            if let bundleId = descriptor.primaryBundleIdentifier,
                await backend.activateApplication(bundleIdentifier: bundleId) {
                 return .jumped(host: kind, detail: "activate \(bundleId)")
             }
-            return .failed(host: kind, message: "缺少工作区路径，无法定位 \(kind.displayName) 窗口。")
+            return .failed(host: kind, message: "缺少工作区路径，无法定位 \(descriptor.displayName) 窗口。")
         }
         let normalized = DeckProject.normalizePath(rawPath)
-        guard let exe = backend.resolveExecutable(named: cliName, candidates: candidates) else {
-            if let bundleId = kind.bundleIdentifier,
+        guard let cli = descriptor.cli,
+              let exe = resolveCLI(for: kind) else {
+            if let bundleId = descriptor.primaryBundleIdentifier,
                await backend.openURL(URL(fileURLWithPath: normalized), applicationBundleIdentifier: bundleId) {
                 return .jumped(host: kind, detail: "open \(normalized) in \(bundleId)")
             }
-            return .failed(host: kind, message: "未找到 \(cliName) 公开 CLI。")
+            let missingName = descriptor.cli?.binaryName ?? descriptor.displayName
+            return .failed(host: kind, message: "未找到 \(missingName) 公开 CLI。")
         }
 
         var args: [String] = []
-        if let reuseFlag {
+        if let reuseFlag = cli.editorReuseFlag {
             args.append(reuseFlag)
         }
         args.append(normalized)
@@ -568,83 +542,18 @@ public struct HostRouter: HostRouting, Sendable {
                 environmentOverrides: [:],
                 timeout: 8
             )
-            if let bundleId = kind.bundleIdentifier {
+            if let bundleId = descriptor.primaryBundleIdentifier {
                 _ = await backend.activateApplication(bundleIdentifier: bundleId)
             }
             guard res.exitCode == 0 else {
                 let err = res.stderr.nonEmptyTrimmed ?? "退出码 \(res.exitCode)"
-                return .failed(host: kind, message: "\(kind.displayName) CLI 聚焦失败：\(err)")
+                return .failed(host: kind, message: "\(descriptor.displayName) CLI 聚焦失败：\(err)")
             }
-            return .jumped(host: kind, detail: "\(cliName) \(args.joined(separator: " "))")
+            return .jumped(host: kind, detail: "\(cli.binaryName) \(args.joined(separator: " "))")
         } catch {
-            return .failed(host: kind, message: "\(kind.displayName) 跳转失败：\(error.localizedDescription)")
+            return .failed(host: kind, message: "\(descriptor.displayName) 跳转失败：\(error.localizedDescription)")
         }
     }
-
-    // MARK: - CLI Discovery Candidates
-
-    private static func t3Candidates() -> [String] {
-        T3Paths.cliCandidates()
-    }
-
-    private static func codexCandidates() -> [String] {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        return [
-            "/opt/homebrew/bin/codex",
-            "/usr/local/bin/codex",
-            "\(home)/.local/bin/codex",
-            "/Applications/Codex.app/Contents/Resources/codex",
-            "/Applications/ChatGPT.app/Contents/Resources/codex"
-        ]
-    }
-
-    private static let tmuxCandidates = [
-        "/opt/homebrew/bin/tmux",
-        "/usr/local/bin/tmux",
-        "/usr/bin/tmux"
-    ]
-
-    private static let cmuxCandidates = [
-        "/opt/homebrew/bin/cmux",
-        "/usr/local/bin/cmux",
-        "/Applications/cmux.app/Contents/Resources/bin/cmux",
-        "/Applications/cmux.app/Contents/MacOS/cmux"
-    ]
-
-    static let weztermCandidates = [
-        "/opt/homebrew/bin/wezterm",
-        "/usr/local/bin/wezterm",
-        "/Applications/WezTerm.app/Contents/MacOS/wezterm"
-    ]
-
-    static let kittyCandidates = [
-        "/opt/homebrew/bin/kitten",
-        "/usr/local/bin/kitten",
-        "/Applications/kitty.app/Contents/MacOS/kitten"
-    ]
-
-    private static let vscodeCandidates = [
-        "/opt/homebrew/bin/code",
-        "/usr/local/bin/code",
-        "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code",
-        "/Applications/Visual Studio Code - Insiders.app/Contents/Resources/app/bin/code-insiders"
-    ]
-
-    private static func cursorCandidates() -> [String] {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        return [
-            "\(home)/.cursor/bin/cursor",
-            "/opt/homebrew/bin/cursor",
-            "/usr/local/bin/cursor",
-            "/Applications/Cursor.app/Contents/Resources/app/bin/cursor"
-        ]
-    }
-
-    private static let zedCandidates = [
-        "/opt/homebrew/bin/zed",
-        "/usr/local/bin/zed",
-        "/Applications/Zed.app/Contents/MacOS/cli"
-    ]
 }
 
 // MARK: - Production macOS Execution Backend (Zero AppleScript)
@@ -653,21 +562,11 @@ public struct MacHostExecutionBackend: HostExecutionBackend {
     public init() {}
 
     public func resolveExecutable(named name: String, candidates: [String]) -> String? {
-        let fm = FileManager.default
-        for raw in candidates {
-            let expanded = (raw as NSString).expandingTildeInPath
-            if fm.isExecutableFile(atPath: expanded) {
-                return expanded
-            }
-        }
-        for dir in SubprocessRunner.defaultSearchDirectories(prependDefaults: true) {
-            let candidate = URL(fileURLWithPath: (dir as NSString).expandingTildeInPath)
-                .appendingPathComponent(name).path
-            if fm.isExecutableFile(atPath: candidate) {
-                return candidate
-            }
-        }
-        return nil
+        ExecutableLocator.resolve(
+            name: name,
+            candidates: candidates,
+            prependDefaultSearchDirectories: true
+        )
     }
 
     public func runCLI(
@@ -712,67 +611,108 @@ public struct MacHostExecutionBackend: HostExecutionBackend {
 
     @MainActor
     public func activateApplication(bundleIdentifier: String) async -> Bool {
-        if let running = Self.findRunningApp(bundleIdentifier: bundleIdentifier) {
+        await Self.activateApplication(
+            bundleIdentifier: bundleIdentifier,
+            fallbackAppURL: nil,
+            waitUntilFrontmost: false
+        )
+    }
+
+    @MainActor
+    static func activateApplication(
+        bundleIdentifier: String,
+        fallbackAppURL: URL? = nil,
+        waitUntilFrontmost: Bool = false
+    ) async -> Bool {
+        if waitUntilFrontmost,
+           isApplicationFrontmost(bundleIdentifier: bundleIdentifier),
+           findRunningApp(bundleIdentifier: bundleIdentifier)?.isHidden != true {
+            return true
+        }
+        let running = findRunningApp(bundleIdentifier: bundleIdentifier)
+        let wasRunning = running != nil
+        var launchedOrActivated = false
+        if let running {
             running.unhide()
             if let appURL = running.bundleURL {
                 let config = NSWorkspace.OpenConfiguration()
                 config.activates = true
                 if (try? await NSWorkspace.shared.openApplication(at: appURL, configuration: config)) != nil {
-                    return true
+                    launchedOrActivated = true
                 }
             }
-            return running.activate()
-        }
-        if let appURL = Self.resolveAppURL(bundleIdentifier: bundleIdentifier) {
+            if !launchedOrActivated {
+                launchedOrActivated = running.activate()
+            }
+        } else if let appURL = fallbackAppURL ?? resolveAppURL(bundleIdentifier: bundleIdentifier) {
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
-            return (try? await NSWorkspace.shared.openApplication(at: appURL, configuration: config)) != nil
+            launchedOrActivated = (try? await NSWorkspace.shared.openApplication(at: appURL, configuration: config)) != nil
+        } else {
+            return false
         }
-        return false
+
+        guard waitUntilFrontmost else {
+            return launchedOrActivated
+        }
+        let maxWaitMs = wasRunning ? 700 : 1500
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(maxWaitMs))
+        while !isApplicationFrontmost(bundleIdentifier: bundleIdentifier) && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        if isApplicationFrontmost(bundleIdentifier: bundleIdentifier) {
+            try? await Task.sleep(for: .milliseconds(55))
+        }
+        return isApplicationFrontmost(bundleIdentifier: bundleIdentifier)
     }
 
     @MainActor
     public func activateApplication(pid: Int) async -> Bool {
-        var current = pid
-        var visited = Set<Int>()
-        var depth = 0
-        while current > 1 && depth < 12 && visited.insert(current).inserted {
+        var targetBundleId: String?
+        DarwinProcessAncestry.walk(startingAt: pid, maxDepth: 12) { current in
             if let running = NSRunningApplication(processIdentifier: pid_t(current)),
                let bundleId = running.bundleIdentifier {
-                return await activateApplication(bundleIdentifier: bundleId)
+                targetBundleId = bundleId
+                return nil
             }
-            var kinfo = kinfo_proc()
-            var size = MemoryLayout<kinfo_proc>.stride
-            var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, Int32(current)]
-            guard sysctl(&mib, 4, &kinfo, &size, nil, 0) == 0, size > 0 else {
-                break
-            }
-            let nextPID = Int(kinfo.kp_eproc.e_ppid)
-            if nextPID <= 1 || nextPID == current { break }
-            current = nextPID
-            depth += 1
+            return DarwinProcessAncestry.parentPID(of: current)
         }
-        return false
+        guard let targetBundleId else { return false }
+        return await activateApplication(bundleIdentifier: targetBundleId)
     }
 
     @MainActor
-    private static func findRunningApp(bundleIdentifier: String) -> NSRunningApplication? {
+    static func matchesApplication(_ app: NSRunningApplication, bundleIdentifier: String) -> Bool {
+        if app.bundleIdentifier == bundleIdentifier {
+            return true
+        }
+        if let descriptor = HostDescriptor.descriptor(matchingBundleIdentifier: bundleIdentifier) {
+            if descriptor.matchesBundleIdentifier(app.bundleIdentifier)
+                || descriptor.matchesAppName(app.localizedName) {
+                return true
+            }
+        }
+        return (app.bundleIdentifier ?? "").hasPrefix(bundleIdentifier + ".")
+    }
+
+    @MainActor
+    static func findRunningApp(bundleIdentifier: String) -> NSRunningApplication? {
         if let exact = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).first {
             return exact
         }
-        if T3Paths.matchesT3BundleIdentifier(bundleIdentifier) {
-            return NSWorkspace.shared.runningApplications.first {
-                T3Paths.matchesT3BundleIdentifier($0.bundleIdentifier)
-                    || T3Paths.matchesT3AppName($0.localizedName)
-            }
-        }
         return NSWorkspace.shared.runningApplications.first {
-            ($0.bundleIdentifier ?? "").hasPrefix(bundleIdentifier + ".")
+            matchesApplication($0, bundleIdentifier: bundleIdentifier)
         }
     }
 
     @MainActor
-    private static func resolveAppURL(bundleIdentifier: String) -> URL? {
+    static func isApplicationFrontmost(bundleIdentifier: String) -> Bool {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return false }
+        return matchesApplication(front, bundleIdentifier: bundleIdentifier)
+    }
+
+    @MainActor
+    static func resolveAppURL(bundleIdentifier: String) -> URL? {
         if let running = findRunningApp(bundleIdentifier: bundleIdentifier),
            let url = running.bundleURL {
             return url

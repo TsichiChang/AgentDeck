@@ -11,33 +11,91 @@ public struct DeckHarness: RawRepresentable, Codable, Identifiable, Hashable, Se
         self.rawValue = rawValue
     }
 
-    var definition: HarnessDefinition? { HarnessDefinition.byID[self] }
-    public var displayName: String { definition?.displayName ?? rawValue }
-    public var shortLabel: String { definition?.shortLabel ?? displayName }
-    var usesProcessHost: Bool { definition?.processHost == true }
+    var hostMetadata: DeckHarnessHostMetadata { DeckHarnessHostMetadata.forHarness(self) }
+    var usesProcessHost: Bool { hostMetadata.processHost }
+
+    func definition(in catalog: HarnessCatalog) -> HarnessDefinition? { catalog[self] }
+    public func displayName(in catalog: HarnessCatalog) -> String { catalog.displayName(for: self) }
+    public func shortLabel(in catalog: HarnessCatalog) -> String { catalog.shortLabel(for: self) }
+
+    var definition: HarnessDefinition? { HarnessCatalog.bundledDefault[self] }
+    public var displayName: String { HarnessCatalog.bundledDefault.displayName(for: self) }
+    public var shortLabel: String { HarnessCatalog.bundledDefault.shortLabel(for: self) }
 }
 
-/// Read once from the same embedded runtime that handles setup and scanning.
-struct HarnessDefinition: Decodable, Identifiable, Sendable {
-    let id: DeckHarness
-    let displayName: String
-    let shortLabel: String?
-    let setupHint: String?
-    let processHost: Bool?
-    let nativeID: String?
-    let driverAliases: [String]?
-    let desktopHost: String?
-    let launch: [String]?
+/// AgentDeck-owned Host and routing metadata overlaid on top of `agent-monitor`'s
+/// domain-neutral `src/harnesses.json`. Any newly discovered harness defaults to
+/// observer-only presentation so unknown tools never hijack process or T3 routing.
+struct DeckHarnessHostMetadata: Equatable, Sendable {
+    enum NativeIDRule: String, Equatable, Sendable {
+        case fullRemainder
+        case firstSegment
+        case omitPID
+    }
 
-    static let catalog: [Self] = {
-        let url = AgentMonitorRuntimeSync.defaultBundledRuntimeDirectory().appendingPathComponent("src/harnesses.json")
-        guard let data = try? Data(contentsOf: url) else { return [] }
-        return (try? JSONDecoder().decode([Self].self, from: data)) ?? []
-    }()
-    static let byID = Dictionary(catalog.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    let processHost: Bool
+    let nativeIDRule: NativeIDRule
+    let driverAliases: [String]
+    let desktopHost: DeckHostKind?
+
+    static let observerDefault = Self(
+        processHost: false,
+        nativeIDRule: .fullRemainder,
+        driverAliases: [],
+        desktopHost: nil
+    )
+
+    static let byHarnessID: [String: Self] = [
+        "claude": .init(
+            processHost: true,
+            nativeIDRule: .firstSegment,
+            driverAliases: ["claudeagent"],
+            desktopHost: nil
+        ),
+        "codex": .init(
+            processHost: true,
+            nativeIDRule: .fullRemainder,
+            driverAliases: [],
+            desktopHost: .codexDesktop
+        ),
+        "agy": .init(
+            processHost: true,
+            nativeIDRule: .fullRemainder,
+            driverAliases: ["antigravity"],
+            desktopHost: nil
+        ),
+        "pi": .init(
+            processHost: true,
+            nativeIDRule: .omitPID,
+            driverAliases: [],
+            desktopHost: nil
+        )
+    ]
+
+    static func forHarness(_ harness: DeckHarness) -> Self {
+        byHarnessID[harness.rawValue] ?? .observerDefault
+    }
+}
+
+/// Combined harness definition built from `agent-monitor`'s `src/harnesses.json`
+/// plus AgentDeck's local Host/UI metadata overlay.
+public struct HarnessDefinition: Identifiable, Equatable, Sendable {
+    public let id: DeckHarness
+    public let displayName: String
+    public let shortLabel: String?
+    public let setupHint: String?
+    public let launch: [String]?
+    let hostMetadata: DeckHarnessHostMetadata
+
+    var processHost: Bool { hostMetadata.processHost }
+    var nativeIDRule: DeckHarnessHostMetadata.NativeIDRule { hostMetadata.nativeIDRule }
+    var driverAliases: [String] { hostMetadata.driverAliases }
+    var desktopHost: DeckHostKind? { hostMetadata.desktopHost }
+
+    static var catalog: [Self] { HarnessCatalog.bundledDefault.definitions }
 
     // Manual plugins are opt-in per launch. Never execute a command from the catalog.
-    func launchCommand(runtime: String) -> String? {
+    public func launchCommand(runtime: String) -> String? {
         guard var arguments = launch, let file = arguments.popLast() else { return nil }
         arguments.append(URL(fileURLWithPath: runtime).appendingPathComponent(file).path)
         return arguments.map { arg in
@@ -45,4 +103,60 @@ struct HarnessDefinition: Decodable, Identifiable, Sendable {
             return "'" + arg.replacingOccurrences(of: "'", with: "'\\''") + "'"
         }.joined(separator: " ")
     }
+}
+
+/// Runtime-supplied catalog loaded from a prepared `agent-monitor` directory.
+public struct HarnessCatalog: Equatable, Sendable {
+    private struct MonitorCatalogEntry: Decodable {
+        let id: DeckHarness
+        let displayName: String
+        let shortLabel: String?
+        let setupHint: String?
+        let launch: [String]?
+    }
+
+    public let definitions: [HarnessDefinition]
+    private let definitionsByID: [DeckHarness: HarnessDefinition]
+
+    public init(definitions: [HarnessDefinition]) {
+        self.definitions = definitions
+        self.definitionsByID = Dictionary(
+            definitions.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+    }
+
+    public subscript(harness: DeckHarness) -> HarnessDefinition? {
+        definitionsByID[harness]
+    }
+
+    public func displayName(for harness: DeckHarness) -> String {
+        definitionsByID[harness]?.displayName ?? harness.rawValue
+    }
+
+    public func shortLabel(for harness: DeckHarness) -> String {
+        definitionsByID[harness]?.shortLabel ?? displayName(for: harness)
+    }
+
+    public static func load(fromRuntimeDirectory directory: URL) -> HarnessCatalog {
+        let url = directory.appendingPathComponent("src/harnesses.json")
+        guard let data = try? Data(contentsOf: url),
+              let entries = try? JSONDecoder().decode([MonitorCatalogEntry].self, from: data) else {
+            return HarnessCatalog(definitions: [])
+        }
+        return HarnessCatalog(definitions: entries.map { entry in
+            HarnessDefinition(
+                id: entry.id,
+                displayName: entry.displayName,
+                shortLabel: entry.shortLabel,
+                setupHint: entry.setupHint,
+                launch: entry.launch,
+                hostMetadata: DeckHarnessHostMetadata.forHarness(entry.id)
+            )
+        })
+    }
+
+    public static let bundledDefault: HarnessCatalog = load(
+        fromRuntimeDirectory: AgentMonitorRuntimeSync.defaultBundledRuntimeDirectory()
+    )
 }

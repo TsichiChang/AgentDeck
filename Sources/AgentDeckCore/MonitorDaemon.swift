@@ -17,7 +17,8 @@ final class MonitorDaemon: @unchecked Sendable {
     private var emittedSnapshot = false
 
     init(
-        configuration: SupervisedAgentMonitorService.Configuration,
+        homeDir: String,
+        options: AgentMonitorRuntime.MonitorOptions,
         node: ResolvedNodeRuntime,
         runtimeDirectory: URL,
         output: AsyncStream<AgentMonitorStreamEvent>.Continuation
@@ -32,13 +33,16 @@ final class MonitorDaemon: @unchecked Sendable {
             hostScript,
             "daemon",
             "--scan-interval-ms",
-            String(configuration.scanIntervalMilliseconds)
+            String(options.scanIntervalMilliseconds)
         ])
         // Omit the flag to use the monitor's scanner catalog. [] disables all scans.
-        if let watched = configuration.watchedHarnesses {
+        if let watched = options.watchedHarnesses {
             args += ["--harnesses", watched.isEmpty ? "none" : watched.map(\.rawValue).joined(separator: ",")]
         }
-        if let socketPath = configuration.socketPath {
+        if !options.enableT3AcpScan {
+            args.append("--no-t3-acp")
+        }
+        if let socketPath = options.socketPath {
             args.append(contentsOf: ["--socket", socketPath])
         }
 
@@ -47,11 +51,12 @@ final class MonitorDaemon: @unchecked Sendable {
         process.currentDirectoryURL = runtimeDirectory
 
         var env = ProcessInfo.processInfo.environment
-        env["HOME"] = configuration.homeDir
+        env["HOME"] = homeDir
         env["PATH"] = node.mergedPathEnv
         env["NO_COLOR"] = "1"
         env["AGENT_MONITOR_DISABLED"] = nil
-        if let socketPath = configuration.socketPath {
+        env["AGENTDECK_T3_ACP_SCAN"] = options.enableT3AcpScan ? "1" : "0"
+        if let socketPath = options.socketPath {
             env["AGENT_MONITOR_SOCKET"] = socketPath
         }
         process.environment = env

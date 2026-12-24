@@ -5,17 +5,19 @@ import { basename, dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { fingerprint } from '../../process.js'
 import { openReadOnlyDatabase } from '../database.js'
-import { profileDirectory } from '../profile.js'
+import { profileDirectory } from '../shared.js'
 import { instance, internal, threadDetails, timestamp, turnState } from './common.js'
 
 const runCommand = promisify(execFile)
-const DARWIN_LSOF_CANDIDATES = ['/usr/sbin/lsof', '/usr/bin/lsof', 'lsof']
+const DARWIN_LSOF_CANDIDATES = ['lsof', '/usr/sbin/lsof', '/usr/bin/lsof']
+const DARWIN_FHASLOCK = 0x4000
 
-function parseLsofWriters(stdout, realLocksDir, validLockFiles) {
+export function parseLsofWriters(stdout, realLocksDir, validLockFiles) {
   const active = new Map()
   let currentPid = 0
   let currentAccess = ''
   let currentLock = ''
+  let currentFlags = null
 
   for (const rawLine of stdout.split(/\r?\n/)) {
     if (!rawLine) continue
@@ -26,10 +28,12 @@ function parseLsofWriters(stdout, realLocksDir, validLockFiles) {
         currentPid = Number.parseInt(value, 10)
         currentAccess = ''
         currentLock = ''
+        currentFlags = null
         break
       case 'f':
         currentAccess = ''
         currentLock = ''
+        currentFlags = null
         break
       case 'a':
         currentAccess = value
@@ -37,10 +41,17 @@ function parseLsofWriters(stdout, realLocksDir, validLockFiles) {
       case 'l':
         currentLock = value
         break
+      case 'G': {
+        const parsed = Number.parseInt(value.split(';')[0], 16)
+        currentFlags = Number.isFinite(parsed) ? parsed : null
+        break
+      }
       case 'n': {
         if (!Number.isSafeInteger(currentPid) || currentPid < 1) break
-        const isWriter = currentAccess === 'w' || currentAccess === 'u' || /^[WwXx]$/.test(currentLock)
-        if (!isWriter) break
+        const hasWriteLock = /^[WwXx]$/.test(currentLock)
+        const hasAdvisoryLock = currentFlags === null || (currentFlags & DARWIN_FHASLOCK) !== 0
+        const hasWriteAccess = currentAccess === 'w' || currentAccess === 'u'
+        if (!hasWriteLock && !(hasWriteAccess && hasAdvisoryLock)) break
         if (dirname(value) !== realLocksDir) break
         const name = basename(value)
         if (!validLockFiles.has(name)) break
@@ -54,15 +65,16 @@ function parseLsofWriters(stdout, realLocksDir, validLockFiles) {
 }
 
 async function listDarwinWritersWithLsof(realLocksDir, validLockFiles, signal) {
+  const pathEnv = [process.env.PATH, '/usr/sbin', '/usr/bin', '/bin'].filter(Boolean).join(':')
   let lastError
   for (const lsofBin of DARWIN_LSOF_CANDIDATES) {
     if (lsofBin.startsWith('/') && !existsSync(lsofBin)) continue
     try {
       const { stdout } = await runCommand(
         lsofBin,
-        ['-w', '-F', 'pafnl', '+d', realLocksDir],
+        ['-w', '-F', 'pafnlG', '+d', realLocksDir],
         {
-          env: { PATH: '/usr/sbin:/usr/bin:/bin', LC_ALL: 'C' },
+          env: { ...process.env, PATH: pathEnv, LC_ALL: 'C' },
           signal,
           timeout: 5000,
           maxBuffer: 8 * 1024 * 1024,
@@ -81,11 +93,10 @@ async function listDarwinWritersWithLsof(realLocksDir, validLockFiles, signal) {
       throw error
     }
   }
-  throw lastError ?? new Error('Codex scan requires /usr/sbin/lsof on Darwin')
+  throw lastError ?? new Error('Codex scan requires lsof on Darwin')
 }
 
-async function listLinuxWritersFromProcLocks(realLocksDir, validLockFiles) {
-  const rawLocks = await readFile('/proc/locks', 'utf8')
+export function parseLinuxProcLocks(rawLocks) {
   const owners = new Map()
   for (const line of rawLocks.split(/\r?\n/)) {
     if (!line) continue
@@ -94,16 +105,26 @@ async function listLinuxWritersFromProcLocks(realLocksDir, validLockFiles) {
     const [majorHex, minorHex, inoDec] = parts[5].split(':')
     const major = Number.parseInt(majorHex, 16)
     const minor = Number.parseInt(minorHex, 16)
-    const ino = Number.parseInt(inoDec, 10)
     const pid = Number.parseInt(parts[4], 10)
-    if (!Number.isFinite(major) || !Number.isFinite(minor) || !Number.isFinite(ino) || !(pid > 0)) continue
-    const dev = ((major & 0xfff) << 8) | (minor & 0xff) | ((minor & ~0xff) << 12) | ((major & ~0xfff) << 32)
-    owners.set(`${dev}:${ino}`, pid)
+    if (!Number.isSafeInteger(major) || major < 0 || !Number.isSafeInteger(minor) || minor < 0 || !/^\d+$/.test(inoDec ?? '') || !(pid > 0)) {
+      continue
+    }
+    const majorBig = BigInt(major)
+    const minorBig = BigInt(minor)
+    const dev = ((majorBig & 0xfffn) << 8n)
+      | ((majorBig & 0xfffff000n) << 32n)
+      | (minorBig & 0xffn)
+      | ((minorBig & 0xffffff00n) << 12n)
+    owners.set(`${dev}:${BigInt(inoDec)}`, pid)
   }
+  return owners
+}
 
+async function listLinuxWritersFromProcLocks(realLocksDir, validLockFiles) {
+  const owners = parseLinuxProcLocks(await readFile('/proc/locks', 'utf8'))
   const active = new Map()
   for (const name of validLockFiles) {
-    const info = await stat(join(realLocksDir, name))
+    const info = await stat(join(realLocksDir, name), { bigint: true })
     const pid = owners.get(`${info.dev}:${info.ino}`)
     if (pid !== undefined) active.set(name.slice(0, -5), pid)
   }
@@ -255,7 +276,17 @@ function readThreadRow(threadQuery, threadId) {
   return internal(row.source, row.threadSource) ? undefined : row
 }
 
-async function scanWriters(writers, stateDb, historyDb, scannedAt, onIncomplete) {
+function degradeSnapshot(previous) {
+  if (!previous || previous.payload?.lifecycle !== 'alive') return
+  if (previous.payload.blind_spots?.includes('turn_boundary')) return
+  const blind_spots = [...new Set([...(previous.payload.blind_spots ?? []), 'turn_boundary'])]
+  return {
+    ...previous,
+    payload: { ...previous.payload, confidence: 'inferred', blind_spots },
+  }
+}
+
+async function scanWriters(writers, stateDb, historyDb, scannedAt, previousSnapshots) {
   const threadQuery = stateDb.prepare(`
     SELECT t.id, t.rollout_path, t.source, t.thread_source AS threadSource, t.cwd, t.model,
       t.cli_version AS cliVersion, t.updated_at, t.history_mode, e.parent_thread_id AS parentThreadId
@@ -266,8 +297,10 @@ async function scanWriters(writers, stateDb, historyDb, scannedAt, onIncomplete)
     WHERE parent_thread_id = ? AND status = 'closed' AND updated_at >= ?
   `)
   const latestTurnQuery = historyDb && prepareLatestTurnQuery(historyDb)
+  const previousById = new Map((previousSnapshots ?? []).map(snapshot => [snapshot.instance_id, snapshot]))
 
   const snapshots = []
+  let hasIncomplete = false
   let firstFailure
   for (const [threadId, pid] of writers) {
     let turn
@@ -278,10 +311,12 @@ async function scanWriters(writers, stateDb, historyDb, scannedAt, onIncomplete)
       snapshots.push(buildDiskSnapshot(row, turn, pid, scannedAt))
     } catch (error) {
       // A process may hold locks for transient threads that never enter the
-      // index. Other writers are independently readable, even on cold start.
-      error.unreadableTurn = instance(threadId)
+      // index, or a rollout may be mid-write. Keep readable writers and
+      // degrade a previously live unreadable turn once until recovery.
+      hasIncomplete = true
       firstFailure ??= error
-      onIncomplete?.(error.unreadableTurn)
+      const degraded = degradeSnapshot(previousById.get(instance(threadId)))
+      if (degraded) snapshots.push(degraded)
       continue
     }
 
@@ -300,10 +335,10 @@ async function scanWriters(writers, stateDb, historyDb, scannedAt, onIncomplete)
   }
   // A completely unreadable scan must never look like a successful empty one.
   if (firstFailure && !snapshots.length) throw firstFailure
-  return snapshots
+  return { snapshots, scope: hasIncomplete ? 'partial' : 'full' }
 }
 
-export async function scan({ home = profileDirectory('codex'), signal, onIncomplete } = {}) {
+export async function scan({ home = profileDirectory('codex'), signal, previousSnapshots } = {}) {
   const scannedAt = new Date().toISOString()
   const writers = await listActiveWriters(home, signal)
   const stateDb = openReadOnlyDatabase(join(home, 'state_5.sqlite'))
@@ -311,7 +346,7 @@ export async function scan({ home = profileDirectory('codex'), signal, onIncompl
   try {
     const historyPath = join(home, 'thread_history_1.sqlite')
     if (existsSync(historyPath)) historyDb = openReadOnlyDatabase(historyPath)
-    return await scanWriters(writers, stateDb, historyDb, scannedAt, onIncomplete)
+    return await scanWriters(writers, stateDb, historyDb, scannedAt, previousSnapshots)
   } finally {
     stateDb.close()
     historyDb?.close()

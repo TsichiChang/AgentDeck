@@ -6,6 +6,8 @@ for required in \
   "Vendor/agent-monitor/package.json" \
   "Vendor/agent-monitor/bin/agent-monitor.js" \
   "Vendor/agent-monitor/src/serve.js" \
+  "Vendor/agent-monitor/src/host.js" \
+  "Vendor/agent-monitor/src/setup/rpc.js" \
   "Vendor/agent-monitor/src/harnesses.json" \
   "Vendor/agent-monitor/node_modules/yaml/dist/index.js" \
   "Vendor/agent-monitor/src/observe.js" \

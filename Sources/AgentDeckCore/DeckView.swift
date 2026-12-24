@@ -7,8 +7,6 @@ final class DeckViewState: ObservableObject {
     @Published var prompt = ""
     @Published var newMode = false
     @Published var newProject: UUID?
-    @Published var projectPath = ""
-    @Published var profileName = ""
 }
 
 public enum DeckTab: Int, CaseIterable, Identifiable, Sendable {

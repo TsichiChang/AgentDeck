@@ -56,24 +56,29 @@ export function createT3AgyScanner({
   return {
     harness: 'agy',
     profile: providersDir,
-    async scan({ signal, onIncomplete }) {
-      if (!existsSync(providersDir)) return []
+    async scan({ signal, onIncomplete } = {}) {
+      if (!existsSync(providersDir)) return { snapshots: [], scope: 'full' }
       const scannedAt = new Date().toISOString()
       const base = await realpath(providersDir)
       const profiles = openConversations(await listFiles(signal), base)
-      if (!profiles.size) return []
-      const { readConversationSnapshots } = await import('./src/adapters/agy/scan.js')
+      if (!profiles.size) return { snapshots: [], scope: 'full' }
+      const { readAgyConversationSnapshots } = await import('./src/host.js')
       const snapshots = []
+      let incomplete = false
+      const markIncomplete = () => {
+        incomplete = true
+        onIncomplete?.()
+      }
       for (const [root, ids] of profiles) {
         let rows
         try {
-          rows = readConversationSnapshots(root, ids, scannedAt, onIncomplete)
+          rows = await readAgyConversationSnapshots(root, ids, scannedAt, markIncomplete)
         } catch (error) {
           if (!onIncomplete) throw error
-          onIncomplete()
+          markIncomplete()
           continue
         }
-        if (rows.size !== ids.size) onIncomplete?.()
+        if (rows.size !== ids.size) markIncomplete()
         for (const snapshot of rows.values()) {
           // ACP retains handles to completed subagents after their turn ends.
           const { lifecycle, topology, primary_state } = snapshot.payload
@@ -81,7 +86,7 @@ export function createT3AgyScanner({
           snapshots.push(snapshot)
         }
       }
-      return snapshots
+      return { snapshots, scope: incomplete ? 'partial' : 'full' }
     },
   }
 }

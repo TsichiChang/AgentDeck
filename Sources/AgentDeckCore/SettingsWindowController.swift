@@ -82,45 +82,51 @@ public struct SettingsSearchEntry: Identifiable, Hashable, Sendable {
 }
 
 public enum SettingsSearchIndex {
-    public static let all: [SettingsSearchEntry] = [
-        // General
-        SettingsSearchEntry(id: "appearance", pane: .general, title: "外观", subtitle: "跟随系统、浅色或深色", keywords: ["theme", "dark", "light", "appearance", "暗黑", "深色", "浅色", "主题"]),
-        SettingsSearchEntry(id: "menubar-style", pane: .general, title: "菜单栏样式", subtitle: "选择图标、计数或屏幕顶部灯带", keywords: ["menubar", "menu bar", "light", "status", "icon", "badge", "notch", "菜单栏灯带", "灯箱", "背光", "光点", "灯光"]),
-        SettingsSearchEntry(id: "launch-window", pane: .general, title: "启动时打开控制台", subtitle: "关闭后只显示菜单栏图标", keywords: ["startup", "launch", "window", "silent", "静默", "启动", "窗口", "主控制台"]),
-        SettingsSearchEntry(id: "login-item", pane: .general, title: "登录时自动启动", subtitle: "登录 Mac 后启动 AgentDeck", keywords: ["login", "autostart", "boot", "smappservice", "开机", "自启", "登录"]),
+    public static var all: [SettingsSearchEntry] {
+        entries(catalog: .bundledDefault)
+    }
 
-        // Harnesses (Integration Health & Onboarding + T3 Host Integration)
-        SettingsSearchEntry(id: "harness-onboarding", pane: .harnesses, title: "接入 Agent", subtitle: "检查接入状态，配置或移除只读插件", keywords: ["harness", "hook", "extension", "setup", "uninstall", "backup", "agent-monitor", "接入", "健康", "备份", "卸载", "预览", "插件"] + HarnessDefinition.catalog.flatMap { [$0.id.rawValue, $0.displayName, $0.id.shortLabel] }),
-        SettingsSearchEntry(id: "t3-host-integration", pane: .harnesses, title: "T3 集成", subtitle: "在 T3 中打开会话、发送指令或新建会话", keywords: ["t3", "t3code", "host", "deep link", "sqlite", "action", "宿主", "集成", "开关", "自动探测", "cli", "自动检测"]),
+    public static func entries(catalog: HarnessCatalog = .bundledDefault) -> [SettingsSearchEntry] {
+        [
+            // General
+            SettingsSearchEntry(id: "appearance", pane: .general, title: "外观", subtitle: "跟随系统、浅色或深色", keywords: ["theme", "dark", "light", "appearance", "暗黑", "深色", "浅色", "主题"]),
+            SettingsSearchEntry(id: "menubar-style", pane: .general, title: "菜单栏样式", subtitle: "选择图标、计数或屏幕顶部灯带", keywords: ["menubar", "menu bar", "light", "status", "icon", "badge", "notch", "菜单栏灯带", "灯箱", "背光", "光点", "灯光"]),
+            SettingsSearchEntry(id: "launch-window", pane: .general, title: "启动时打开控制台", subtitle: "关闭后只显示菜单栏图标", keywords: ["startup", "launch", "window", "silent", "静默", "启动", "窗口", "主控制台"]),
+            SettingsSearchEntry(id: "login-item", pane: .general, title: "登录时自动启动", subtitle: "登录 Mac 后启动 AgentDeck", keywords: ["login", "autostart", "boot", "smappservice", "开机", "自启", "登录"]),
 
-        // Workspaces & Anchors
-        SettingsSearchEntry(id: "watch-all-t3", pane: .workspaces, title: "自动发现 T3 工作区", subtitle: "显示本机 T3 的所有工作区", keywords: ["t3", "project", "auto", "discover", "workspace", "自动发现", "项目", "目录", "工程", "监听"], requiresT3: true),
-        SettingsSearchEntry(id: "manual-projects", pane: .workspaces, title: "本地工作区", subtitle: "添加或移除文件夹", keywords: ["folder", "path", "add", "remove", "文件夹", "路径", "添加", "项目", "目录", "手动"]),
-        SettingsSearchEntry(id: "anchors", pane: .workspaces, title: "快捷入口", subtitle: "用快捷键打开工作区或常用会话", keywords: ["anchor", "workspace", "session", "pin", "f13", "f20", "t3 app", "codex app", "锚点", "工作区", "钉住", "新建", "空间锚点", "固定", "按键灯", "97"]),
+            // Harnesses (Integration Health & Onboarding + T3 Host Integration)
+            SettingsSearchEntry(id: "harness-onboarding", pane: .harnesses, title: "接入 Agent", subtitle: "检查接入状态，配置或移除只读插件", keywords: ["harness", "hook", "extension", "setup", "uninstall", "backup", "agent-monitor", "接入", "健康", "备份", "卸载", "预览", "插件"] + catalog.definitions.flatMap { [$0.id.rawValue, $0.displayName, catalog.shortLabel(for: $0.id)] }),
+            SettingsSearchEntry(id: "t3-host-integration", pane: .harnesses, title: "T3 集成", subtitle: "在 T3 中打开会话、发送指令或新建会话", keywords: ["t3", "t3code", "host", "deep link", "sqlite", "action", "宿主", "集成", "开关", "自动探测", "cli", "自动检测"]),
 
-        // Hardware
-        SettingsSearchEntry(id: "made90-ambient", pane: .hardware, title: "MADE90 顶部灯带", subtitle: "让灯带跟随会话状态变化", keywords: ["made90", "201", "led", "ambient", "0xff60", "light", "rgb", "氛围灯", "光幕", "灯光", "灯箱", "灯控", "硬件", "灯效", "同步", "颜色"]),
-        SettingsSearchEntry(id: "made90-key-matrix", pane: .hardware, title: "MADE90 按键背光", subtitle: "设置状态指示键和其他按键的底色", keywords: ["made90", "97", "key", "matrix", "backlight", "background", "0xff60", "按键灯", "矩阵", "底色", "背光", "指示灯", "灯控", "硬件", "状态灯", "97 键"]),
+            // Workspaces & Anchors
+            SettingsSearchEntry(id: "watch-all-t3", pane: .workspaces, title: "自动发现 T3 工作区", subtitle: "显示本机 T3 的所有工作区", keywords: ["t3", "project", "auto", "discover", "workspace", "自动发现", "项目", "目录", "工程", "监听"], requiresT3: true),
+            SettingsSearchEntry(id: "manual-projects", pane: .workspaces, title: "本地工作区", subtitle: "添加或移除文件夹", keywords: ["folder", "path", "add", "remove", "文件夹", "路径", "添加", "项目", "目录", "手动"]),
+            SettingsSearchEntry(id: "anchors", pane: .workspaces, title: "快捷入口", subtitle: "用快捷键打开工作区或常用会话", keywords: ["anchor", "workspace", "session", "pin", "f13", "f20", "t3 app", "codex app", "锚点", "工作区", "钉住", "新建", "空间锚点", "固定", "按键灯", "97"]),
 
-        // Automation
-        SettingsSearchEntry(id: "global-hotkeys", pane: .automation, title: "全局快捷键", subtitle: "打开控制台或下一条待处理会话", keywords: ["hotkey", "shortcut", "global", "f13", "f14", "f15", "f16", "f17", "f18", "f19", "f20", "f21", "f22", "f23", "f24", "attention", "quick switcher", "快捷键", "热键", "录制", "待处理", "速切", "attention queue", "anchor", "组合键", "单键"]),
-        SettingsSearchEntry(id: "quick-switcher", pane: .automation, title: "搜索会话", subtitle: "用快捷键打开搜索，按回车跳转", keywords: ["quick", "switcher", "panel", "search", "jump", "速切", "浮窗", "检索", "跳转", "速切浮窗", "quick switcher"]),
-        SettingsSearchEntry(id: "t3-sidebar-hotkeys", pane: .automation, title: "T3 快捷键", subtitle: "切换侧边栏会话或使用快捷命令", keywords: ["t3", "cmd", "1", "9", "sidebar", "host action", "侧边栏", "转发", "快切", "预设"], requiresT3: true),
-        SettingsSearchEntry(id: "notifications", pane: .automation, title: "系统通知", subtitle: "在需要回复、完成或失败时提醒", keywords: ["notification", "alert", "banner", "privacy", "通知", "提醒", "推送", "隐私", "横幅"]),
+            // Hardware
+            SettingsSearchEntry(id: "made90-ambient", pane: .hardware, title: "MADE90 顶部灯带", subtitle: "让灯带跟随会话状态变化", keywords: ["made90", "201", "led", "ambient", "0xff60", "light", "rgb", "氛围灯", "光幕", "灯光", "灯箱", "灯控", "硬件", "灯效", "同步", "颜色"]),
+            SettingsSearchEntry(id: "made90-key-matrix", pane: .hardware, title: "MADE90 按键背光", subtitle: "设置状态指示键和其他按键的底色", keywords: ["made90", "97", "key", "matrix", "backlight", "background", "0xff60", "按键灯", "矩阵", "底色", "背光", "指示灯", "灯控", "硬件", "状态灯", "97 键"]),
 
-        // Profiles
-        SettingsSearchEntry(id: "profiles-save", pane: .profiles, title: "配置方案", subtitle: "保存或切换命令、配色和灯效", keywords: ["profile", "preset", "snapshot", "backup", "配置档", "快照", "方案", "光幕", "应用"]),
+            // Automation
+            SettingsSearchEntry(id: "global-hotkeys", pane: .automation, title: "全局快捷键", subtitle: "打开控制台或下一条待处理会话", keywords: ["hotkey", "shortcut", "global", "f13", "f14", "f15", "f16", "f17", "f18", "f19", "f20", "f21", "f22", "f23", "f24", "attention", "quick switcher", "快捷键", "热键", "录制", "待处理", "速切", "attention queue", "anchor", "组合键", "单键"]),
+            SettingsSearchEntry(id: "quick-switcher", pane: .automation, title: "搜索会话", subtitle: "用快捷键打开搜索，按回车跳转", keywords: ["quick", "switcher", "panel", "search", "jump", "速切", "浮窗", "检索", "跳转", "速切浮窗", "quick switcher"]),
+            SettingsSearchEntry(id: "t3-sidebar-hotkeys", pane: .automation, title: "T3 快捷键", subtitle: "切换侧边栏会话或使用快捷命令", keywords: ["t3", "cmd", "1", "9", "sidebar", "host action", "侧边栏", "转发", "快切", "预设"], requiresT3: true),
+            SettingsSearchEntry(id: "notifications", pane: .automation, title: "系统通知", subtitle: "在需要回复、完成或失败时提醒", keywords: ["notification", "alert", "banner", "privacy", "通知", "提醒", "推送", "隐私", "横幅"]),
 
-        // Permissions
-        SettingsSearchEntry(id: "perm-accessibility", pane: .permissions, title: "辅助功能", subtitle: "使用快捷键切换 T3 侧边栏会话时需要", keywords: ["accessibility", "ax", "privacy", "辅助功能", "权限", "快切", "⌘1"]),
-        SettingsSearchEntry(id: "perm-notifications", pane: .permissions, title: "通知权限", subtitle: "允许 AgentDeck 发送系统通知", keywords: ["notification", "permission", "通知权限", "系统通知", "横幅"]),
-        SettingsSearchEntry(id: "perm-tcc-reset", pane: .permissions, title: "签名与授权排查", subtitle: "重置辅助功能授权或重启应用", keywords: ["tcc", "tccutil", "sign", "codesign", "relaunch", "finder", "清理", "签名", "重启", "访达", "缓存", "旧授权"])
-    ]
+            // Profiles
+            SettingsSearchEntry(id: "profiles-save", pane: .profiles, title: "配置方案", subtitle: "保存或切换命令、配色和灯效", keywords: ["profile", "preset", "snapshot", "backup", "配置档", "快照", "方案", "光幕", "应用"]),
 
-    public static func search(_ query: String, includeT3: Bool = true) -> [SettingsSearchEntry] {
+            // Permissions
+            SettingsSearchEntry(id: "perm-accessibility", pane: .permissions, title: "辅助功能", subtitle: "使用快捷键切换 T3 侧边栏会话时需要", keywords: ["accessibility", "ax", "privacy", "辅助功能", "权限", "快切", "⌘1"]),
+            SettingsSearchEntry(id: "perm-notifications", pane: .permissions, title: "通知权限", subtitle: "允许 AgentDeck 发送系统通知", keywords: ["notification", "permission", "通知权限", "系统通知", "横幅"]),
+            SettingsSearchEntry(id: "perm-tcc-reset", pane: .permissions, title: "签名与授权排查", subtitle: "重置辅助功能授权或重启应用", keywords: ["tcc", "tccutil", "sign", "codesign", "relaunch", "finder", "清理", "签名", "重启", "访达", "缓存", "旧授权"])
+        ]
+    }
+
+    public static func search(_ query: String, includeT3: Bool = true, catalog: HarnessCatalog = .bundledDefault) -> [SettingsSearchEntry] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
-        return all.filter { entry in
+        return entries(catalog: catalog).filter { entry in
             (includeT3 || !entry.requiresT3) && entry.matches(trimmed)
         }
     }
@@ -210,12 +216,11 @@ final class LaunchAtLoginManager: ObservableObject {
 @MainActor
 final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let store: DeckStore
-    private let deckUI: DeckViewState
     private let permissions: DeckPermissionsMonitor
     private let hotkeyCenter: HotkeyCenter
     private let navigation = SettingsNavigationState()
     private let loginManager = LaunchAtLoginManager()
-    private let harnessOnboarding = HarnessOnboardingController()
+    private let harnessOnboarding: HarnessOnboardingController
     private let visibility = DeckWindowVisibility(isVisible: false)
     private let onOpenQuickSwitcher: () -> Void
     private let onOpenLighting: () -> Void
@@ -224,16 +229,16 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     init(
         store: DeckStore,
-        deckUI: DeckViewState,
         permissions: DeckPermissionsMonitor,
         hotkeyCenter: HotkeyCenter,
+        harnessOnboarding: HarnessOnboardingController,
         onOpenQuickSwitcher: @escaping () -> Void = {},
         onOpenLighting: @escaping () -> Void
     ) {
         self.store = store
-        self.deckUI = deckUI
         self.permissions = permissions
         self.hotkeyCenter = hotkeyCenter
+        self.harnessOnboarding = harnessOnboarding
         self.onOpenQuickSwitcher = onOpenQuickSwitcher
         self.onOpenLighting = onOpenLighting
         super.init()
@@ -263,7 +268,6 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         guard window == nil else { return }
         let rootView = SettingsWindowView(
             store: store,
-            ui: deckUI,
             permissions: permissions,
             hotkeyCenter: hotkeyCenter,
             navigation: navigation,

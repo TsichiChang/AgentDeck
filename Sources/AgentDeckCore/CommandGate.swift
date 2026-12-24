@@ -1,7 +1,7 @@
 import Foundation
 
-/// A command may be drafted, explicitly confirmed once, then completed. No I/O here.
-/// A draft freezes its target and text; a later UI change cannot retarget it.
+/// Host-agnostic single-use confirmation gate for optional Host Actions. No I/O here.
+/// A draft freezes its target Host, Session/project, and prompt text; a later UI change cannot retarget it.
 struct CommandGate: Sendable {
     private enum Phase: Sendable { case idle, awaiting(ActionIntent), sending(UUID) }
     private var phase = Phase.idle
@@ -16,60 +16,82 @@ struct CommandGate: Sendable {
     mutating func prepareSend(
         selection: DeckSession?,
         prompt: String,
-        t3Enabled: Bool = true,
-        requireT3Host: Bool = false
+        enabledActionHosts: Set<DeckHostKind>
     ) throws {
-        if requireT3Host {
-            guard t3Enabled else { throw Rejection(message: "请先开启 T3 集成，再发送指令。") }
+        guard !enabledActionHosts.isEmpty else {
+            throw Rejection(message: "请先开启宿主控制集成，再发送指令。")
         }
-        guard let session = selection, !session.isStale else { throw Rejection(message: "请选择连接正常的会话。") }
-        if requireT3Host {
-            guard let t3ThreadID = session.host.t3ThreadId else {
-                throw Rejection(message: "无法向此会话发送指令，请选择可用的 T3 会话。")
-            }
-            try prepare(target: .existing(sessionID: t3ThreadID, title: session.title, project: session.project), prompt: prompt)
-            return
+        guard let session = selection, !session.isStale else {
+            throw Rejection(message: "请选择连接正常的会话。")
         }
-        let targetID = session.host.t3ThreadId ?? session.nativeSessionId
-        try prepare(target: .existing(sessionID: targetID, title: session.title, project: session.project), prompt: prompt)
+        guard enabledActionHosts.contains(session.host.kind),
+              let targetID = session.host.hostActionTargetID else {
+            throw Rejection(message: "无法向此会话发送指令，请选择支持宿主控制的可用会话。")
+        }
+        try prepare(
+            hostKind: session.host.kind,
+            target: .existing(sessionID: targetID, title: session.title, project: session.project),
+            prompt: prompt
+        )
     }
+
     mutating func prepareNew(
         project: DeckProject,
         prompt: String,
         projects: [DeckProject],
-        t3Enabled: Bool = true
+        hostKind: DeckHostKind,
+        enabledActionHosts: Set<DeckHostKind>
     ) throws {
-        guard t3Enabled else { throw Rejection(message: "T3 集成未启用，无法新建 T3 会话。") }
-        guard projects.contains(where: { $0.id == project.id && $0.path == project.path }) else { throw Rejection(message: "工作区已移除，无法创建会话。") }
-        try prepare(target: .new(project: project), prompt: prompt)
+        guard enabledActionHosts.contains(hostKind) else {
+            throw Rejection(message: "\(hostKind.displayName) 控制未启用，无法新建会话。")
+        }
+        guard projects.contains(where: { $0.id == project.id && $0.path == project.path }) else {
+            throw Rejection(message: "工作区已移除，无法创建会话。")
+        }
+        try prepare(hostKind: hostKind, target: .new(project: project), prompt: prompt)
     }
-    private mutating func prepare(target: ActionIntent.Target, prompt: String) throws {
+
+    private mutating func prepare(hostKind: DeckHostKind, target: ActionIntent.Target, prompt: String) throws {
         guard case .idle = phase else { throw Rejection(message: "请先完成或取消当前指令。") }
         guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw Rejection(message: "请输入指令。") }
-        phase = .awaiting(ActionIntent(target: target, prompt: prompt))
+        phase = .awaiting(ActionIntent(hostKind: hostKind, target: target, prompt: prompt))
     }
+
     mutating func cancel() { if case .awaiting = phase { phase = .idle } }
 
-    /// Only a matching, still-valid confirmation produces a command for the adapter.
+    /// Only a matching, still-valid confirmation produces a command for the Host adapter.
     /// Duplicate/stale confirmation tokens are harmless, including after a newer draft exists.
-    mutating func confirm(_ id: UUID, sessions: [DeckSession], projects: [DeckProject]) throws -> ActionIntent? {
+    mutating func confirm(
+        _ id: UUID,
+        sessions: [DeckSession],
+        projects: [DeckProject],
+        enabledActionHosts: Set<DeckHostKind>
+    ) throws -> ActionIntent? {
         guard case let .awaiting(intent) = phase, intent.id == id else { return nil }
+        guard enabledActionHosts.contains(intent.hostKind) else {
+            phase = .idle
+            throw Rejection(message: "\(intent.hostKind.displayName) 控制未启用，已取消该操作。")
+        }
         switch intent.target {
         case let .existing(sessionID, _, project):
             guard sessions.contains(where: {
-                ($0.host.t3ThreadId == sessionID || $0.nativeSessionId == sessionID || $0.id == sessionID)
+                $0.host.kind == intent.hostKind
+                    && $0.host.hostActionTargetID == sessionID
                     && $0.project.id == project.id
                     && !$0.isStale
             }) else {
-                phase = .idle; throw Rejection(message: "目标会话已不可用，未发送。")
+                phase = .idle
+                throw Rejection(message: "目标会话已不可用，未发送。")
             }
         case let .new(project):
             guard projects.contains(where: { $0.id == project.id && $0.path == project.path }) else {
-                phase = .idle; throw Rejection(message: "工作区已移除，无法创建会话。")
+                phase = .idle
+                throw Rejection(message: "工作区已移除，无法创建会话。")
             }
         }
         phase = .sending(intent.id)
         return intent
     }
+
     mutating func finish(_ id: UUID) { if case let .sending(current) = phase, current == id { phase = .idle } }
 }

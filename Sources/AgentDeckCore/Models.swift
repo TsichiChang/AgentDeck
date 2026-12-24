@@ -313,123 +313,80 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
         hasPersistentHostEntry: Bool = false,
         externalLink: String? = nil
     ) {
-        self.init(
+        self = SessionStateEngine.projectAndReconcile(
             aggregate: aggregate,
             projectIndex: DeckProjectIndex(projects),
-            acknowledged: acknowledged,
+            persistedWatermark: acknowledged,
+            hostVisitedAt: nil,
             host: host,
             hasPersistentHostEntry: hasPersistentHostEntry,
             externalLink: externalLink
-        )
+        ).session
     }
 
     init(
-        aggregate: MonitorSessionAggregate,
-        projectIndex: DeckProjectIndex,
-        acknowledged: SessionStateWatermark?,
+        projectedSessionId: String,
+        nativeSessionId: String,
+        harness: DeckHarness,
+        state: DeckState,
+        lifecycle: MonitorLifecycle,
+        reason: String,
+        title: String,
+        summary: String?,
+        cwd: String?,
+        workspaceRoot: String?,
+        project: DeckProject,
+        model: String?,
+        harnessVersion: String?,
+        updatedAt: String,
+        stateSince: String,
+        turnGeneration: Int,
+        rootInstanceId: String?,
+        groupId: String?,
+        hasDegradedNodes: Bool,
+        countsByState: MonitorStateCounts,
+        attentionInstances: [String],
+        pendingBlockers: [MonitorPendingBlocker],
+        process: MonitorProcessFingerprint?,
+        instances: [MonitorInstanceState],
         host: DeckHost,
         hasPersistentHostEntry: Bool,
+        hasUnseenError: Bool,
+        hasUnseenFinished: Bool,
         externalLink: String?
     ) {
-        let rootInstance = aggregate.rootInstance
-
-        let state = aggregate.aggregatedState
-        let matchingStateInstances = aggregate.instances.filter { $0.primaryState == state }
-        let representative = (rootInstance?.primaryState == state ? rootInstance : nil)
-            ?? matchingStateInstances.first
-            ?? rootInstance
-
-        let reason: String = {
-            if let rootInstance, rootInstance.primaryState == state {
-                return aggregate.rootReason ?? rootInstance.reason
-            }
-            if let representative {
-                return representative.reason
-            }
-            return aggregate.rootReason ?? "unknown"
-        }()
-
-        let cwd = rootInstance?.metadata.cwd?.nonEmptyTrimmed
-            ?? aggregate.instances.lazy.compactMap { $0.metadata.cwd?.nonEmptyTrimmed }.first
-        let workspaceRoot = rootInstance?.metadata.workspaceRoot?.nonEmptyTrimmed
-            ?? aggregate.instances.lazy.compactMap { $0.metadata.workspaceRoot?.nonEmptyTrimmed }.first
-        let project = projectIndex.resolve(workspaceRoot ?? cwd)
-
-        let title = rootInstance?.metadata.title?.nonEmptyTrimmed
-            ?? aggregate.instances.lazy.compactMap { $0.metadata.title?.nonEmptyTrimmed }.first
-            ?? rootInstance?.activitySummary?.nonEmptyTrimmed
-
-        let model = rootInstance?.metadata.model?.nonEmptyTrimmed
-            ?? aggregate.instances.lazy.compactMap { $0.metadata.model?.nonEmptyTrimmed }.first
-        let harnessVersion = rootInstance?.metadata.harnessVersion?.nonEmptyTrimmed
-            ?? aggregate.instances.lazy.compactMap { $0.metadata.harnessVersion?.nonEmptyTrimmed }.first
-
-        let aliveBlockers = aggregate.aliveBlockers
-
-        let summary: String? = {
-            switch state {
-            case .waitingInput:
-                return aliveBlockers.lazy.compactMap { $0.summary?.nonEmptyTrimmed }.first
-                    ?? representative?.activitySummary?.nonEmptyTrimmed
-            case .error:
-                return matchingStateInstances.lazy.compactMap {
-                    $0.errorMessage?.nonEmptyTrimmed ?? $0.errorCode?.nonEmptyTrimmed
-                }.first ?? representative?.activitySummary?.nonEmptyTrimmed
-            default:
-                return rootInstance?.activitySummary?.nonEmptyTrimmed
-                    ?? representative?.activitySummary?.nonEmptyTrimmed
-            }
-        }()
-
-        let stateSince = matchingStateInstances.lazy.map(\.stateSince).min { lhs, rhs in
-            let order = Self.compareTimestampsDescending(lhs, rhs)
-            return order == .orderedSame ? lhs < rhs : order == .orderedAscending
-        } ?? rootInstance?.stateSince ?? aggregate.updatedAt
-        let turnGeneration = rootInstance?.turnGeneration
-            ?? matchingStateInstances.map(\.turnGeneration).max()
-            ?? 0
-        let process = aggregate.activeProcessFingerprint
-
-        let watermark = SessionStateWatermark(
-            state: state,
-            stateSince: stateSince,
-            turnGeneration: turnGeneration
-        )
-        let isAcknowledged = watermark.matchesAcknowledgement(acknowledged)
-
-        self.sessionId = aggregate.sessionId
-        self.nativeSessionId = aggregate.nativeSessionID
-        self.harness = aggregate.harness
+        self.sessionId = projectedSessionId
+        self.nativeSessionId = nativeSessionId
+        self.harness = harness
         self.state = state
-        self.lifecycle = aggregate.isAlive ? .alive : .ended
+        self.lifecycle = lifecycle
         self.reason = reason
-        self.title = Self.resolveTitle(host: host, title: title, project: project, nativeID: aggregate.nativeSessionID)
+        self.title = title
         self.summary = summary
         self.cwd = cwd
         self.workspaceRoot = workspaceRoot
         self.project = project
         self.model = model
         self.harnessVersion = harnessVersion
-        self.updatedAt = aggregate.updatedAt
+        self.updatedAt = updatedAt
         self.stateSince = stateSince
         self.turnGeneration = turnGeneration
-        self.rootInstanceId = aggregate.rootInstanceId
-        self.groupId = aggregate.groupId
-        self.hasDegradedNodes = aggregate.hasDegradedNodes
-        self.countsByState = aggregate.countsByState
-        self.attentionInstances = aggregate.attentionInstances
-        self.pendingBlockers = aliveBlockers
+        self.rootInstanceId = rootInstanceId
+        self.groupId = groupId
+        self.hasDegradedNodes = hasDegradedNodes
+        self.countsByState = countsByState
+        self.attentionInstances = attentionInstances
+        self.pendingBlockers = pendingBlockers
         self.process = process
-        self.instances = aggregate.instances
+        self.instances = instances
         self.host = host
         self.hasPersistentHostEntry = hasPersistentHostEntry
-        let terminalExit = Self.isTerminalExitReason(reason)
-        self.hasUnseenError = (state == .error) && !isAcknowledged
-        self.hasUnseenFinished = (state == .finished && !terminalExit) && !isAcknowledged
-        self.externalLink = externalLink ?? host.deepLink
+        self.hasUnseenError = hasUnseenError
+        self.hasUnseenFinished = hasUnseenFinished
+        self.externalLink = externalLink
     }
 
-    private static func resolveTitle(host: DeckHost, title: String?, project: DeckProject, nativeID: String) -> String {
+    static func resolveTitle(host: DeckHost, title: String?, project: DeckProject, nativeID: String) -> String {
         if let title = host.sessionTitle ?? title?.nonEmptyTrimmed { return title }
         let workspace = project.workspaceName ?? "未命名会话"
         // Read-only plugins may omit titles and prompts for several sessions in one directory.
@@ -580,10 +537,12 @@ public struct ActionIntent: Identifiable, Sendable {
         case new(project: DeckProject)
     }
     public let id = UUID()
+    public let hostKind: DeckHostKind
     public let target: Target
     public let prompt: String
 
-    public init(target: Target, prompt: String) {
+    public init(hostKind: DeckHostKind = .t3, target: Target, prompt: String) {
+        self.hostKind = hostKind
         self.target = target
         self.prompt = prompt
     }

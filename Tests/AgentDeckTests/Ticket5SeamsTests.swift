@@ -1,4 +1,4 @@
-import AgentDeckCore
+@testable import AgentDeckCore
 import Foundation
 import SQLite3
 import XCTest
@@ -41,15 +41,20 @@ final class Ticket5SeamsTests: XCTestCase {
             XCTAssertFalse(statusHost.supportsHostActions)
         }
 
-        // 2. Wire T3SQLiteIdentityReader + HostResolver into DeckStore
-        let t3Reader = T3SQLiteIdentityReader(userdataDirectoryPath: userdataDir.path)
-        let resolver = HostResolver(t3Reader: t3Reader)
+        // 2. Wire single shared T3HostAdapter + HostResolver into DeckStore
+        let t3Host = T3HostAdapter(
+            userdataDirectoryPath: userdataDir.path,
+            applicationDirectories: [],
+            cliSearchPaths: [],
+            system: NoopT3SystemBackend()
+        )
+        let resolver = HostResolver(t3Host: t3Host)
         let prefsStore = PreferenceStore(url: sandbox.appendingPathComponent("preferences.json"))
         let store = DeckStore(
+            t3Host: t3Host,
             persistence: prefsStore,
             defaultProject: nil,
-            hostResolver: resolver,
-            t3AvailabilityDetector: StaticT3AvailabilityDetector(.available(userdataDirectoryPath: userdataDir.path))
+            hostResolver: resolver
         )
 
         // Note: In statev2.sqlite fixture:
@@ -220,7 +225,7 @@ final class Ticket5SeamsTests: XCTestCase {
         ])
 
         let resolver = HostResolver(
-            t3Reader: NoopT3IdentityReader(),
+            t3Host: .noop(),
             codexOriginatorReader: codexReader,
             processInspector: inspector
         )
@@ -554,14 +559,14 @@ final class Ticket5SeamsTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: sandbox) }
 
         // 1. Clean sandbox with no T3 artifacts -> auto-detects unavailable
-        let emptyDetector = LocalT3AvailabilityDetector(
+        let emptyAdapter = T3HostAdapter(
             homeDirectory: fakeHome.path,
             environment: ["PATH": "/nonexistent"],
             applicationDirectories: [fakeApps.path],
             cliSearchPaths: [],
-            bundleURLResolver: { _ in nil }
+            system: NoopT3SystemBackend()
         )
-        let emptySnap = emptyDetector.detect()
+        let emptySnap = emptyAdapter.detectAvailability()
         XCTAssertFalse(emptySnap.isAvailable)
         XCTAssertNil(emptySnap.cliExecutablePath)
         XCTAssertNil(emptySnap.appBundlePath)
@@ -581,17 +586,17 @@ final class Ticket5SeamsTests: XCTestCase {
         let t3DBPath = userdataDir.appendingPathComponent("statev2.sqlite").path
         try Self.createT3StateV2Fixture(at: t3DBPath)
 
-        let presentDetector = LocalT3AvailabilityDetector(
+        let presentAdapter = T3HostAdapter(
             homeDirectory: fakeHome.path,
             environment: ["PATH": "/nonexistent"],
             applicationDirectories: [fakeApps.path],
             cliSearchPaths: [cliURL.path],
-            bundleURLResolver: { _ in nil }
+            system: NoopT3SystemBackend()
         )
-        let detected = presentDetector.detect()
+        let detected = presentAdapter.detectAvailability()
         XCTAssertTrue(detected.isAvailable)
-        XCTAssertEqual(detected.cliExecutablePath, T3Client.normalizePath(cliURL.path))
-        XCTAssertEqual(detected.appBundlePath, T3Client.normalizePath(fakeApps.appendingPathComponent("T3 Code (Beta).app").path))
+        XCTAssertEqual(detected.cliExecutablePath, T3Paths.normalizePath(cliURL.path))
+        XCTAssertEqual(detected.appBundlePath, T3Paths.normalizePath(fakeApps.appendingPathComponent("T3 Code (Beta).app").path))
         XCTAssertEqual(detected.environmentId, "env-auto-77")
 
         // 3. Co-display T3 and non-T3 sessions side-by-side & filter by Host in DeckStore + MenuBarPopover
@@ -600,15 +605,15 @@ final class Ticket5SeamsTests: XCTestCase {
             3200: .init(pid: 3200, ppid: 1, routingEnv: ["CURSOR_TRACE_ID": "cur-1", "TERM_PROGRAM": "vscode"])
         ])
         let resolver = HostResolver(
-            t3Reader: T3SQLiteIdentityReader(userdataDirectoryPath: userdataDir.path),
+            t3Host: presentAdapter,
             processInspector: inspector
         )
         let prefsURL = sandbox.appendingPathComponent("preferences.json")
         let store = DeckStore(
+            t3Host: presentAdapter,
             persistence: PreferenceStore(url: prefsURL),
             defaultProject: nil,
-            hostResolver: resolver,
-            t3AvailabilityDetector: presentDetector
+            hostResolver: resolver
         )
         XCTAssertTrue(store.isT3Enabled, "Auto-detected T3 installation enables T3 integration by default")
 
@@ -709,23 +714,22 @@ final class Ticket5SeamsTests: XCTestCase {
         let inspector = FakeProcessInspector(processes: [
             4100: .init(pid: 4100, ppid: 1, routingEnv: ["TMUX_PANE": "%2", "TMUX": "/tmp/tmux-501/default,1,0"])
         ])
+        let t3Host = T3HostAdapter(
+            userdataDirectoryPath: userdataDir.path,
+            executable: fakeT3CLI.path,
+            applicationDirectories: [],
+            cliSearchPaths: [fakeT3CLI.path]
+        )
         let resolver = HostResolver(
-            t3Reader: T3SQLiteIdentityReader(userdataDirectoryPath: userdataDir.path),
+            t3Host: t3Host,
             processInspector: inspector
         )
         let store = DeckStore(
-            client: T3Client(executable: fakeT3CLI.path, stateDatabasePath: userdataDir.appendingPathComponent("statev2.sqlite").path),
+            t3Host: t3Host,
             persistence: PreferenceStore(url: sandbox.appendingPathComponent("preferences.json")),
             defaultProject: alphaWorkspace.path,
             hostResolver: resolver,
-            hostRouter: router,
-            t3AvailabilityDetector: StaticT3AvailabilityDetector(
-                .available(
-                    cliExecutablePath: fakeT3CLI.path,
-                    userdataDirectoryPath: userdataDir.path,
-                    environmentId: envID
-                )
-            )
+            hostRouter: router
         )
 
         let snapshot = MonitorSnapshot(
@@ -758,7 +762,7 @@ final class Ticket5SeamsTests: XCTestCase {
         let wsOpenOutcome = await store.openNewSessionInHost(workspacePath: alphaProject.path, preferredHost: .t3)
         XCTAssertTrue(wsOpenOutcome.didJump)
         XCTAssertNil(store.intent, "t3 app workspace open must be confirmation-free")
-        XCTAssertEqual(backend.cliCalls.last?.arguments, ["app", T3Client.normalizePath(alphaProject.path)])
+        XCTAssertEqual(backend.cliCalls.last?.arguments, ["app", T3Paths.normalizePath(alphaProject.path)])
 
         // 3. CommandGate-confirmed `t3 thread send` targets T3 `threadId` ("t3-top-claude") and auto-jumps on success
         backend.clearRecorded()
@@ -790,7 +794,7 @@ final class Ticket5SeamsTests: XCTestCase {
 
         let invocationLog = try String(contentsOf: logFile, encoding: .utf8)
         XCTAssertTrue(invocationLog.contains("thread send --json t3-top-claude -|Review latest commit"))
-        XCTAssertTrue(invocationLog.contains("thread start --json \(T3Client.normalizePath(alphaProject.path)) -|Implement new spec"))
+        XCTAssertTrue(invocationLog.contains("thread start --json \(T3Paths.normalizePath(alphaProject.path)) -|Implement new spec"))
 
         // 5. Viewing a non-T3 session hides/blocks Host Actions (`canUseQuickCommandsOnSelection == false`, `prepareSend` rejected)
         store.selectSession(tmuxSession.id)
@@ -811,6 +815,439 @@ final class Ticket5SeamsTests: XCTestCase {
         let disabledOpen = await store.openNewSessionInHost(workspacePath: alphaProject.path, preferredHost: .t3)
         XCTAssertFalse(disabledOpen.didJump)
         XCTAssertTrue(backend.cliCalls.isEmpty)
+    }
+
+    // MARK: - Seam 6: Single WAL-Cached T3HostAdapter Snapshot & Host-Agnostic Lineage Metadata
+
+    @MainActor
+    func testSharedT3HostAdapterServesIdentityCatalogAndProjectsFromSingleWALCachedSnapshot() async throws {
+        let sandbox = FileManager.default.temporaryDirectory
+            .appendingPathComponent("agentdeck-t5-wal-cache-\(UUID().uuidString)", isDirectory: true)
+        let userdataDir = sandbox.appendingPathComponent("userdata", isDirectory: true)
+        let projA = sandbox.appendingPathComponent("RepoA", isDirectory: true)
+        let projB = sandbox.appendingPathComponent("RepoB", isDirectory: true)
+        try FileManager.default.createDirectory(at: userdataDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: projA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: projB, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        try "env-wal-1\n".write(to: userdataDir.appendingPathComponent("environment-id"), atomically: true, encoding: .utf8)
+        let dbPath = userdataDir.appendingPathComponent("statev2.sqlite").path
+        try Self.createT3StateV2Fixture(at: dbPath)
+
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbPath, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let escapedA = projA.path.replacingOccurrences(of: "'", with: "''")
+        let escapedB = projB.path.replacingOccurrences(of: "'", with: "''")
+        XCTAssertEqual(sqlite3_exec(db, """
+            PRAGMA journal_mode=WAL;
+            UPDATE projection_projects SET workspace_root = '\(escapedA)' WHERE project_id = 'proj-alpha';
+            """, nil, nil, nil), SQLITE_OK)
+
+        let t3Host = T3HostAdapter(
+            userdataDirectoryPath: userdataDir.path,
+            applicationDirectories: [],
+            cliSearchPaths: [],
+            system: NoopT3SystemBackend()
+        )
+        let resolver = HostResolver(t3Host: t3Host)
+        let store = DeckStore(
+            t3Host: t3Host,
+            persistence: PreferenceStore(url: sandbox.appendingPathComponent("preferences.json")),
+            defaultProject: nil,
+            hostResolver: resolver
+        )
+        XCTAssertEqual(t3Host.databaseOpenCount, 0)
+
+        // 1. Ingest snapshot -> HostResolver opens statev2.sqlite ONCE to resolve T3 thread identity.
+        store.ingestSnapshot(MonitorSnapshot(
+            capturedAt: "2026-12-21T07:00:00.000Z",
+            sessions: [
+                Self.makeAggregate(sessionId: "claude:native-claude-top", harness: .claude, state: .working, cwd: projA.path)
+            ]
+        ))
+        XCTAssertEqual(t3Host.databaseOpenCount, 1)
+        XCTAssertEqual(store.sessions.first?.host.t3ThreadId, "t3-top-claude")
+
+        // 2. Reading projects via DeckStore + direct readProjects() + repeated identityCatalog() MUST hit the same
+        //    WAL-cached snapshot with ZERO additional SQLite opens while DB + WAL are unchanged!
+        await store.refreshDiscoveredProjects()
+        XCTAssertEqual(store.discoveredProjects.map(\.path), [T3Paths.normalizePath(projA.path)])
+        XCTAssertEqual(t3Host.readProjects().map(\.path), [T3Paths.normalizePath(projA.path)])
+        XCTAssertEqual(t3Host.identityCatalog().match(harness: .claude, nativeSessionIDs: ["native-claude-top"])?.identity.threadId, "t3-top-claude")
+        XCTAssertEqual(t3Host.databaseOpenCount, 1, "Identity catalog and projection_projects must share one WAL-cached SQLite open")
+        XCTAssertFalse(t3Host.needsRefresh)
+
+        // 3. Mutate statev2.sqlite in WAL mode -> needsRefresh flips true and a single reload updates BOTH projects & threads!
+        XCTAssertEqual(sqlite3_exec(db, """
+            INSERT INTO projection_projects VALUES
+              ('proj-beta', 'Beta', '\(escapedB)', '2026-12-21T07:05:00Z', NULL, NULL, '[]');
+            UPDATE orchestration_v2_projection_threads
+              SET title = 'Claude Updated Title' WHERE thread_id = 't3-top-claude';
+            """, nil, nil, nil), SQLITE_OK)
+        XCTAssertTrue(t3Host.needsRefresh)
+
+        await store.refreshDiscoveredProjects()
+        XCTAssertEqual(t3Host.databaseOpenCount, 2, "WAL mutation must trigger exactly one combined SQLite reload")
+        XCTAssertEqual(
+            store.discoveredProjects.map(\.path),
+            [T3Paths.normalizePath(projB.path), T3Paths.normalizePath(projA.path)]
+        )
+        // Even though listProjects() already reloaded the shared WAL cache to generation 2, HostResolver
+        // still reports hasVisitChanges == true until it consumes generation 2 (with zero extra SQLite opens)!
+        XCTAssertTrue(resolver.hasVisitChanges)
+        store.ingestSnapshot(MonitorSnapshot(
+            capturedAt: "2026-12-21T07:05:00.000Z",
+            sessions: [
+                Self.makeAggregate(sessionId: "claude:native-claude-top", harness: .claude, state: .working, cwd: projA.path)
+            ]
+        ))
+        XCTAssertFalse(resolver.hasVisitChanges)
+        XCTAssertEqual(store.sessions.first?.title, "Claude Updated Title")
+        XCTAssertEqual(t3Host.databaseOpenCount, 2)
+
+        // 4. Verify Host-agnostic DeckHost.lineageMetadata drives DeckSession.branchLabel cleanly
+        let topSession = DeckSession(
+            sessionId: "claude:top",
+            state: .working,
+            host: .t3(.init(threadId: "t1", sourceThreadId: "t1"))
+        )
+        XCTAssertNil(topSession.branchLabel)
+        let subagentSession = DeckSession(
+            sessionId: "claude:sub",
+            state: .working,
+            host: .t3(.init(threadId: "t1", sourceThreadId: "sub-1"))
+        )
+        XCTAssertEqual(subagentSession.branchLabel, "子代理")
+        let forkSession = DeckSession(
+            sessionId: "claude:fork",
+            state: .working,
+            host: .t3(.init(threadId: "t2", sourceThreadId: "t2", forkedFromThreadId: "t1", forkedFromTitle: "Main"))
+        )
+        XCTAssertEqual(forkSession.branchLabel, "分支 · 来自 Main")
+        let forkSubagent = DeckSession(
+            sessionId: "claude:fork-sub",
+            state: .working,
+            host: .t3(.init(threadId: "t2", sourceThreadId: "sub-2", forkedFromThreadId: "t1", forkedFromTitle: "Main"))
+        )
+        XCTAssertEqual(forkSubagent.branchLabel, "分支子代理 · 来自 Main")
+    }
+
+    // MARK: - Seam 7 (C8): Authoritative HostDescriptor Registry, Shared Darwin Ancestry/CLI Locator & Local-Substitutable Codex Reader
+
+    @MainActor
+    func testHostDescriptorSingleSourceOfTruthAcrossModelsResolverAndRouter() async throws {
+        // 1. Every DeckHostKind has an authoritative HostDescriptor entry with consistent metadata
+        XCTAssertEqual(Set(HostDescriptor.all.keys), Set(DeckHostKind.allCases))
+        for kind in DeckHostKind.allCases {
+            let desc = kind.descriptor
+            XCTAssertEqual(desc.kind, kind)
+            XCTAssertEqual(kind.displayName, desc.displayName)
+            XCTAssertEqual(kind.shortLabel, desc.shortLabel)
+            XCTAssertEqual(kind.bundleIdentifier, desc.primaryBundleIdentifier)
+            XCTAssertEqual(kind.supportsJumpByDefault, desc.supportsJumpByDefault)
+            XCTAssertEqual(kind.supportsEmptyWorkspaceLaunch, desc.supportsEmptyWorkspaceLaunch)
+            XCTAssertEqual(kind.supportsHostActions, desc.supportsHostActions)
+            if kind.supportsJumpByDefault {
+                XCTAssertNotNil(desc.cli, "\(kind) supports jump and must declare its public CLI spec in HostDescriptor")
+            }
+        }
+
+        // 2. T3Paths delegates directly to DeckHostKind.t3.descriptor
+        XCTAssertEqual(T3Paths.bundleIdentifier, DeckHostKind.t3.bundleIdentifier)
+        XCTAssertEqual(T3Paths.candidateBundleIdentifiers, DeckHostKind.t3.descriptor.allBundleIdentifiers)
+        XCTAssertTrue(DeckHostKind.t3.descriptor.matchesBundleIdentifier("com.t3tools.t3code"))
+        XCTAssertTrue(DeckHostKind.t3.descriptor.matchesBundleIdentifier("com.t3tools.t3code.beta"))
+        XCTAssertTrue(DeckHostKind.t3.descriptor.matchesBundleIdentifier("com.t3tools.t3code-beta"))
+        XCTAssertFalse(DeckHostKind.t3.descriptor.matchesBundleIdentifier("com.t3tools.t3code2"))
+        XCTAssertTrue(DeckHostKind.t3.descriptor.matchesAppName("T3 Code (Beta).app"))
+        XCTAssertEqual(HostDescriptor.descriptor(matchingBundleIdentifier: "com.t3tools.t3code.beta")?.kind, .t3)
+        XCTAssertEqual(HostDescriptor.descriptor(matchingBundleIdentifier: "com.microsoft.VSCodeInsiders")?.kind, .vscode)
+        XCTAssertEqual(HostDescriptor.descriptor(matchingBundleIdentifier: "dev.zed.Zed-Preview")?.kind, .zed)
+
+        // 3. Outer-terminal bundle registry & KERN_PROCARGS2 env whitelist stay unified
+        for expectedOuter in [
+            "com.github.wez.wezterm",
+            "net.kovidgoyal.kitty",
+            "com.cmuxterm.app",
+            "com.googlecode.iterm2",
+            "com.mitchellh.ghostty",
+            "com.apple.Terminal",
+            "io.appmakes.otty",
+            "org.alacritty",
+            "dev.warp.Warp-Stable",
+            "dev.warp.Warp-Preview",
+            "com.todesktop.230313mzl4w4u92",
+            "com.microsoft.VSCode",
+            "com.microsoft.VSCodeInsiders",
+            "dev.zed.Zed",
+            "dev.zed.Zed-Preview"
+        ] {
+            XCTAssertTrue(
+                HostDescriptor.isKnownOuterTerminalBundle(expectedOuter),
+                "\(expectedOuter) must be recognized as an outer terminal container"
+            )
+        }
+        XCTAssertFalse(HostDescriptor.isKnownOuterTerminalBundle("com.t3tools.t3code"))
+        XCTAssertFalse(HostDescriptor.isKnownOuterTerminalBundle("com.openai.codex"))
+        XCTAssertEqual(SysctlProcessInspector.whitelistedEnvKeys, HostDescriptor.whitelistedRoutingEnvKeys)
+        XCTAssertTrue(HostDescriptor.whitelistedRoutingEnvKeys.contains("TMUX_PANE"))
+        XCTAssertTrue(HostDescriptor.whitelistedRoutingEnvKeys.contains("WEZTERM_PANE"))
+        XCTAssertTrue(HostDescriptor.whitelistedRoutingEnvKeys.contains("TERM_PROGRAM"))
+        XCTAssertTrue(HostDescriptor.whitelistedRoutingEnvKeys.contains("__CFBundleIdentifier"))
+
+        // 4. HostResolver classifies alternate editor bundles and additional recognized outer terminals from HostDescriptor
+        let inspector = FakeProcessInspector(processes: [
+            9101: .init(pid: 9101, ppid: 9100, routingEnv: ["TMUX_PANE": "%11", "TMUX": "/tmp/tmux-501/default,1,0"]),
+            9100: .init(pid: 9100, ppid: 1, bundleIdentifier: "dev.warp.Warp-Preview"),
+            9102: .init(pid: 9102, ppid: 1, bundleIdentifier: "com.microsoft.VSCodeInsiders"),
+            9103: .init(pid: 9103, ppid: 1, bundleIdentifier: "dev.zed.Zed-Preview"),
+            9104: .init(pid: 9104, ppid: 1, routingEnv: ["TERM_PROGRAM": "alacritty"]),
+            9105: .init(pid: 9105, ppid: 1, routingEnv: ["TERM_PROGRAM": "WarpTerminal"]),
+            9106: .init(pid: 9106, ppid: 1, bundleIdentifier: "io.appmakes.otty")
+        ])
+        let resolver = HostResolver(t3Host: .noop(), codexOriginatorReader: .disabled, processInspector: inspector)
+        let resolved = resolver.resolveHosts(
+            for: MonitorSnapshot(
+                capturedAt: "2026-12-24T07:00:00Z",
+                sessions: [
+                    Self.makeAggregate(sessionId: "claude:tmux-warp", harness: .claude, state: .working, cwd: "/tmp/w", process: .init(pid: 9101, startedAt: "2026-12-24T06:50:00Z")),
+                    Self.makeAggregate(sessionId: "claude:code-insiders", harness: .claude, state: .working, cwd: "/tmp/ci", process: .init(pid: 9102, startedAt: "2026-12-24T06:50:00Z")),
+                    Self.makeAggregate(sessionId: "claude:zed-preview", harness: .claude, state: .working, cwd: "/tmp/zp", process: .init(pid: 9103, startedAt: "2026-12-24T06:50:00Z")),
+                    Self.makeAggregate(sessionId: "claude:alacritty", harness: .claude, state: .working, cwd: "/tmp/al", process: .init(pid: 9104, startedAt: "2026-12-24T06:50:00Z")),
+                    Self.makeAggregate(sessionId: "claude:warp", harness: .claude, state: .working, cwd: "/tmp/wp", process: .init(pid: 9105, startedAt: "2026-12-24T06:50:00Z")),
+                    Self.makeAggregate(sessionId: "claude:otty", harness: .claude, state: .working, cwd: "/tmp/ot", process: .init(pid: 9106, startedAt: "2026-12-24T06:50:00Z"))
+                ]
+            ),
+            t3Enabled: false
+        )
+        XCTAssertEqual(
+            resolved.hostsBySessionID["claude:tmux-warp"],
+            .tmux(paneId: "%11", socketPath: "/tmp/tmux-501/default", outerAppBundleId: "dev.warp.Warp-Preview")
+        )
+        XCTAssertEqual(resolved.hostsBySessionID["claude:code-insiders"], .vscode(workspacePath: "/tmp/ci"))
+        XCTAssertEqual(resolved.hostsBySessionID["claude:zed-preview"], .zed(workspacePath: "/tmp/zp"))
+        XCTAssertEqual(
+            resolved.hostsBySessionID["claude:alacritty"],
+            .statusOnly(kind: .unknownTerminal, terminalName: "Alacritty", bundleId: "org.alacritty")
+        )
+        XCTAssertEqual(
+            resolved.hostsBySessionID["claude:warp"],
+            .statusOnly(kind: .unknownTerminal, terminalName: "Warp", bundleId: "dev.warp.Warp-Stable")
+        )
+        XCTAssertEqual(
+            resolved.hostsBySessionID["claude:otty"],
+            .statusOnly(kind: .unknownTerminal, terminalName: "Otty", bundleId: "io.appmakes.otty")
+        )
+
+        // 5. HostRouter pulls CLI binary names, candidate paths, and bundle IDs from HostDescriptor
+        let backend = RecordingHostExecutionBackend()
+        let router = HostRouter(backend: backend)
+        _ = await router.jump(
+            to: DeckSession(sessionId: "claude:wez-desc", state: .working, host: .wezterm(paneId: "5", unixSocket: nil)),
+            t3Enabled: true
+        )
+        _ = await router.jump(
+            to: DeckSession(sessionId: "claude:kit-desc", state: .working, host: .kitty(windowId: "8", listenOn: nil)),
+            t3Enabled: true
+        )
+        XCTAssertEqual(
+            backend.resolvedRequests.map(\.name),
+            [
+                DeckHostKind.wezterm.descriptor.cli?.binaryName,
+                DeckHostKind.kitty.descriptor.cli?.binaryName
+            ]
+        )
+        XCTAssertEqual(
+            backend.resolvedRequests.first?.candidates,
+            DeckHostKind.wezterm.descriptor.cli?.candidatePaths()
+        )
+        XCTAssertEqual(
+            backend.resolvedRequests.last?.candidates,
+            DeckHostKind.kitty.descriptor.cli?.candidatePaths()
+        )
+        XCTAssertEqual(
+            backend.activatedBundles,
+            [DeckHostKind.wezterm.bundleIdentifier, DeckHostKind.kitty.bundleIdentifier].compactMap { $0 }
+        )
+    }
+
+    func testSharedExecutableLocatorAndDarwinProcessAncestry() throws {
+        let sandbox = FileManager.default.temporaryDirectory
+            .appendingPathComponent("agentdeck-c8-util-\(UUID().uuidString)", isDirectory: true)
+        let fakeHome = sandbox.appendingPathComponent("home", isDirectory: true)
+        let localBin = fakeHome.appendingPathComponent(".local/bin", isDirectory: true)
+        let pathBin = sandbox.appendingPathComponent("path-bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: localBin, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: pathBin, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        func writeFile(_ url: URL, executable: Bool) throws {
+            try Data("#!/bin/sh\nexit 0\n".utf8).write(to: url)
+            try FileManager.default.setAttributes(
+                [.posixPermissions: executable ? 0o755 : 0o644],
+                ofItemAtPath: url.path
+            )
+        }
+
+        // 1. ExecutableLocator skips non-executable files and resolves PATH fallback when candidates miss
+        let nonExecLocal = localBin.appendingPathComponent("mytool")
+        let execPathTool = pathBin.appendingPathComponent("mytool")
+        try writeFile(nonExecLocal, executable: false)
+        try writeFile(execPathTool, executable: true)
+
+        let resolvedFromPath = ExecutableLocator.resolve(
+            name: "mytool",
+            candidates: ["~/.local/bin/mytool"],
+            environment: ["PATH": pathBin.path],
+            homeDirectory: fakeHome.path,
+            includeDefaultSearchDirectories: false
+        )
+        XCTAssertEqual(resolvedFromPath, DeckProject.normalizePath(execPathTool.path))
+
+        // 2. Explicit ~/ candidate beats PATH when executable
+        try writeFile(nonExecLocal, executable: true)
+        let resolvedFromCandidate = ExecutableLocator.resolve(
+            name: "mytool",
+            candidates: ["~/.local/bin/mytool"],
+            environment: ["PATH": pathBin.path],
+            homeDirectory: fakeHome.path,
+            includeDefaultSearchDirectories: false
+        )
+        XCTAssertEqual(resolvedFromCandidate, DeckProject.normalizePath(nonExecLocal.path))
+
+        // 3. HostDescriptor-backed resolution honors AGENTDECK_T3 override before default candidates
+        let overrideT3 = sandbox.appendingPathComponent("custom-override-t3")
+        try writeFile(overrideT3, executable: true)
+        let resolvedT3 = ExecutableLocator.resolve(
+            for: .t3,
+            environment: ["AGENTDECK_T3": overrideT3.path, "PATH": pathBin.path],
+            homeDirectory: fakeHome.path,
+            includeDefaultSearchDirectories: false
+        )
+        XCTAssertEqual(resolvedT3, DeckProject.normalizePath(overrideT3.path))
+
+        // 4. DarwinProcessAncestry synthetic traversal: normal chain, launchd stop, self-parent, cycles, maxDepth
+        let parents: [Int: Int] = [
+            500: 400,
+            400: 300,
+            300: 1,
+            700: 700,
+            800: 801,
+            801: 802,
+            802: 800
+        ]
+        XCTAssertEqual(
+            DarwinProcessAncestry.ancestorPIDs(startingAt: 500, parentPIDProvider: { parents[$0] }),
+            [500, 400, 300]
+        )
+        XCTAssertEqual(
+            DarwinProcessAncestry.ancestorPIDs(startingAt: 500, maxDepth: 2, parentPIDProvider: { parents[$0] }),
+            [500, 400]
+        )
+        XCTAssertEqual(
+            DarwinProcessAncestry.ancestorPIDs(startingAt: 700, parentPIDProvider: { parents[$0] }),
+            [700]
+        )
+        XCTAssertEqual(
+            DarwinProcessAncestry.ancestorPIDs(startingAt: 800, parentPIDProvider: { parents[$0] }),
+            [800, 801, 802]
+        )
+        XCTAssertEqual(
+            DarwinProcessAncestry.ancestorPIDs(startingAt: 1, parentPIDProvider: { parents[$0] }),
+            []
+        )
+
+        // 5. Live Darwin sysctl(KERN_PROC_PID) check on the current process
+        let currentPID = Int(ProcessInfo.processInfo.processIdentifier)
+        let expectedPPID = Int(getppid())
+        XCTAssertEqual(DarwinProcessAncestry.parentPID(of: currentPID), expectedPPID)
+        XCTAssertNil(DarwinProcessAncestry.parentPID(of: 0))
+        XCTAssertNil(DarwinProcessAncestry.parentPID(of: 1))
+        let liveChain = DarwinProcessAncestry.ancestorPIDs(startingAt: currentPID)
+        XCTAssertEqual(liveChain.first, currentPID)
+        if expectedPPID > 1 {
+            XCTAssertTrue(liveChain.count >= 2 && liveChain[1] == expectedPPID)
+        }
+    }
+
+    func testCodexSQLiteOriginatorReaderLocalSubstitutableWALCacheAndDisabledMode() throws {
+        // 1. Disabled reader performs zero SQLite I/O
+        XCTAssertNil(CodexSQLiteOriginatorReader.disabled.databaseURL)
+        XCTAssertNil(CodexSQLiteOriginatorReader.disabled.databasePath)
+        XCTAssertNil(CodexSQLiteOriginatorReader.disabled.originator(forNativeSessionId: "cx-desktop-1"))
+        XCTAssertEqual(CodexSQLiteOriginatorReader.disabled.databaseOpenCount, 0)
+
+        // 2. Real temporary state_5.sqlite fixture via codexHome & CODEX_HOME environment
+        let sandbox = FileManager.default.temporaryDirectory
+            .appendingPathComponent("agentdeck-c8-codex-\(UUID().uuidString)", isDirectory: true)
+        let codexHome = sandbox.appendingPathComponent("codex-home", isDirectory: true)
+        try FileManager.default.createDirectory(at: codexHome, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        let dbURL = codexHome.appendingPathComponent("state_5.sqlite")
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbURL.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(
+            sqlite3_exec(
+                db,
+                """
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE threads (
+                    id TEXT PRIMARY KEY,
+                    source TEXT,
+                    thread_source TEXT,
+                    originator TEXT,
+                    archived INTEGER DEFAULT 0,
+                    cwd TEXT
+                );
+                INSERT INTO threads VALUES
+                    ('cx-desktop-1', 'app-server', 'desktop', 'Codex Desktop', 0, '/tmp/cx-desk'),
+                    ('cx-t3-1', 'app-server', 't3', 'T3 Code', 0, '/tmp/cx-t3'),
+                    ('cx-tui-1', 'cli', 'tui', 'codex-tui', 0, '/tmp/cx-tui');
+                """,
+                nil, nil, nil
+            ),
+            SQLITE_OK
+        )
+
+        let reader = CodexSQLiteOriginatorReader(codexHome: codexHome)
+        XCTAssertEqual(reader.databasePath, DeckProject.normalizePath(dbURL.path))
+        XCTAssertEqual(reader.originator(forNativeSessionId: "cx-desktop-1"), "Codex Desktop")
+        XCTAssertEqual(reader.originator(forNativeSessionId: "cx-t3-1"), "T3 Code")
+        XCTAssertEqual(reader.originator(forNativeSessionId: "cx-tui-1"), "codex-tui")
+        XCTAssertNil(reader.originator(forNativeSessionId: "missing-id"))
+        XCTAssertEqual(reader.databaseOpenCount, 1, "Repeated lookups must hit the WAL-stamped SQLite cache")
+
+        // 3. WAL mutation reloads cleanly and HostResolver correlates codex_work_desktop -> .codexDesktop
+        XCTAssertEqual(
+            sqlite3_exec(
+                db,
+                "INSERT INTO threads VALUES ('cx-work-2', 'app-server', 'desktop', 'codex_work_desktop', 0, '/tmp/cx-work');",
+                nil, nil, nil
+            ),
+            SQLITE_OK
+        )
+        XCTAssertEqual(reader.originator(forNativeSessionId: "cx-work-2"), "codex_work_desktop")
+        XCTAssertEqual(reader.databaseOpenCount, 2)
+
+        let envReader = CodexSQLiteOriginatorReader.standard(environment: ["CODEX_HOME": codexHome.path])
+        let resolver = HostResolver(t3Host: .noop(), codexOriginatorReader: envReader)
+        let resolved = resolver.resolveHosts(
+            for: MonitorSnapshot(
+                capturedAt: "2026-12-24T07:05:00Z",
+                sessions: [
+                    Self.makeAggregate(sessionId: "codex:cx-work-2", harness: .codex, state: .working, cwd: "/tmp/cx-work")
+                ]
+            ),
+            t3Enabled: false
+        )
+        XCTAssertEqual(
+            resolved.hostsBySessionID["codex:cx-work-2"],
+            .codexDesktop(nativeSessionId: "cx-work-2", workspacePath: "/tmp/cx-work")
+        )
     }
 
     // MARK: - Fixture Builders
@@ -1005,6 +1442,11 @@ private final class RecordingHostExecutionBackend: HostExecutionBackend, @unchec
         let bundleIdentifier: String?
     }
 
+    struct ResolveRequest: Equatable, Sendable {
+        let name: String
+        let candidates: [String]
+    }
+
     private struct CLIStub {
         let executableSuffix: String
         let matchingArg: String
@@ -1013,6 +1455,7 @@ private final class RecordingHostExecutionBackend: HostExecutionBackend, @unchec
 
     private let lock = NSLock()
     private var stubs: [CLIStub] = []
+    private(set) var resolvedRequests: [ResolveRequest] = []
     private(set) var cliCalls: [CLICall] = []
     private(set) var openedURLs: [URLOpenCall] = []
     private(set) var activatedBundles: [String] = []
@@ -1026,6 +1469,7 @@ private final class RecordingHostExecutionBackend: HostExecutionBackend, @unchec
 
     func clearRecorded() {
         lock.withLock {
+            resolvedRequests.removeAll()
             cliCalls.removeAll()
             openedURLs.removeAll()
             activatedBundles.removeAll()
@@ -1034,7 +1478,10 @@ private final class RecordingHostExecutionBackend: HostExecutionBackend, @unchec
     }
 
     func resolveExecutable(named name: String, candidates: [String]) -> String? {
-        "/mock/bin/\(name)"
+        lock.withLock {
+            resolvedRequests.append(ResolveRequest(name: name, candidates: candidates))
+        }
+        return "/mock/bin/\(name)"
     }
 
     func runCLI(

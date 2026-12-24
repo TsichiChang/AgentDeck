@@ -1,4 +1,3 @@
-import AppKit
 import Darwin
 import Foundation
 import SQLite3
@@ -278,148 +277,146 @@ public enum SubprocessRunner {
     }
 }
 
-// MARK: - Centralized T3 Code Installation & Data Path Discovery
+// MARK: - Shared CLI Executable Locator & Darwin Process Ancestry Utilities
 
-public enum T3Paths {
-    public static let bundleIdentifier = "com.t3tools.t3code"
-
-    public static func normalizePath(_ raw: String) -> String {
-        DeckProject.normalizePath(raw)
-    }
-
-    public static func matchesT3BundleIdentifier(_ raw: String?) -> Bool {
-        guard let trimmed = raw?.nonEmptyTrimmed?.lowercased() else { return false }
-        return trimmed == bundleIdentifier || trimmed.hasPrefix(bundleIdentifier + ".") || trimmed.hasPrefix(bundleIdentifier + "-")
-    }
-
-    public static func matchesT3AppName(_ raw: String?) -> Bool {
-        guard let trimmed = raw?.nonEmptyTrimmed else { return false }
-        return trimmed.localizedCaseInsensitiveContains("T3 Code")
-    }
-
-    public static func cliCandidates(
+public enum ExecutableLocator {
+    /// Resolves a CLI executable by checking explicit `candidates` first (expanding leading `~/`
+    /// against `homeDirectory`), then searching `environment["PATH"]` and optionally canonical
+    /// fallback search directories via `SubprocessRunner.defaultSearchDirectories`.
+    public static func resolve(
+        name: String,
+        candidates: [String] = [],
+        environment: [String: String] = ProcessInfo.processInfo.environment,
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> [String] {
-        let normalizedHome = normalizePath(homeDirectory)
-        var list: [String] = []
+        includeDefaultSearchDirectories: Bool = true,
+        prependDefaultSearchDirectories: Bool = true,
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) -> String? {
+        let normalizedHome = DeckProject.normalizePath(homeDirectory)
         var seen = Set<String>()
 
-        func append(_ raw: String?) {
-            guard let trimmed = raw?.nonEmptyTrimmed else { return }
-            let normalized = normalizePath(trimmed)
-            if seen.insert(normalized).inserted {
-                list.append(normalized)
+        func expand(_ raw: String) -> String? {
+            guard let trimmed = raw.nonEmptyTrimmed else { return nil }
+            let expanded: String
+            if trimmed == "~" {
+                expanded = normalizedHome
+            } else if trimmed.hasPrefix("~/") {
+                expanded = normalizedHome + "/" + trimmed.dropFirst(2)
+            } else {
+                expanded = trimmed
+            }
+            return DeckProject.normalizePath(expanded)
+        }
+
+        func check(_ rawPath: String) -> String? {
+            guard let path = expand(rawPath), seen.insert(path).inserted else { return nil }
+            return isExecutable(path) ? path : nil
+        }
+
+        for raw in candidates {
+            if let found = check(raw) {
+                return found
             }
         }
 
-        append(environment["AGENTDECK_T3"])
-        for fixed in [
-            "\(normalizedHome)/.local/bin/t3",
-            "\(normalizedHome)/.t3/bin/t3",
-            "/opt/homebrew/bin/t3",
-            "/usr/local/bin/t3"
-        ] {
-            append(fixed)
-        }
-        if let pathEnv = environment["PATH"]?.nonEmptyTrimmed {
-            for dir in pathEnv.split(separator: ":") where !dir.isEmpty {
-                append(URL(fileURLWithPath: (String(dir) as NSString).expandingTildeInPath).appendingPathComponent("t3").path)
-            }
-        }
-        return list
-    }
+        guard let cleanName = name.nonEmptyTrimmed else { return nil }
 
-    public static func resolveCLIExecutable(
-        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        explicitCandidates: [String]? = nil
-    ) -> String? {
-        let fm = FileManager.default
-        let candidates = (explicitCandidates ?? cliCandidates(homeDirectory: homeDirectory, environment: environment))
-            .map(normalizePath)
-        return candidates.first { fm.isExecutableFile(atPath: $0) }
-    }
-
-    public static func resolveAppBundleURL(
-        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
-        applicationDirectories: [String]? = nil,
-        includeRunningApplications: Bool = true,
-        bundleURLResolver: (@Sendable (String) -> URL?)? = nil
-    ) -> URL? {
-        let fm = FileManager.default
-        let normalizedHome = normalizePath(homeDirectory)
-
-        if includeRunningApplications {
-            if let running = NSWorkspace.shared.runningApplications.first(where: {
-                matchesT3BundleIdentifier($0.bundleIdentifier) || matchesT3AppName($0.localizedName)
-            }), let url = running.bundleURL {
-                return url
-            }
+        let searchDirs: [String]
+        if includeDefaultSearchDirectories {
+            searchDirs = SubprocessRunner.defaultSearchDirectories(
+                homeDirectory: normalizedHome,
+                existingPATH: environment["PATH"],
+                prependDefaults: prependDefaultSearchDirectories
+            )
+        } else if let pathEnv = environment["PATH"]?.nonEmptyTrimmed {
+            searchDirs = pathEnv.split(separator: ":").map(String.init)
+        } else {
+            searchDirs = []
         }
 
-        let resolver = bundleURLResolver ?? { bundleID in
-            NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
-        }
-        for candidateBundleID in [bundleIdentifier, "\(bundleIdentifier).beta", "\(bundleIdentifier)-beta"] {
-            if let resolved = resolver(candidateBundleID) {
-                return URL(fileURLWithPath: normalizePath(resolved.path))
-            }
-        }
-
-        let appDirs = applicationDirectories ?? [
-            "/Applications",
-            URL(fileURLWithPath: normalizedHome).appendingPathComponent("Applications").path
-        ]
-        for dir in appDirs {
-            let normalizedDir = normalizePath(dir)
-            guard let items = try? fm.contentsOfDirectory(atPath: normalizedDir) else { continue }
-            for item in items.sorted() where item.hasSuffix(".app") {
-                let fullPath = URL(fileURLWithPath: normalizedDir).appendingPathComponent(item).path
-                var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: fullPath, isDirectory: &isDir), isDir.boolValue else { continue }
-                if matchesT3AppName(item) {
-                    return URL(fileURLWithPath: normalizePath(fullPath))
-                }
-                let plistPath = URL(fileURLWithPath: fullPath).appendingPathComponent("Contents/Info.plist").path
-                if let dict = NSDictionary(contentsOfFile: plistPath) as? [String: Any],
-                   let cfBundleId = dict["CFBundleIdentifier"] as? String,
-                   matchesT3BundleIdentifier(cfBundleId) {
-                    return URL(fileURLWithPath: normalizePath(fullPath))
-                }
+        for dir in searchDirs {
+            guard let expandedDir = expand(dir) else { continue }
+            let full = URL(fileURLWithPath: expandedDir).appendingPathComponent(cleanName).path
+            if let found = check(full) {
+                return found
             }
         }
         return nil
     }
 
-    public static func userdataDirectoryPath(
+    /// Resolves a Host's canonical CLI executable using its authoritative `HostDescriptor.CLISpec`.
+    public static func resolve(
+        for hostKind: DeckHostKind,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> String {
-        let normalizedHome = normalizePath(homeDirectory)
-        let base = environment["T3CODE_HOME"]?.nonEmptyTrimmed
-            ?? URL(fileURLWithPath: normalizedHome).appendingPathComponent(".t3").path
-        return normalizePath(URL(fileURLWithPath: base).appendingPathComponent("userdata").path)
+        includeDefaultSearchDirectories: Bool = true,
+        prependDefaultSearchDirectories: Bool = true,
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) -> String? {
+        guard let cli = hostKind.descriptor.cli else { return nil }
+        return resolve(
+            name: cli.binaryName,
+            candidates: cli.candidatePaths(homeDirectory: homeDirectory, environment: environment),
+            environment: environment,
+            homeDirectory: homeDirectory,
+            includeDefaultSearchDirectories: includeDefaultSearchDirectories,
+            prependDefaultSearchDirectories: prependDefaultSearchDirectories,
+            isExecutable: isExecutable
+        )
+    }
+}
+
+/// Shared zero-TCC Darwin `sysctl(KERN_PROC_PID)` parent-PID query and bounded, cycle-safe
+/// ancestor traversal used by both `HostResolver` and `HostRouter`.
+public enum DarwinProcessAncestry {
+    public static let defaultMaxDepth = 16
+
+    /// Queries Darwin `sysctl(KERN_PROC_PID)` for the parent PID (`e_ppid`) of `pid`,
+    /// returning `nil` when `pid <= 1` or the process no longer exists.
+    public static func parentPID(of pid: Int) -> Int? {
+        guard pid > 1 else { return nil }
+        var kinfo = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, Int32(pid)]
+        guard sysctl(&mib, 4, &kinfo, &size, nil, 0) == 0, size > 0 else {
+            return nil
+        }
+        return Int(kinfo.kp_eproc.e_ppid)
     }
 
-    public static func stateDatabasePath(
-        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> String {
-        URL(fileURLWithPath: userdataDirectoryPath(homeDirectory: homeDirectory, environment: environment))
-            .appendingPathComponent("statev2.sqlite").path
+    /// Walks `startPID` and its ancestor PIDs in order, bounded by `maxDepth` and protected against cycles.
+    /// `step(pid)` processes `pid` and returns the next parent PID to continue walking, or `nil` to stop.
+    public static func walk(
+        startingAt startPID: Int,
+        maxDepth: Int = defaultMaxDepth,
+        step: (Int) -> Int?
+    ) {
+        guard maxDepth > 0 else { return }
+        var currentPID = startPID
+        var visited = Set<Int>()
+        var depth = 0
+        while currentPID > 1 && depth < maxDepth && visited.insert(currentPID).inserted {
+            guard let nextPID = step(currentPID), nextPID > 1, nextPID != currentPID else {
+                break
+            }
+            currentPID = nextPID
+            depth += 1
+        }
     }
 
-    public static func environmentIdPath(
-        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> String {
-        URL(fileURLWithPath: userdataDirectoryPath(homeDirectory: homeDirectory, environment: environment))
-            .appendingPathComponent("environment-id").path
-    }
-
-    public static func readEnvironmentId(at path: String) -> String? {
-        (try? String(contentsOfFile: path, encoding: .utf8))?.nonEmptyTrimmed
+    /// Collects `[startPID, ppid, pppid, ...]` up to `maxDepth` using `parentPIDProvider`
+    /// (defaulting to Darwin `sysctl(KERN_PROC_PID)`).
+    public static func ancestorPIDs(
+        startingAt startPID: Int,
+        maxDepth: Int = defaultMaxDepth,
+        parentPIDProvider: (Int) -> Int? = parentPID(of:)
+    ) -> [Int] {
+        var chain: [Int] = []
+        walk(startingAt: startPID, maxDepth: maxDepth) { pid in
+            chain.append(pid)
+            return parentPIDProvider(pid)
+        }
+        return chain
     }
 }
 
@@ -449,9 +446,14 @@ final class ReadOnlySQLiteSnapshotCache<Value: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
     private var lastStamps: [SQLiteFileStamp]?
     private var cachedValue: Value
+    private var _generation: UInt64 = 0
 
     init(initialValue: Value) {
         self.cachedValue = initialValue
+    }
+
+    var generation: UInt64 {
+        lock.withLock { _generation }
     }
 
     func needsRefresh(watchedPaths: [String]) -> Bool {
@@ -460,15 +462,20 @@ final class ReadOnlySQLiteSnapshotCache<Value: Sendable>: @unchecked Sendable {
     }
 
     func value(watchedPaths: [String], reload: () -> Value) -> Value {
+        valueWithGeneration(watchedPaths: watchedPaths, reload: reload).value
+    }
+
+    func valueWithGeneration(watchedPaths: [String], reload: () -> Value) -> (value: Value, generation: UInt64) {
         let stamps = watchedPaths.map(SQLiteFileStamp.inspect)
         return lock.withLock {
             if lastStamps == stamps {
-                return cachedValue
+                return (cachedValue, _generation)
             }
             let loaded = reload()
             lastStamps = stamps
             cachedValue = loaded
-            return loaded
+            _generation &+= 1
+            return (loaded, _generation)
         }
     }
 

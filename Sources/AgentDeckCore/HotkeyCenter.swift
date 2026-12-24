@@ -21,75 +21,137 @@ public struct SystemSymbolicHotKey: Equatable, Hashable, Sendable {
     }
 }
 
-public protocol SymbolicHotKeyProviding: Sendable {
-    func enabledSymbolicHotKeys() -> [SystemSymbolicHotKey]
-}
+public struct HotkeyRecordingRejection: Equatable, Sendable {
+    public let target: DeckHotkeyTarget
+    public let message: String
 
-public struct NoopSymbolicHotKeyProvider: SymbolicHotKeyProviding {
-    public init() {}
-    public func enabledSymbolicHotKeys() -> [SystemSymbolicHotKey] { [] }
-}
-
-/// Reads enabled macOS system shortcuts via Carbon `CopySymbolicHotKeys` (Spotlight, Mission Control, Screenshots, etc.).
-public struct MacSymbolicHotKeyProvider: SymbolicHotKeyProviding {
-    public init() {}
-
-    public func enabledSymbolicHotKeys() -> [SystemSymbolicHotKey] {
-        var unmanagedArray: Unmanaged<CFArray>?
-        let status = CopySymbolicHotKeys(&unmanagedArray)
-        guard status == noErr,
-              let cfArray = unmanagedArray?.takeRetainedValue() as? [[String: Any]] else {
-            return []
-        }
-        var results: [SystemSymbolicHotKey] = []
-        results.reserveCapacity(cfArray.count)
-        for entry in cfArray {
-            let enabled = (entry[kHISymbolicHotKeyEnabled as String] as? Bool) ?? false
-            guard enabled,
-                  let rawCode = entry[kHISymbolicHotKeyCode as String] as? Int,
-                  rawCode >= 0,
-                  rawCode <= Int(HotkeyShortcut.maxSupportedCarbonKeyCode),
-                  let rawMods = entry[kHISymbolicHotKeyModifiers as String] as? Int else {
-                continue
-            }
-            results.append(
-                SystemSymbolicHotKey(
-                    keyCode: UInt16(rawCode),
-                    carbonModifiers: UInt32(truncatingIfNeeded: rawMods),
-                    enabled: true
-                )
-            )
-        }
-        return results
+    public init(target: DeckHotkeyTarget, message: String) {
+        self.target = target
+        self.message = message
     }
 }
 
+public enum HotkeyConflictKind: Equatable, Sendable {
+    case inAppDuplicate(conflictingTarget: DeckHotkeyTarget, conflictingTitle: String)
+    case reservedAppMenuShortcut(description: String)
+    case systemSymbolicHotKey(description: String)
+    case carbonRegistrationFailed(status: Int32, message: String)
+
+    public var message: String {
+        switch self {
+        case .inAppDuplicate(_, let title):
+            "与「\(title)」快捷键冲突，请先解除原绑定或更换按键。"
+        case .reservedAppMenuShortcut(let description):
+            description
+        case .systemSymbolicHotKey(let description):
+            description
+        case .carbonRegistrationFailed(_, let message):
+            message
+        }
+    }
+
+    var isCarbonRegistrationFailure: Bool {
+        if case .carbonRegistrationFailed = self { return true }
+        return false
+    }
+}
+
+public enum HotkeyBindOutcome: Equatable, Sendable {
+    case bound(HotkeyShortcut)
+    case unbound
+    case rejected(HotkeyConflictKind)
+}
+
+/// Unified platform port owned by `HotkeyCenter` covering:
+/// 1. Global Carbon hotkey registration & press dispatch (`RegisterEventHotKey`, zero-TCC)
+/// 2. Reading macOS system symbolic hotkey conflicts (`CopySymbolicHotKeys`)
+/// 3. Suspending/restoring system symbolic hotkeys during recording (`PushSymbolicHotKeyMode`/`PopSymbolicHotKeyMode`)
+/// 4. Installing/removing the local keyDown event monitor for interactive shortcut recording
 @MainActor
-public protocol CarbonHotkeyRegistering: AnyObject {
+public protocol HotkeyPlatformBackend: AnyObject {
     var onHotKeyPressed: ((HotkeyRegistrationToken) -> Void)? { get set }
+
     func registerHotKey(token: HotkeyRegistrationToken, keyCode: UInt16, carbonModifiers: UInt32) -> OSStatus
     func unregisterHotKey(token: HotkeyRegistrationToken)
     func unregisterAll()
+
+    func enabledSymbolicHotKeys() -> [SystemSymbolicHotKey]
+    func suspendSystemSymbolicHotKeys()
+    func resumeSystemSymbolicHotKeys()
+
+    /// Installs (or replaces) a local keyDown event monitor for interactive shortcut recording.
+    /// The handler returns `true` when the event is consumed by recording, or `false` to pass it through.
+    func installKeyDownMonitor(_ handler: @escaping @MainActor (HotkeyRecordedKeyEvent) -> Bool)
+    func removeKeyDownMonitor()
 }
 
+/// Default safe no-op backend for headless environments and unit tests that do not need custom stubbing.
 @MainActor
-public final class NoopCarbonHotkeyRegistrar: CarbonHotkeyRegistering {
+public final class NoopHotkeyPlatformBackend: HotkeyPlatformBackend {
     public var onHotKeyPressed: ((HotkeyRegistrationToken) -> Void)?
+    public private(set) var isSymbolicHotKeysSuspended: Bool = false
+    public private(set) var suspendCount: Int = 0
+    public private(set) var resumeCount: Int = 0
+    public private(set) var hasKeyDownMonitor: Bool = false
+
     public init() {}
-    public func registerHotKey(token: HotkeyRegistrationToken, keyCode: UInt16, carbonModifiers: UInt32) -> OSStatus { noErr }
+
+    public func registerHotKey(token: HotkeyRegistrationToken, keyCode: UInt16, carbonModifiers: UInt32) -> OSStatus {
+        noErr
+    }
+
     public func unregisterHotKey(token: HotkeyRegistrationToken) {}
     public func unregisterAll() {}
+    public func enabledSymbolicHotKeys() -> [SystemSymbolicHotKey] { [] }
+
+    public func suspendSystemSymbolicHotKeys() {
+        guard !isSymbolicHotKeysSuspended else { return }
+        isSymbolicHotKeysSuspended = true
+        suspendCount += 1
+    }
+
+    public func resumeSystemSymbolicHotKeys() {
+        guard isSymbolicHotKeysSuspended else { return }
+        isSymbolicHotKeysSuspended = false
+        resumeCount += 1
+    }
+
+    public func installKeyDownMonitor(_ handler: @escaping @MainActor (HotkeyRecordedKeyEvent) -> Bool) {
+        hasKeyDownMonitor = true
+    }
+
+    public func removeKeyDownMonitor() {
+        hasKeyDownMonitor = false
+    }
 }
 
-/// Production Carbon `RegisterEventHotKey` / `UnregisterEventHotKey` registrar (`kEventHotKeyExclusive`, zero TCC required).
+/// Live macOS backend combining Carbon HIToolbox (`RegisterEventHotKey`, `CopySymbolicHotKeys`,
+/// `PushSymbolicHotKeyMode`/`PopSymbolicHotKeyMode`) and `NSEvent.addLocalMonitorForEvents`.
 @MainActor
-public final class MacCarbonHotkeyRegistrar: CarbonHotkeyRegistering {
+public final class MacHotkeyPlatformBackend: HotkeyPlatformBackend {
     private static let signature: OSType = 0x4147_444B // 'AGDK'
     public var onHotKeyPressed: ((HotkeyRegistrationToken) -> Void)?
-    private var handlerRef: EventHandlerRef?
-    private var refsByToken: [HotkeyRegistrationToken: EventHotKeyRef] = [:]
+    nonisolated(unsafe) private var handlerRef: EventHandlerRef?
+    nonisolated(unsafe) private var refsByToken: [HotkeyRegistrationToken: EventHotKeyRef] = [:]
+    nonisolated(unsafe) private var symbolicModeToken: UnsafeMutableRawPointer?
+    nonisolated(unsafe) private var keyDownMonitor: Any?
 
     public init() {}
+
+    deinit {
+        if let token = symbolicModeToken {
+            PopSymbolicHotKeyMode(token)
+        }
+        for (_, ref) in refsByToken {
+            UnregisterEventHotKey(ref)
+        }
+        if let handlerRef {
+            RemoveEventHandler(handlerRef)
+        }
+        if let monitor = keyDownMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+    }
 
     private func ensureEventHandlerInstalled() -> OSStatus {
         if handlerRef != nil { return noErr }
@@ -112,7 +174,7 @@ public final class MacCarbonHotkeyRegistrar: CarbonHotkeyRegistering {
                     nil,
                     &hotKeyID
                 )
-                guard err == noErr, hotKeyID.signature == MacCarbonHotkeyRegistrar.signature else {
+                guard err == noErr, hotKeyID.signature == MacHotkeyPlatformBackend.signature else {
                     return OSStatus(eventNotHandledErr)
                 }
                 let rawContext = UInt(bitPattern: context)
@@ -120,7 +182,7 @@ public final class MacCarbonHotkeyRegistrar: CarbonHotkeyRegistering {
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
                         guard let ptr = UnsafeMutableRawPointer(bitPattern: rawContext) else { return }
-                        let owner = Unmanaged<MacCarbonHotkeyRegistrar>.fromOpaque(ptr).takeUnretainedValue()
+                        let owner = Unmanaged<MacHotkeyPlatformBackend>.fromOpaque(ptr).takeUnretainedValue()
                         owner.onHotKeyPressed?(token)
                     }
                 }
@@ -178,89 +240,67 @@ public final class MacCarbonHotkeyRegistrar: CarbonHotkeyRegistering {
             self.handlerRef = nil
         }
     }
-}
 
-public enum HotkeyConflictKind: Equatable, Sendable {
-    case inAppDuplicate(conflictingTarget: DeckHotkeyTarget, conflictingTitle: String)
-    case reservedAppMenuShortcut(description: String)
-    case systemSymbolicHotKey(description: String)
-    case carbonRegistrationFailed(status: Int32, message: String)
-
-    public var message: String {
-        switch self {
-        case .inAppDuplicate(_, let title):
-            "与「\(title)」快捷键冲突，请先解除原绑定或更换按键。"
-        case .reservedAppMenuShortcut(let description):
-            description
-        case .systemSymbolicHotKey(let description):
-            description
-        case .carbonRegistrationFailed(_, let message):
-            message
+    public func enabledSymbolicHotKeys() -> [SystemSymbolicHotKey] {
+        var unmanagedArray: Unmanaged<CFArray>?
+        let status = CopySymbolicHotKeys(&unmanagedArray)
+        guard status == noErr,
+              let cfArray = unmanagedArray?.takeRetainedValue() as? [[String: Any]] else {
+            return []
         }
+        var results: [SystemSymbolicHotKey] = []
+        results.reserveCapacity(cfArray.count)
+        for entry in cfArray {
+            let enabled = (entry[kHISymbolicHotKeyEnabled as String] as? Bool) ?? false
+            guard enabled,
+                  let rawCode = entry[kHISymbolicHotKeyCode as String] as? Int,
+                  rawCode >= 0,
+                  rawCode <= Int(HotkeyShortcut.maxSupportedCarbonKeyCode),
+                  let rawMods = entry[kHISymbolicHotKeyModifiers as String] as? Int else {
+                continue
+            }
+            results.append(
+                SystemSymbolicHotKey(
+                    keyCode: UInt16(rawCode),
+                    carbonModifiers: UInt32(truncatingIfNeeded: rawMods),
+                    enabled: true
+                )
+            )
+        }
+        return results
     }
-}
-
-public enum HotkeyBindOutcome: Equatable, Sendable {
-    case bound(HotkeyShortcut)
-    case unbound
-    case rejected(HotkeyConflictKind)
-}
-
-/// Manages macOS `PushSymbolicHotKeyMode(kHIHotKeyModeAllDisabled)` / `PopSymbolicHotKeyMode` cleanly
-/// across interactive shortcut recording sessions so closing or minimizing Settings can never leak
-/// disabled system symbolic hotkeys (Spotlight, Screenshots, Mission Control).
-@MainActor
-public protocol SymbolicHotKeyModeManaging: AnyObject {
-    func suspendSystemSymbolicHotKeys()
-    func resumeSystemSymbolicHotKeys()
-}
-
-@MainActor
-public final class NoopSymbolicHotKeyModeManager: SymbolicHotKeyModeManaging {
-    public private(set) var isSuspended: Bool = false
-    public private(set) var suspendCount: Int = 0
-    public private(set) var resumeCount: Int = 0
-
-    public init() {}
 
     public func suspendSystemSymbolicHotKeys() {
-        guard !isSuspended else { return }
-        isSuspended = true
-        suspendCount += 1
+        guard symbolicModeToken == nil else { return }
+        symbolicModeToken = PushSymbolicHotKeyMode(OptionBits(kHIHotKeyModeAllDisabled))
     }
 
     public func resumeSystemSymbolicHotKeys() {
-        guard isSuspended else { return }
-        isSuspended = false
-        resumeCount += 1
-    }
-}
-
-@MainActor
-public final class MacSymbolicHotKeyModeManager: SymbolicHotKeyModeManaging {
-    nonisolated(unsafe) private var token: UnsafeMutableRawPointer?
-
-    public init() {}
-
-    public func suspendSystemSymbolicHotKeys() {
-        guard token == nil else { return }
-        token = PushSymbolicHotKeyMode(OptionBits(kHIHotKeyModeAllDisabled))
-    }
-
-    public func resumeSystemSymbolicHotKeys() {
-        guard let current = token else { return }
-        token = nil
+        guard let current = symbolicModeToken else { return }
+        symbolicModeToken = nil
         PopSymbolicHotKeyMode(current)
     }
 
-    deinit {
-        if let token {
-            PopSymbolicHotKeyMode(token)
+    public func installKeyDownMonitor(_ handler: @escaping @MainActor (HotkeyRecordedKeyEvent) -> Bool) {
+        removeKeyDownMonitor()
+        keyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { event in
+            let recorded = HotkeyRecordedKeyEvent(event: event)
+            let consumed = MainActor.assumeIsolated {
+                handler(recorded)
+            }
+            return consumed ? nil : event
         }
+    }
+
+    public func removeKeyDownMonitor() {
+        guard let current = keyDownMonitor else { return }
+        keyDownMonitor = nil
+        NSEvent.removeMonitor(current)
     }
 }
 
-/// Manages 3-layer global hotkey validation, Carbon registration lifecycle, recorder suspension, and silent action dispatch.
+/// Manages 3-layer global hotkey validation, Carbon registration lifecycle, interactive shortcut recording
+/// (including monitor lifecycle and system symbolic hotkey suspension), and silent action dispatch.
 @MainActor
 public final class HotkeyCenter: ObservableObject {
     @Published public private(set) var issuesByTarget: [DeckHotkeyTarget: HotkeyConflictKind] = [:]
@@ -268,12 +308,12 @@ public final class HotkeyCenter: ObservableObject {
     @Published public private(set) var lastFeedback: String?
     @Published public private(set) var isRecordingSuspended: Bool = false
     @Published public private(set) var activeRecordingTarget: DeckHotkeyTarget? = nil
+    @Published public private(set) var recordingRejection: HotkeyRecordingRejection? = nil
 
     public let store: DeckStore
-    private let registrar: any CarbonHotkeyRegistering
-    private let symbolicProvider: any SymbolicHotKeyProviding
-    private let symbolicModeManager: any SymbolicHotKeyModeManaging
-    private var activeRecorderCleanup: (() -> Void)?
+    private let backend: any HotkeyPlatformBackend
+    private var hasInstalledKeyDownMonitor = false
+    private var activeRecordingCommitHandler: ((HotkeyShortcut?, HotkeyBindOutcome) -> Void)?
     private var tokenByTarget: [DeckHotkeyTarget: HotkeyRegistrationToken] = [:]
     private var comboByToken: [HotkeyRegistrationToken: HotkeyKeyCombo] = [:]
     private var nextToken: HotkeyRegistrationToken = 1
@@ -281,6 +321,7 @@ public final class HotkeyCenter: ObservableObject {
     public var onSummonQuickSwitcher: (() -> Void)?
     public var onToggleDashboard: (() -> Void)?
     public var onPresentCommandConfirmation: ((ActionIntent) -> Void)?
+    public var onRecordingCommitted: ((DeckHotkeyTarget, HotkeyShortcut?, HotkeyBindOutcome) -> Void)?
 
     private static let reservedAppMenuCombos: Set<HotkeyKeyCombo> = [
         HotkeyShortcut(keyCode: UInt16(kVK_ANSI_Q), modifiers: [.command]).combo,
@@ -305,73 +346,154 @@ public final class HotkeyCenter: ObservableObject {
 
     public init(
         store: DeckStore,
-        registrar: any CarbonHotkeyRegistering = NoopCarbonHotkeyRegistrar(),
-        symbolicProvider: any SymbolicHotKeyProviding = NoopSymbolicHotKeyProvider(),
-        symbolicModeManager: any SymbolicHotKeyModeManaging = NoopSymbolicHotKeyModeManager()
+        backend: any HotkeyPlatformBackend = NoopHotkeyPlatformBackend()
     ) {
         self.store = store
-        self.registrar = registrar
-        self.symbolicProvider = symbolicProvider
-        self.symbolicModeManager = symbolicModeManager
-        self.registrar.onHotKeyPressed = { [weak self] token in
+        self.backend = backend
+        self.backend.onHotKeyPressed = { [weak self] token in
             self?.handlePressed(token: token)
         }
     }
 
-    /// Temporarily unregisters active Carbon `EventHotKeyRef`s and suspends macOS system symbolic hotkeys
-    /// during interactive key recording so pressing an already-bound shortcut reaches the recorder's local
-    /// event monitor (for Layer-1 conflict feedback) instead of firing the active hotkey action, restoring
-    /// registrations and system symbolic hotkeys when recording finishes, cancels, or the Settings window closes.
-    public func setRecordingSuspended(_ suspended: Bool) {
-        guard isRecordingSuspended != suspended else { return }
-        isRecordingSuspended = suspended
-        if suspended {
-            unregisterAll()
-            symbolicModeManager.suspendSystemSymbolicHotKeys()
-        } else {
-            let cleanup = activeRecorderCleanup
-            activeRecorderCleanup = nil
-            cleanup?()
-            activeRecordingTarget = nil
-            symbolicModeManager.resumeSystemSymbolicHotKeys()
-            let existingIssues = issuesByTarget
-            sync()
-            if !existingIssues.isEmpty {
-                var merged = issuesByTarget
-                for (target, issue) in existingIssues where merged[target] == nil {
-                    merged[target] = issue
-                }
-                issuesByTarget = merged
-            }
+    public func recordingRejection(for target: DeckHotkeyTarget) -> String? {
+        guard let rejection = recordingRejection, rejection.target == target else { return nil }
+        return rejection.message
+    }
+
+    public func noticeMessage(for outcome: HotkeyBindOutcome, target: DeckHotkeyTarget) -> String {
+        switch outcome {
+        case .bound(let bound):
+            return "已绑定 \(bound.displayString) → \(title(for: target))"
+        case .unbound:
+            return "已解除「\(title(for: target))」快捷键"
+        case .rejected(let conflict):
+            return conflict.message
         }
     }
 
-    /// Coordinates a single active `ShortcutRecorderButton` across Settings while suspending Carbon and symbolic hotkeys.
-    public func beginRecording(for target: DeckHotkeyTarget, onCleanup: (() -> Void)? = nil) {
-        let previousCleanup = activeRecorderCleanup
-        activeRecorderCleanup = nil
-        previousCleanup?()
+    /// Starts an interactive shortcut recording session for `target`.
+    /// Owns the single local keyDown monitor, suspends active Carbon hotkeys and macOS system symbolic
+    /// hotkeys once across target switches, and auto-clears any prior recording rejection.
+    public func beginRecording(
+        for target: DeckHotkeyTarget,
+        onCommit: ((HotkeyShortcut?, HotkeyBindOutcome) -> Void)? = nil
+    ) {
+        if hasInstalledKeyDownMonitor {
+            backend.removeKeyDownMonitor()
+            hasInstalledKeyDownMonitor = false
+        }
+        recordingRejection = nil
         activeRecordingTarget = target
-        activeRecorderCleanup = onCleanup
+        activeRecordingCommitHandler = onCommit
+
         if !isRecordingSuspended {
-            setRecordingSuspended(true)
+            isRecordingSuspended = true
+            unregisterAll()
+            backend.suspendSystemSymbolicHotKeys()
+        }
+
+        hasInstalledKeyDownMonitor = true
+        backend.installKeyDownMonitor { [weak self] event in
+            self?.handleRecordedKeyEvent(event, for: target) ?? false
         }
     }
 
-    /// Ends recording for `target` (or unconditionally if `target == nil`) and restores active Carbon and symbolic hotkeys.
+    /// Ends recording for `target` (or unconditionally when `target == nil`), tears down the local keyDown
+    /// monitor, clears any transient rejection, and restores system symbolic hotkeys and global registrations.
     public func endRecording(for target: DeckHotkeyTarget? = nil) {
         if let target, let active = activeRecordingTarget, active != target {
             return
         }
-        let cleanup = activeRecorderCleanup
-        activeRecorderCleanup = nil
-        cleanup?()
-        activeRecordingTarget = nil
-        if isRecordingSuspended {
-            setRecordingSuspended(false)
-        } else {
-            symbolicModeManager.resumeSystemSymbolicHotKeys()
+        if target != nil, activeRecordingTarget == nil, !isRecordingSuspended, !hasInstalledKeyDownMonitor {
+            return
         }
+        tearDownRecordingSession(restoreRegistrations: true)
+    }
+
+    /// Temporarily suspends or restores Carbon registrations and macOS system symbolic hotkeys.
+    public func setRecordingSuspended(_ suspended: Bool) {
+        if suspended {
+            guard !isRecordingSuspended else { return }
+            isRecordingSuspended = true
+            unregisterAll()
+            backend.suspendSystemSymbolicHotKeys()
+        } else {
+            tearDownRecordingSession(restoreRegistrations: true)
+        }
+    }
+
+    private func tearDownRecordingSession(restoreRegistrations: Bool) {
+        if hasInstalledKeyDownMonitor {
+            backend.removeKeyDownMonitor()
+            hasInstalledKeyDownMonitor = false
+        }
+        activeRecordingCommitHandler = nil
+        activeRecordingTarget = nil
+        recordingRejection = nil
+
+        let wasSuspended = isRecordingSuspended
+        isRecordingSuspended = false
+        if wasSuspended {
+            backend.resumeSystemSymbolicHotKeys()
+        }
+
+        guard restoreRegistrations, wasSuspended else { return }
+        let existingIssues = issuesByTarget
+        sync()
+        if !existingIssues.isEmpty {
+            var merged = issuesByTarget
+            for (issueTarget, issue) in existingIssues where merged[issueTarget] == nil {
+                merged[issueTarget] = issue
+            }
+            issuesByTarget = merged
+        }
+    }
+
+    private func handleRecordedKeyEvent(
+        _ event: HotkeyRecordedKeyEvent,
+        for expectedTarget: DeckHotkeyTarget
+    ) -> Bool {
+        guard activeRecordingTarget == expectedTarget else { return false }
+
+        switch HotkeyShortcut.evaluateRecording(event) {
+        case .ignoreModifierOnly:
+            return true
+        case .cancelRecording:
+            endRecording(for: expectedTarget)
+            return true
+        case .clearBinding:
+            commitRecordedShortcut(nil, for: expectedTarget)
+            return true
+        case .rejected(let reason):
+            recordingRejection = HotkeyRecordingRejection(target: expectedTarget, message: reason)
+            return true
+        case .accepted(let shortcut):
+            commitRecordedShortcut(shortcut, for: expectedTarget)
+            return true
+        }
+    }
+
+    private func commitRecordedShortcut(_ shortcut: HotkeyShortcut?, for target: DeckHotkeyTarget) {
+        let onCommit = activeRecordingCommitHandler
+        let previousOtherIssues = issuesByTarget.filter { $0.key != target }
+
+        tearDownRecordingSession(restoreRegistrations: false)
+
+        let outcome = bind(shortcut, to: target)
+        if case .rejected(let conflict) = outcome, !conflict.isCarbonRegistrationFailure {
+            sync(preservingIssueFor: target, issue: conflict)
+        }
+
+        if !previousOtherIssues.isEmpty {
+            var merged = issuesByTarget
+            for (otherTarget, issue) in previousOtherIssues where merged[otherTarget] == nil {
+                merged[otherTarget] = issue
+            }
+            issuesByTarget = merged
+        }
+
+        onCommit?(shortcut, outcome)
+        onRecordingCommitted?(target, shortcut, outcome)
     }
 
     public func title(for target: DeckHotkeyTarget) -> String {
@@ -428,7 +550,7 @@ public final class HotkeyCenter: ObservableObject {
             )
         }
 
-        let symbolicMatches = symbolicProvider.enabledSymbolicHotKeys()
+        let symbolicMatches = backend.enabledSymbolicHotKeys()
         if symbolicMatches.contains(where: { $0.enabled && $0.combo == combo }) {
             return .systemSymbolicHotKey(
                 description: "该快捷键（\(shortcut.displayString)）已被 macOS 系统快捷键占用，请在系统设置中关闭或更换其他按键。"
@@ -441,6 +563,9 @@ public final class HotkeyCenter: ObservableObject {
     @discardableResult
     public func bind(_ shortcut: HotkeyShortcut?, to target: DeckHotkeyTarget) -> HotkeyBindOutcome {
         let targetTitle = title(for: target)
+        if recordingRejection?.target == target {
+            recordingRejection = nil
+        }
 
         guard let shortcut else {
             issuesByTarget.removeValue(forKey: target)
@@ -486,7 +611,7 @@ public final class HotkeyCenter: ObservableObject {
         _ = store.edit(.setHotkey(target, shortcut))
     }
 
-    /// Synchronizes desired active shortcuts against the Carbon registrar, unregistering removed/disabled keys
+    /// Synchronizes desired active shortcuts against the platform backend, unregistering removed/disabled keys
     /// and recording per-target Layer 3 Carbon registration failures (`-9878`, `-9868`, etc.).
     public func sync(
         preservingIssueFor preservedTarget: DeckHotkeyTarget? = nil,
@@ -506,7 +631,7 @@ public final class HotkeyCenter: ObservableObject {
                 preserved[preservedTarget] = preservedIssue
             }
             issuesByTarget = preserved
-            store.hotkeyMessage = "快捷键已暂停，原有绑定已保留。"
+            store.hotkeyMessage = preservedIssue?.message ?? "快捷键已暂停，原有绑定已保留。"
             return
         }
 
@@ -517,7 +642,7 @@ public final class HotkeyCenter: ObservableObject {
         let currentTargets = Array(tokenByTarget.keys)
         for existingTarget in currentTargets where desiredMap[existingTarget] == nil {
             if let token = tokenByTarget.removeValue(forKey: existingTarget) {
-                registrar.unregisterHotKey(token: token)
+                backend.unregisterHotKey(token: token)
                 comboByToken.removeValue(forKey: token)
                 activeTargetsByToken.removeValue(forKey: token)
             }
@@ -536,13 +661,13 @@ public final class HotkeyCenter: ObservableObject {
                 continue
             }
             if let existingToken = tokenByTarget.removeValue(forKey: target) {
-                registrar.unregisterHotKey(token: existingToken)
+                backend.unregisterHotKey(token: existingToken)
                 comboByToken.removeValue(forKey: existingToken)
                 activeTargetsByToken.removeValue(forKey: existingToken)
             }
 
             let token = allocateToken()
-            let status = registrar.registerHotKey(
+            let status = backend.registerHotKey(
                 token: token,
                 keyCode: combo.keyCode,
                 carbonModifiers: combo.carbonModifiers
@@ -561,7 +686,7 @@ public final class HotkeyCenter: ObservableObject {
     }
 
     public func unregisterAll() {
-        registrar.unregisterAll()
+        backend.unregisterAll()
         tokenByTarget.removeAll()
         comboByToken.removeAll()
         activeTargetsByToken.removeAll()

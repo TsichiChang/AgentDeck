@@ -19,69 +19,529 @@ public enum DeckHostKind: String, Codable, CaseIterable, Identifiable, Hashable,
 
     public var id: String { rawValue }
 
-    public var displayName: String {
-        switch self {
-        case .t3: "T3 Code"
-        case .codexDesktop: "Codex Desktop"
-        case .tmux: "tmux"
-        case .cmux: "cmux"
-        case .wezterm: "WezTerm"
-        case .kitty: "kitty"
-        case .vscode: "VS Code"
-        case .cursor: "Cursor"
-        case .zed: "Zed"
-        case .terminalApp: "Terminal.app"
-        case .iterm2: "iTerm2"
-        case .ghostty: "Ghostty"
-        case .unknownTerminal: "终端"
-        case .observer: "仅展示状态"
+    public var descriptor: HostDescriptor {
+        HostDescriptor.descriptor(for: self)
+    }
+
+    public var displayName: String { descriptor.displayName }
+    public var shortLabel: String { descriptor.shortLabel }
+    public var supportsJumpByDefault: Bool { descriptor.supportsJumpByDefault }
+    public var supportsEmptyWorkspaceLaunch: Bool { descriptor.supportsEmptyWorkspaceLaunch }
+    public var supportsHostActions: Bool { descriptor.supportsHostActions }
+    public var bundleIdentifier: String? { descriptor.primaryBundleIdentifier }
+}
+
+/// Single authoritative metadata registry for every `DeckHostKind`, consolidating display labels,
+/// macOS bundle identifiers (primary + alternates), outer-terminal classification, CLI binary specs
+/// & candidate paths, process/environment classification hints, and jump/launch capabilities in one place.
+public struct HostDescriptor: Equatable, Hashable, Sendable {
+    public enum BundleMatchMode: Equatable, Hashable, Sendable {
+        /// Exact match on `primaryBundleIdentifier` or any entry in `alternateBundleIdentifiers`.
+        case exact
+        /// Matches `primaryBundleIdentifier` (or any alternate) verbatim or as a prefix
+        /// (e.g. `com.microsoft.VSCode` matches `com.microsoft.VSCodeInsiders`).
+        case prefix
+        /// Case-insensitive match on `primaryBundleIdentifier` (or any alternate) verbatim or followed
+        /// by `.` or `-` (e.g. `com.t3tools.t3code`, `com.t3tools.t3code.beta`, `com.t3tools.t3code-beta`).
+        case delimitedPrefix
+    }
+
+    public struct CLISpec: Equatable, Hashable, Sendable {
+        public let binaryName: String
+        public let overrideEnvVar: String?
+        public let candidatePathTemplates: [String]
+        public let editorReuseFlag: String?
+
+        public init(
+            binaryName: String,
+            overrideEnvVar: String? = nil,
+            candidatePathTemplates: [String] = [],
+            editorReuseFlag: String? = nil
+        ) {
+            self.binaryName = binaryName
+            self.overrideEnvVar = overrideEnvVar
+            self.candidatePathTemplates = candidatePathTemplates
+            self.editorReuseFlag = editorReuseFlag
+        }
+
+        /// Expands `overrideEnvVar` (when set) and `candidatePathTemplates` (expanding leading `~/`)
+        /// into normalized, deduplicated candidate paths in priority order.
+        public func candidatePaths(
+            homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
+            environment: [String: String] = ProcessInfo.processInfo.environment
+        ) -> [String] {
+            let normalizedHome = DeckProject.normalizePath(homeDirectory)
+            var paths: [String] = []
+            var seen = Set<String>()
+
+            func appendPath(_ raw: String?) {
+                guard let trimmed = raw?.nonEmptyTrimmed else { return }
+                let expanded: String
+                if trimmed == "~" {
+                    expanded = normalizedHome
+                } else if trimmed.hasPrefix("~/") {
+                    expanded = normalizedHome + "/" + trimmed.dropFirst(2)
+                } else {
+                    expanded = trimmed
+                }
+                let normalized = DeckProject.normalizePath(expanded)
+                if seen.insert(normalized).inserted {
+                    paths.append(normalized)
+                }
+            }
+
+            if let overrideEnvVar {
+                appendPath(environment[overrideEnvVar])
+            }
+            for template in candidatePathTemplates {
+                appendPath(template)
+            }
+            return paths
         }
     }
 
-    public var shortLabel: String {
-        switch self {
-        case .t3: "T3"
-        case .codexDesktop: "Codex App"
-        case .tmux: "tmux"
-        case .cmux: "cmux"
-        case .wezterm: "WezTerm"
-        case .kitty: "kitty"
-        case .vscode: "VS Code"
-        case .cursor: "Cursor"
-        case .zed: "Zed"
-        case .terminalApp: "Terminal"
-        case .iterm2: "iTerm2"
-        case .ghostty: "Ghostty"
-        case .unknownTerminal: "终端"
-        case .observer: "只读"
+    /// Recognized status-only outer terminals that classify as `.unknownTerminal` while preserving
+    /// their human-readable name, macOS bundle IDs, `TERM_PROGRAM` markers, and outer-terminal identity
+    /// for tmux client activation.
+    public struct RecognizedOuterTerminal: Equatable, Hashable, Sendable {
+        public let displayName: String
+        public let bundleIdentifier: String
+        public let alternateBundleIdentifiers: [String]
+        public let termProgramValues: [String]
+        public let hostKind: DeckHostKind
+
+        public init(
+            displayName: String,
+            bundleIdentifier: String,
+            alternateBundleIdentifiers: [String] = [],
+            termProgramValues: [String] = [],
+            hostKind: DeckHostKind = .unknownTerminal
+        ) {
+            self.displayName = displayName
+            self.bundleIdentifier = bundleIdentifier
+            self.alternateBundleIdentifiers = alternateBundleIdentifiers
+            self.termProgramValues = termProgramValues
+            self.hostKind = hostKind
+        }
+
+        public var allBundleIdentifiers: [String] {
+            [bundleIdentifier] + alternateBundleIdentifiers
+        }
+
+        public func matchesBundleIdentifier(_ raw: String?) -> Bool {
+            guard let trimmed = raw?.nonEmptyTrimmed else { return false }
+            return trimmed == bundleIdentifier || alternateBundleIdentifiers.contains(trimmed)
+        }
+
+        public func matchesTermProgram(_ raw: String?) -> Bool {
+            guard let trimmed = raw?.nonEmptyTrimmed else { return false }
+            return termProgramValues.contains { trimmed.caseInsensitiveCompare($0) == .orderedSame }
+        }
+
+        public func matchesProcessAncestry(cfBundleEnv: String?, ancestorBundles: [String]) -> Bool {
+            matchesBundleIdentifier(cfBundleEnv) || ancestorBundles.contains { matchesBundleIdentifier($0) }
         }
     }
 
-    public var supportsJumpByDefault: Bool {
-        switch self {
-        case .t3, .codexDesktop, .tmux, .cmux, .wezterm, .kitty, .vscode, .cursor, .zed:
-            true
-        case .terminalApp, .iterm2, .ghostty, .unknownTerminal, .observer:
-            false
+    public let kind: DeckHostKind
+    public let displayName: String
+    public let shortLabel: String
+    public let primaryBundleIdentifier: String?
+    public let alternateBundleIdentifiers: [String]
+    public let bundleMatchMode: BundleMatchMode
+    public let appNameSubstrings: [String]
+    public let termProgramValues: [String]
+    public let envMarkerKeys: [String]
+    public let codexOriginators: [String]
+    public let isOuterTerminalContainer: Bool
+    public let supportsJumpByDefault: Bool
+    public let supportsEmptyWorkspaceLaunch: Bool
+    public let supportsHostActions: Bool
+    public let cli: CLISpec?
+
+    public init(
+        kind: DeckHostKind,
+        displayName: String,
+        shortLabel: String,
+        primaryBundleIdentifier: String? = nil,
+        alternateBundleIdentifiers: [String] = [],
+        bundleMatchMode: BundleMatchMode = .exact,
+        appNameSubstrings: [String] = [],
+        termProgramValues: [String] = [],
+        envMarkerKeys: [String] = [],
+        codexOriginators: [String] = [],
+        isOuterTerminalContainer: Bool = false,
+        supportsJumpByDefault: Bool = false,
+        supportsEmptyWorkspaceLaunch: Bool = false,
+        supportsHostActions: Bool = false,
+        cli: CLISpec? = nil
+    ) {
+        self.kind = kind
+        self.displayName = displayName
+        self.shortLabel = shortLabel
+        self.primaryBundleIdentifier = primaryBundleIdentifier
+        self.alternateBundleIdentifiers = alternateBundleIdentifiers
+        self.bundleMatchMode = bundleMatchMode
+        self.appNameSubstrings = appNameSubstrings
+        self.termProgramValues = termProgramValues
+        self.envMarkerKeys = envMarkerKeys
+        self.codexOriginators = codexOriginators
+        self.isOuterTerminalContainer = isOuterTerminalContainer
+        self.supportsJumpByDefault = supportsJumpByDefault
+        self.supportsEmptyWorkspaceLaunch = supportsEmptyWorkspaceLaunch
+        self.supportsHostActions = supportsHostActions
+        self.cli = cli
+    }
+
+    public var allBundleIdentifiers: [String] {
+        var result: [String] = []
+        if let primaryBundleIdentifier {
+            result.append(primaryBundleIdentifier)
+        }
+        for alt in alternateBundleIdentifiers where !result.contains(alt) {
+            result.append(alt)
+        }
+        return result
+    }
+
+    public func matchesBundleIdentifier(_ raw: String?) -> Bool {
+        guard let trimmed = raw?.nonEmptyTrimmed else { return false }
+        switch bundleMatchMode {
+        case .exact:
+            if let primary = primaryBundleIdentifier, trimmed == primary {
+                return true
+            }
+            return alternateBundleIdentifiers.contains(trimmed)
+        case .prefix:
+            if let primary = primaryBundleIdentifier, trimmed.hasPrefix(primary) {
+                return true
+            }
+            return alternateBundleIdentifiers.contains { trimmed.hasPrefix($0) }
+        case .delimitedPrefix:
+            let lowered = trimmed.lowercased()
+            if let primary = primaryBundleIdentifier?.lowercased(),
+               lowered == primary || lowered.hasPrefix(primary + ".") || lowered.hasPrefix(primary + "-") {
+                return true
+            }
+            return alternateBundleIdentifiers.contains { alt in
+                let altLower = alt.lowercased()
+                return lowered == altLower || lowered.hasPrefix(altLower + ".") || lowered.hasPrefix(altLower + "-")
+            }
         }
     }
 
-    public var bundleIdentifier: String? {
-        switch self {
-        case .t3: "com.t3tools.t3code"
-        case .codexDesktop: "com.openai.codex"
-        case .tmux: nil
-        case .cmux: "com.cmuxterm.app"
-        case .wezterm: "com.github.wez.wezterm"
-        case .kitty: "net.kovidgoyal.kitty"
-        case .vscode: "com.microsoft.VSCode"
-        case .cursor: "com.todesktop.230313mzl4w4u92"
-        case .zed: "dev.zed.Zed"
-        case .terminalApp: "com.apple.Terminal"
-        case .iterm2: "com.googlecode.iterm2"
-        case .ghostty: "com.mitchellh.ghostty"
-        case .unknownTerminal, .observer: nil
+    public func matchesAppName(_ raw: String?) -> Bool {
+        guard let trimmed = raw?.nonEmptyTrimmed, !appNameSubstrings.isEmpty else { return false }
+        return appNameSubstrings.contains { trimmed.localizedCaseInsensitiveContains($0) }
+    }
+
+    public func matchesTermProgram(_ raw: String?) -> Bool {
+        guard let trimmed = raw?.nonEmptyTrimmed, !termProgramValues.isEmpty else { return false }
+        return termProgramValues.contains { trimmed.caseInsensitiveCompare($0) == .orderedSame }
+    }
+
+    public func matchesCodexOriginator(_ raw: String?) -> Bool {
+        guard let trimmed = raw?.nonEmptyTrimmed, !codexOriginators.isEmpty else { return false }
+        return codexOriginators.contains(trimmed)
+    }
+
+    public func matchesProcessAncestry(
+        cfBundleEnv: String?,
+        ancestorBundles: [String],
+        ancestorAppNames: [String] = []
+    ) -> Bool {
+        matchesBundleIdentifier(cfBundleEnv)
+            || ancestorBundles.contains { matchesBundleIdentifier($0) }
+            || ancestorAppNames.contains { matchesAppName($0) }
+    }
+
+    // MARK: - Authoritative Registry Table
+
+    public static let all: [DeckHostKind: HostDescriptor] = {
+        let entries: [HostDescriptor] = [
+            HostDescriptor(
+                kind: .t3,
+                displayName: "T3 Code",
+                shortLabel: "T3",
+                primaryBundleIdentifier: "com.t3tools.t3code",
+                alternateBundleIdentifiers: ["com.t3tools.t3code.beta", "com.t3tools.t3code-beta"],
+                bundleMatchMode: .delimitedPrefix,
+                appNameSubstrings: ["T3 Code"],
+                codexOriginators: ["T3 Code"],
+                supportsJumpByDefault: true,
+                supportsEmptyWorkspaceLaunch: true,
+                supportsHostActions: true,
+                cli: CLISpec(
+                    binaryName: "t3",
+                    overrideEnvVar: "AGENTDECK_T3",
+                    candidatePathTemplates: [
+                        "~/.local/bin/t3",
+                        "~/.t3/bin/t3",
+                        "/opt/homebrew/bin/t3",
+                        "/usr/local/bin/t3"
+                    ]
+                )
+            ),
+            HostDescriptor(
+                kind: .codexDesktop,
+                displayName: "Codex Desktop",
+                shortLabel: "Codex App",
+                primaryBundleIdentifier: "com.openai.codex",
+                codexOriginators: ["Codex Desktop", "codex_work_desktop"],
+                supportsJumpByDefault: true,
+                supportsEmptyWorkspaceLaunch: true,
+                cli: CLISpec(
+                    binaryName: "codex",
+                    candidatePathTemplates: [
+                        "/opt/homebrew/bin/codex",
+                        "/usr/local/bin/codex",
+                        "~/.local/bin/codex",
+                        "/Applications/Codex.app/Contents/Resources/codex",
+                        "/Applications/ChatGPT.app/Contents/Resources/codex"
+                    ]
+                )
+            ),
+            HostDescriptor(
+                kind: .tmux,
+                displayName: "tmux",
+                shortLabel: "tmux",
+                envMarkerKeys: ["TMUX", "TMUX_PANE"],
+                supportsJumpByDefault: true,
+                cli: CLISpec(
+                    binaryName: "tmux",
+                    candidatePathTemplates: [
+                        "/opt/homebrew/bin/tmux",
+                        "/usr/local/bin/tmux",
+                        "/usr/bin/tmux"
+                    ]
+                )
+            ),
+            HostDescriptor(
+                kind: .cmux,
+                displayName: "cmux",
+                shortLabel: "cmux",
+                primaryBundleIdentifier: "com.cmuxterm.app",
+                envMarkerKeys: ["CMUX_WORKSPACE_ID", "CMUX_PANE_ID", "CMUX_SURFACE_ID", "CMUX_SOCKET_PATH"],
+                isOuterTerminalContainer: true,
+                supportsJumpByDefault: true,
+                cli: CLISpec(
+                    binaryName: "cmux",
+                    candidatePathTemplates: [
+                        "/opt/homebrew/bin/cmux",
+                        "/usr/local/bin/cmux",
+                        "/Applications/cmux.app/Contents/Resources/bin/cmux",
+                        "/Applications/cmux.app/Contents/MacOS/cmux"
+                    ]
+                )
+            ),
+            HostDescriptor(
+                kind: .wezterm,
+                displayName: "WezTerm",
+                shortLabel: "WezTerm",
+                primaryBundleIdentifier: "com.github.wez.wezterm",
+                envMarkerKeys: ["WEZTERM_PANE", "WEZTERM_UNIX_SOCKET"],
+                isOuterTerminalContainer: true,
+                supportsJumpByDefault: true,
+                cli: CLISpec(
+                    binaryName: "wezterm",
+                    candidatePathTemplates: [
+                        "/opt/homebrew/bin/wezterm",
+                        "/usr/local/bin/wezterm",
+                        "/Applications/WezTerm.app/Contents/MacOS/wezterm"
+                    ]
+                )
+            ),
+            HostDescriptor(
+                kind: .kitty,
+                displayName: "kitty",
+                shortLabel: "kitty",
+                primaryBundleIdentifier: "net.kovidgoyal.kitty",
+                envMarkerKeys: ["KITTY_WINDOW_ID", "KITTY_LISTEN_ON"],
+                isOuterTerminalContainer: true,
+                supportsJumpByDefault: true,
+                cli: CLISpec(
+                    binaryName: "kitten",
+                    candidatePathTemplates: [
+                        "/opt/homebrew/bin/kitten",
+                        "/usr/local/bin/kitten",
+                        "/Applications/kitty.app/Contents/MacOS/kitten"
+                    ]
+                )
+            ),
+            HostDescriptor(
+                kind: .vscode,
+                displayName: "VS Code",
+                shortLabel: "VS Code",
+                primaryBundleIdentifier: "com.microsoft.VSCode",
+                alternateBundleIdentifiers: ["com.microsoft.VSCodeInsiders"],
+                bundleMatchMode: .prefix,
+                termProgramValues: ["vscode"],
+                envMarkerKeys: ["VSCODE_PID", "VSCODE_CWD", "VSCODE_IPC_HOOK_CLI"],
+                isOuterTerminalContainer: true,
+                supportsJumpByDefault: true,
+                supportsEmptyWorkspaceLaunch: true,
+                cli: CLISpec(
+                    binaryName: "code",
+                    candidatePathTemplates: [
+                        "/opt/homebrew/bin/code",
+                        "/usr/local/bin/code",
+                        "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code",
+                        "/Applications/Visual Studio Code - Insiders.app/Contents/Resources/app/bin/code-insiders"
+                    ],
+                    editorReuseFlag: "-r"
+                )
+            ),
+            HostDescriptor(
+                kind: .cursor,
+                displayName: "Cursor",
+                shortLabel: "Cursor",
+                primaryBundleIdentifier: "com.todesktop.230313mzl4w4u92",
+                envMarkerKeys: ["CURSOR_TRACE_ID"],
+                isOuterTerminalContainer: true,
+                supportsJumpByDefault: true,
+                supportsEmptyWorkspaceLaunch: true,
+                cli: CLISpec(
+                    binaryName: "cursor",
+                    candidatePathTemplates: [
+                        "~/.cursor/bin/cursor",
+                        "/opt/homebrew/bin/cursor",
+                        "/usr/local/bin/cursor",
+                        "/Applications/Cursor.app/Contents/Resources/app/bin/cursor"
+                    ],
+                    editorReuseFlag: "-r"
+                )
+            ),
+            HostDescriptor(
+                kind: .zed,
+                displayName: "Zed",
+                shortLabel: "Zed",
+                primaryBundleIdentifier: "dev.zed.Zed",
+                alternateBundleIdentifiers: ["dev.zed.Zed-Preview"],
+                bundleMatchMode: .prefix,
+                termProgramValues: ["zed"],
+                envMarkerKeys: ["ZED_TERM"],
+                isOuterTerminalContainer: true,
+                supportsJumpByDefault: true,
+                supportsEmptyWorkspaceLaunch: true,
+                cli: CLISpec(
+                    binaryName: "zed",
+                    candidatePathTemplates: [
+                        "/opt/homebrew/bin/zed",
+                        "/usr/local/bin/zed",
+                        "/Applications/Zed.app/Contents/MacOS/cli"
+                    ]
+                )
+            ),
+            HostDescriptor(
+                kind: .terminalApp,
+                displayName: "Terminal.app",
+                shortLabel: "Terminal",
+                primaryBundleIdentifier: "com.apple.Terminal",
+                termProgramValues: ["Apple_Terminal"],
+                isOuterTerminalContainer: true
+            ),
+            HostDescriptor(
+                kind: .iterm2,
+                displayName: "iTerm2",
+                shortLabel: "iTerm2",
+                primaryBundleIdentifier: "com.googlecode.iterm2",
+                termProgramValues: ["iTerm.app"],
+                isOuterTerminalContainer: true
+            ),
+            HostDescriptor(
+                kind: .ghostty,
+                displayName: "Ghostty",
+                shortLabel: "Ghostty",
+                primaryBundleIdentifier: "com.mitchellh.ghostty",
+                termProgramValues: ["ghostty"],
+                isOuterTerminalContainer: true
+            ),
+            HostDescriptor(
+                kind: .unknownTerminal,
+                displayName: "终端",
+                shortLabel: "终端"
+            ),
+            HostDescriptor(
+                kind: .observer,
+                displayName: "仅展示状态",
+                shortLabel: "只读"
+            )
+        ]
+        return Dictionary(uniqueKeysWithValues: entries.map { ($0.kind, $0) })
+    }()
+
+    public static let statusOnlyTerminalDescriptors: [HostDescriptor] = [
+        descriptor(for: .terminalApp),
+        descriptor(for: .iterm2),
+        descriptor(for: .ghostty)
+    ]
+
+    public static let additionalOuterTerminals: [RecognizedOuterTerminal] = [
+        RecognizedOuterTerminal(
+            displayName: "Otty",
+            bundleIdentifier: "io.appmakes.otty",
+            termProgramValues: ["otty"]
+        ),
+        RecognizedOuterTerminal(
+            displayName: "Alacritty",
+            bundleIdentifier: "org.alacritty",
+            termProgramValues: ["alacritty"]
+        ),
+        RecognizedOuterTerminal(
+            displayName: "Warp",
+            bundleIdentifier: "dev.warp.Warp-Stable",
+            alternateBundleIdentifiers: ["dev.warp.Warp-Preview"],
+            termProgramValues: ["WarpTerminal"]
+        )
+    ]
+
+    public static let knownOuterTerminalBundleIdentifiers: Set<String> = {
+        var bundles = Set<String>()
+        for desc in all.values where desc.isOuterTerminalContainer {
+            bundles.formUnion(desc.allBundleIdentifiers)
         }
+        for extra in additionalOuterTerminals {
+            bundles.formUnion(extra.allBundleIdentifiers)
+        }
+        return bundles
+    }()
+
+    /// Whitelisted Host-routing environment keys retained from Darwin `KERN_PROCARGS2`
+    /// (union of all descriptor env markers plus generic process identity keys).
+    public static let whitelistedRoutingEnvKeys: Set<String> = {
+        var keys: Set<String> = ["TERM_PROGRAM", "__CFBundleIdentifier"]
+        for desc in all.values {
+            keys.formUnion(desc.envMarkerKeys)
+        }
+        return keys
+    }()
+
+    public static func descriptor(for kind: DeckHostKind) -> HostDescriptor {
+        guard let descriptor = all[kind] else {
+            preconditionFailure("Missing HostDescriptor entry for \(kind)")
+        }
+        return descriptor
+    }
+
+    public static func descriptor(matchingBundleIdentifier bundleId: String) -> HostDescriptor? {
+        for kind in DeckHostKind.allCases {
+            let desc = descriptor(for: kind)
+            if desc.matchesBundleIdentifier(bundleId) {
+                return desc
+            }
+        }
+        return nil
+    }
+
+    public static func isKnownOuterTerminalBundle(_ bundleId: String) -> Bool {
+        guard let trimmed = bundleId.nonEmptyTrimmed else { return false }
+        for kind in DeckHostKind.allCases {
+            let desc = descriptor(for: kind)
+            if desc.isOuterTerminalContainer && desc.matchesBundleIdentifier(trimmed) {
+                return true
+            }
+        }
+        return additionalOuterTerminals.contains { $0.matchesBundleIdentifier(trimmed) }
     }
 }
 
@@ -129,6 +589,28 @@ public struct T3ThreadIdentity: Codable, Equatable, Hashable, Sendable {
 
     public var preferredWorkspacePath: String? {
         worktreePath ?? workspaceRoot
+    }
+}
+
+/// Host-owned conversation lineage metadata (subagent / fork relationship) when the Host
+/// authoritatively tracks thread hierarchy (such as T3 Code).
+public struct HostLineageMetadata: Equatable, Hashable, Sendable {
+    public var isSubagent: Bool
+    public var forkedFromId: String?
+    public var forkedFromTitle: String?
+
+    public init(isSubagent: Bool = false, forkedFromId: String? = nil, forkedFromTitle: String? = nil) {
+        self.isSubagent = isSubagent
+        self.forkedFromId = forkedFromId?.nonEmptyTrimmed
+        self.forkedFromTitle = forkedFromTitle?.nonEmptyTrimmed
+    }
+
+    public var branchLabel: String? {
+        guard let source = forkedFromId else {
+            return isSubagent ? "子代理" : nil
+        }
+        let name = forkedFromTitle ?? String(source.suffix(8))
+        return (isSubagent ? "分支子代理" : "分支") + " · 来自 " + name
     }
 }
 
@@ -189,26 +671,61 @@ public enum DeckHost: Codable, Equatable, Hashable, Sendable {
     /// True iff AgentDeck can deterministically focus this session via a public CLI or official URL scheme
     /// (without terminal scripting or Accessibility UI element traversal).
     public var supportsJump: Bool {
-        switch self {
-        case .t3, .codexDesktop, .tmux, .cmux, .wezterm, .kitty, .vscode, .cursor, .zed:
-            true
-        case .statusOnly:
-            false
-        }
+        if case .statusOnly = self { return false }
+        return kind.supportsJumpByDefault
     }
 
-    /// True iff this Host exposes optional write/control Host Actions (`t3 app`, `t3 thread start`, `t3 thread send`).
+    /// True iff this Host exposes optional write/control Host Actions (such as creating a session or sending a command).
     public var supportsHostActions: Bool {
-        if case .t3 = self { return true }
-        return false
+        if case .statusOnly = self { return false }
+        return kind.supportsHostActions
     }
 
-    /// True iff this Host targets a concrete T3 thread ID eligible for `t3 thread send`.
-    public var canSendT3Prompt: Bool {
-        if case .t3(let identity) = self {
-            return identity.threadId != nil
+    /// Concrete session-scoped identifier targeted by an existing-session Host Action
+    /// (for example, a T3 thread ID for `t3 thread send`), or `nil` when direct command delivery is unsupported.
+    public var hostActionTargetID: String? {
+        switch self {
+        case .t3(let identity):
+            return identity.threadId
+        default:
+            return nil
         }
-        return false
+    }
+
+    /// True iff this Host has a concrete session target eligible for an existing-session Host Action.
+    public var supportsSessionHostAction: Bool {
+        hostActionTargetID != nil
+    }
+
+    /// Authoritative lineage metadata owned by this Host, or `nil` when callers should fall back
+    /// to monitor instance metadata.
+    public var lineageMetadata: HostLineageMetadata? {
+        switch self {
+        case .t3(let identity):
+            guard let thread = identity.threadId else { return nil }
+            let isSubagent = identity.sourceThreadId.map { $0 != thread } ?? false
+            return HostLineageMetadata(
+                isSubagent: isSubagent,
+                forkedFromId: identity.forkedFromThreadId,
+                forkedFromTitle: identity.forkedFromTitle
+            )
+        default:
+            return nil
+        }
+    }
+
+    var workspacePaths: [String] {
+        switch self {
+        case .t3(let identity):
+            return [identity.workspaceRoot, identity.worktreePath].compactMap { $0 }
+        case .codexDesktop(_, let workspacePath),
+             .vscode(let workspacePath),
+             .cursor(let workspacePath),
+             .zed(let workspacePath):
+            return workspacePath.map { [$0] } ?? []
+        default:
+            return []
+        }
     }
 
     var sessionTitle: String? {
@@ -238,71 +755,6 @@ public enum DeckHost: Codable, Equatable, Hashable, Sendable {
     public var statusOnlyReason: String? {
         supportsJump ? nil : Self.statusOnlyHint
     }
-}
-
-/// Auto-detected local T3 Code installation footprint (`t3` CLI, `T3 Code*.app`, `~/.t3/userdata`).
-public struct T3AvailabilitySnapshot: Equatable, Sendable {
-    public var cliExecutablePath: String?
-    public var appBundlePath: String?
-    public var userdataDirectoryPath: String?
-    public var stateDatabasePath: String?
-    public var environmentId: String?
-
-    public init(
-        cliExecutablePath: String? = nil,
-        appBundlePath: String? = nil,
-        userdataDirectoryPath: String? = nil,
-        stateDatabasePath: String? = nil,
-        environmentId: String? = nil
-    ) {
-        self.cliExecutablePath = cliExecutablePath?.nonEmptyTrimmed
-        self.appBundlePath = appBundlePath?.nonEmptyTrimmed
-        self.userdataDirectoryPath = userdataDirectoryPath?.nonEmptyTrimmed
-        self.stateDatabasePath = stateDatabasePath?.nonEmptyTrimmed
-        self.environmentId = environmentId?.nonEmptyTrimmed
-    }
-
-    public var hasCLI: Bool { cliExecutablePath != nil }
-    public var hasAppBundle: Bool { appBundlePath != nil }
-    public var hasUserdata: Bool { userdataDirectoryPath != nil || stateDatabasePath != nil }
-
-    public var isAvailable: Bool {
-        hasCLI || hasAppBundle || hasUserdata
-    }
-
-    public static let unavailable = T3AvailabilitySnapshot()
-
-    public static func available(
-        cliExecutablePath: String? = "/usr/local/bin/t3",
-        appBundlePath: String? = "/Applications/T3 Code (Beta).app",
-        userdataDirectoryPath: String? = nil,
-        stateDatabasePath: String? = nil,
-        environmentId: String? = nil
-    ) -> Self {
-        let resolvedDB = stateDatabasePath
-            ?? userdataDirectoryPath.map { URL(fileURLWithPath: $0).appendingPathComponent("statev2.sqlite").path }
-        return Self(
-            cliExecutablePath: cliExecutablePath,
-            appBundlePath: appBundlePath,
-            userdataDirectoryPath: userdataDirectoryPath,
-            stateDatabasePath: resolvedDB,
-            environmentId: environmentId
-        )
-    }
-}
-
-public protocol T3AvailabilityDetecting: Sendable {
-    func detect() -> T3AvailabilitySnapshot
-}
-
-public struct StaticT3AvailabilityDetector: T3AvailabilityDetecting {
-    public let snapshot: T3AvailabilitySnapshot
-
-    public init(_ snapshot: T3AvailabilitySnapshot) {
-        self.snapshot = snapshot
-    }
-
-    public func detect() -> T3AvailabilitySnapshot { snapshot }
 }
 
 public struct ResolvedSnapshotHosts: Equatable, Sendable {

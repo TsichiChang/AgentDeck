@@ -653,17 +653,21 @@ final class Ticket4SeamsTests: XCTestCase {
         XCTAssertEqual(dashboardSurface.attentionItems.count, 4)
         XCTAssertEqual(Set(dashboardSurface.activeHarnesses), Set([DeckHarness.claude, .codex, .agy, .pi]))
 
-        dashboardSurface.selectedHarness = .claude
+        store.harnessFilter = .claude
+        XCTAssertEqual(dashboardSurface.harnessFilter, .claude)
         XCTAssertEqual(dashboardSurface.items.map(\.id), ["claude:wait-b", "claude:work-1", "claude:work-5", "claude:stale-1"])
-        dashboardSurface.selectedHarness = nil
+        store.harnessFilter = nil
+        XCTAssertNil(dashboardSurface.harnessFilter)
 
         let alphaProject = try XCTUnwrap(store.allProjects.first { $0.name == "Alpha" })
         store.filter = alphaProject.id
+        XCTAssertEqual(dashboardSurface.projectFilter, alphaProject.id)
         XCTAssertEqual(
             Set(dashboardSurface.items.map(\.id)),
             Set(["pi:3001:wait-a", "codex:err-a", "claude:work-1"])
         )
         store.filter = nil
+        XCTAssertNil(dashboardSurface.projectFilter)
         XCTAssertEqual(dashboardSurface.items.count, 12)
     }
 

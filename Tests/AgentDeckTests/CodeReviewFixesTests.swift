@@ -214,7 +214,9 @@ final class CodeReviewFixesTests: XCTestCase {
         XCTAssertEqual(scanProc.terminationStatus, 0, "Codex scan failed without python3: \(stderrText)")
 
         let stdoutData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let parsed = try XCTUnwrap(JSONSerialization.jsonObject(with: stdoutData) as? [[String: Any]])
+        let result = try XCTUnwrap(JSONSerialization.jsonObject(with: stdoutData) as? [String: Any])
+        XCTAssertEqual(result["scope"] as? String, "partial")
+        let parsed = try XCTUnwrap(result["snapshots"] as? [[String: Any]])
         XCTAssertEqual(parsed.count, 1, "Only the indexed writer should be visible alongside a transient T3 lock")
         XCTAssertEqual(parsed[0]["instance_id"] as? String, "codex:\(activeThreadId)")
         let payload = try XCTUnwrap(parsed[0]["payload"] as? [String: Any])
@@ -278,17 +280,17 @@ final class CodeReviewFixesTests: XCTestCase {
             )
         ])
         let resolver = HostResolver(
-            t3Reader: NoopT3IdentityReader(),
-            codexOriginatorReader: NoopCodexOriginatorReader(),
+            t3Host: .unavailable(),
+            codexOriginatorReader: .disabled,
             processInspector: inspector,
             workspaceHostProbe: workspaceProbe
         )
         let store = DeckStore(
             monitor: service,
+            t3Host: .unavailable(),
             persistence: prefStore,
             defaultProject: nil,
-            hostResolver: resolver,
-            t3AvailabilityDetector: StaticT3AvailabilityDetector(.unavailable)
+            hostResolver: resolver
         )
 
         store.startMonitoring()
@@ -310,24 +312,24 @@ final class CodeReviewFixesTests: XCTestCase {
         XCTAssertTrue(store.isMonitorConnected, "store.input(.refresh) must restart a failed SupervisedAgentMonitorService")
         XCTAssertTrue(store.errors.isEmpty)
 
-        // 3. Fire a real `agent-monitor.js hook agy` event; verify caller process (our currentPID) is attached
-        //    so HostResolver resolves `agy:hook-conv-1` directly via process ancestry to WezTerm pane 33!
+        // 3. Fire a real async `agent-monitor.js hook claude` event; verify caller process (our currentPID) is attached
+        //    so HostResolver resolves `claude:hook-session-1` directly via process ancestry to WezTerm pane 33!
         let hookProc = Process()
         hookProc.executableURL = URL(fileURLWithPath: realNode.executablePath)
         hookProc.arguments = [
             syncedDir.appendingPathComponent("bin/agent-monitor.js").path,
             "hook",
-            "agy"
+            "claude"
         ]
         var hookEnv = ProcessInfo.processInfo.environment
         hookEnv["AGENT_MONITOR_SOCKET"] = socketPath
         hookEnv["AGENT_MONITOR_DISABLED"] = nil
         hookProc.environment = hookEnv
         let inPipe = Pipe()
-        let agyHookJSON = """
-        {"hookEventName":"SessionStart","conversationId":"hook-conv-1","cwd":"/tmp/agy-hook-ws","workspacePaths":["/tmp/agy-hook-ws"],"modelName":"gemini-2.5-pro"}
+        let claudeHookJSON = """
+        {"hook_event_name":"SessionStart","session_id":"hook-session-1","cwd":"/tmp/claude-hook-ws","model":"claude-sonnet-4"}
         """
-        inPipe.fileHandleForWriting.write(Data(agyHookJSON.utf8))
+        inPipe.fileHandleForWriting.write(Data(claudeHookJSON.utf8))
         try? inPipe.fileHandleForWriting.close()
         hookProc.standardInput = inPipe
         hookProc.standardOutput = FileHandle.nullDevice
@@ -337,11 +339,43 @@ final class CodeReviewFixesTests: XCTestCase {
         XCTAssertEqual(hookProc.terminationStatus, 0)
 
         await Self.waitUntil(timeout: .seconds(4)) {
-            store.sessions.contains { $0.id == "agy:hook-conv-1" }
+            store.sessions.contains { $0.id == "claude:hook-session-1" }
         }
-        let hookedAgy = try XCTUnwrap(store.sessions.first { $0.id == "agy:hook-conv-1" })
-        XCTAssertEqual(hookedAgy.process?.pid, currentPID, "agy hook event must carry caller process.ppid fingerprint")
-        XCTAssertEqual(hookedAgy.host, .wezterm(paneId: "33", unixSocket: "/tmp/hook-wez.sock"))
+        let hookedClaude = try XCTUnwrap(store.sessions.first { $0.id == "claude:hook-session-1" })
+        XCTAssertEqual(hookedClaude.process?.pid, currentPID, "async hook event must carry caller process.ppid fingerprint")
+        XCTAssertEqual(hookedClaude.process?.shared, true)
+        XCTAssertEqual(hookedClaude.host, .wezterm(paneId: "33", unixSocket: "/tmp/hook-wez.sock"))
+
+        // Sync `hook agy` stays strictly on the 50ms ADR-0004 budget without spawning `ps` for caller process.
+        let agyHookProc = Process()
+        agyHookProc.executableURL = URL(fileURLWithPath: realNode.executablePath)
+        agyHookProc.arguments = [
+            syncedDir.appendingPathComponent("bin/agent-monitor.js").path,
+            "hook",
+            "agy"
+        ]
+        agyHookProc.environment = hookEnv
+        let agyInPipe = Pipe()
+        let agyOutPipe = Pipe()
+        let agyHookJSON = """
+        {"hookEventName":"SessionStart","conversationId":"hook-conv-1","cwd":"/tmp/agy-cold-wez","workspacePaths":["/tmp/agy-cold-wez"],"modelName":"gemini-2.5-pro"}
+        """
+        agyInPipe.fileHandleForWriting.write(Data(agyHookJSON.utf8))
+        try? agyInPipe.fileHandleForWriting.close()
+        agyHookProc.standardInput = agyInPipe
+        agyHookProc.standardOutput = agyOutPipe
+        agyHookProc.standardError = FileHandle.nullDevice
+        try agyHookProc.run()
+        agyHookProc.waitUntilExit()
+        XCTAssertEqual(agyHookProc.terminationStatus, 0)
+        XCTAssertEqual(
+            String(decoding: agyOutPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self),
+            "{}\n"
+        )
+        if let hookedAgy = store.sessions.first(where: { $0.id == "agy:hook-conv-1" }) {
+            XCTAssertNil(hookedAgy.process, "sync agy hook must not spawn ps on the 50ms hot path")
+            XCTAssertEqual(hookedAgy.host, .wezterm(paneId: "19", unixSocket: "/tmp/wez.sock"))
+        }
 
         store.stopMonitoring(synchronously: true)
 
@@ -385,7 +419,7 @@ final class CodeReviewFixesTests: XCTestCase {
         try FileManager.default.createDirectory(at: projectDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: sandbox) }
 
-        // 1. T3Paths / T3Client discovers `t3` from custom PATH and matches `com.t3tools.t3code*` prefix
+        // 1. T3Paths discovers `t3` from custom PATH and matches `com.t3tools.t3code*` prefix
         let customT3 = customBinDir.appendingPathComponent("t3")
         try Data("#!/bin/sh\nexit 0\n".utf8).write(to: customT3)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: customT3.path)
@@ -394,7 +428,7 @@ final class CodeReviewFixesTests: XCTestCase {
                 homeDirectory: sandbox.path,
                 environment: ["PATH": customBinDir.path]
             ),
-            T3Client.normalizePath(customT3.path)
+            T3Paths.normalizePath(customT3.path)
         )
         XCTAssertTrue(T3Paths.matchesT3BundleIdentifier("com.t3tools.t3code"))
         XCTAssertTrue(T3Paths.matchesT3BundleIdentifier("com.t3tools.t3code.beta"))
@@ -419,7 +453,7 @@ final class CodeReviewFixesTests: XCTestCase {
             backend.attemptedURLs.contains { $0.scheme == "https" || $0.host == "app.t3.codes" },
             "Unrequested https://app.t3.codes web fallback must never be opened"
         )
-        XCTAssertEqual(backend.cliInvocations, ["t3 app \(T3Client.normalizePath(projectDir.path))"])
+        XCTAssertEqual(backend.cliInvocations, ["t3 app \(T3Paths.normalizePath(projectDir.path))"])
 
         // 3. Archived/deleted T3 threads in `statev2.sqlite`:
         //    - Active thread with older updated_at MUST beat a newer deleted/archived row for the same native_id!
@@ -429,38 +463,33 @@ final class CodeReviewFixesTests: XCTestCase {
         let dbPath = userdataDir.appendingPathComponent("statev2.sqlite").path
         try Self.createArchivedVsActiveT3DB(at: dbPath, activeProjectWorkspace: projectDir.path)
 
-        let t3Reader = T3SQLiteIdentityReader(userdataDirectoryPath: userdataDir.path)
+        let t3Host = T3HostAdapter(
+            userdataDirectoryPath: userdataDir.path,
+            executable: customT3.path,
+            applicationDirectories: [],
+            cliSearchPaths: [customT3.path]
+        )
         let inspector = FakeCRProcessInspector(processes: [
             7100: .init(pid: 7100, ppid: 1, routingEnv: ["TMUX_PANE": "%5", "TMUX": "/tmp/tmux-501/default,1,0"])
         ])
-        let resolver = HostResolver(t3Reader: t3Reader, processInspector: inspector)
+        let resolver = HostResolver(t3Host: t3Host, processInspector: inspector)
 
-        let mutableDetector = MutableT3AvailabilityDetector(
-            snapshot: .available(
-                cliExecutablePath: customT3.path,
-                userdataDirectoryPath: userdataDir.path,
-                stateDatabasePath: dbPath,
-                environmentId: "env-cr-1"
-            )
-        )
-        let t3Client = T3Client(executable: customT3.path, stateDatabasePath: dbPath)
         let store = DeckStore(
-            client: t3Client,
+            t3Host: t3Host,
             persistence: PreferenceStore(url: sandbox.appendingPathComponent("preferences.json")),
             defaultProject: nil,
             hostResolver: resolver,
-            hostRouter: router,
-            t3AvailabilityDetector: mutableDetector
+            hostRouter: router
         )
-        let registrar = FakeCRCarbonRegistrar()
-        let hotkeyCenter = HotkeyCenter(store: store, registrar: registrar)
+        let hotkeyBackend = FakeHotkeyPlatformBackend()
+        let hotkeyCenter = HotkeyCenter(store: store, backend: hotkeyBackend)
         store.preferencesChanged = { [weak hotkeyCenter] in
             hotkeyCenter?.sync()
         }
 
         let f19 = try XCTUnwrap(HotkeyShortcut.functionKey(19))
         XCTAssertEqual(hotkeyCenter.bind(f19, to: .t3Sidebar(digit: 3)), .bound(f19))
-        XCTAssertTrue(registrar.registeredCombos.contains(f19.combo))
+        XCTAssertTrue(hotkeyBackend.registeredCombos.contains(f19.combo))
 
         store.ingestSnapshot(MonitorSnapshot(
             capturedAt: "2026-12-21T09:00:00.000Z",
@@ -486,16 +515,19 @@ final class CodeReviewFixesTests: XCTestCase {
         XCTAssertNil(resumedInTmux.externalLink, "Archived T3 thread must not attach a dead t3code:// externalLink")
         XCTAssertFalse(store.canSendHostAction(to: resumedInTmux))
 
-        // 4. Stage hostFilter = .t3 and a pending CommandGate draft, then flip T3 availability to .unavailable
+        // 4. Stage hostFilter = .t3 and a pending CommandGate draft, then remove T3 artifacts on disk
         //    and call `store.refreshT3Availability()` -> must resync HotkeyCenter, cancel draft, clear hostFilter, and clear discoveredProjects!
         await store.refreshDiscoveredProjects()
-        XCTAssertEqual(store.discoveredProjects.map(\.path), [T3Client.normalizePath(projectDir.path)])
+        XCTAssertEqual(store.discoveredProjects.map(\.path), [T3Paths.normalizePath(projectDir.path)])
         store.hostFilter = .t3
         store.selectSession(activeWinner.id)
         store.prepareSend("Pending draft before T3 disappears")
         XCTAssertNotNil(store.intent)
 
-        mutableDetector.snapshot = .unavailable
+        let customT3Backup = sandbox.appendingPathComponent("t3-backup")
+        let userdataBackup = sandbox.appendingPathComponent("userdata-backup")
+        try FileManager.default.moveItem(at: customT3, to: customT3Backup)
+        try FileManager.default.moveItem(at: userdataDir, to: userdataBackup)
         store.refreshT3Availability()
         await Self.waitUntil(timeout: .seconds(2)) {
             store.discoveredProjects.isEmpty
@@ -505,24 +537,20 @@ final class CodeReviewFixesTests: XCTestCase {
         XCTAssertNil(store.hostFilter, "refreshT3Availability() must clear .t3 hostFilter when T3 becomes unavailable")
         XCTAssertNil(store.intent, "refreshT3Availability() must cancel pending CommandGate draft when T3 becomes unavailable")
         XCTAssertFalse(
-            registrar.registeredCombos.contains(f19.combo),
+            hotkeyBackend.registeredCombos.contains(f19.combo),
             "refreshT3Availability() must invoke preferencesChanged so HotkeyCenter unregisters T3 hotkeys"
         )
 
-        // Flip T3 availability back to .available -> re-registers T3 hotkeys and re-discovers T3 projects!
-        mutableDetector.snapshot = .available(
-            cliExecutablePath: customT3.path,
-            userdataDirectoryPath: userdataDir.path,
-            stateDatabasePath: dbPath,
-            environmentId: "env-cr-1"
-        )
+        // Restore T3 artifacts on disk -> re-registers T3 hotkeys and re-discovers T3 projects!
+        try FileManager.default.moveItem(at: customT3Backup, to: customT3)
+        try FileManager.default.moveItem(at: userdataBackup, to: userdataDir)
         store.refreshT3Availability()
         await Self.waitUntil(timeout: .seconds(2)) {
             !store.discoveredProjects.isEmpty
         }
         XCTAssertTrue(store.isT3Enabled)
-        XCTAssertTrue(registrar.registeredCombos.contains(f19.combo))
-        XCTAssertEqual(store.discoveredProjects.map(\.path), [T3Client.normalizePath(projectDir.path)])
+        XCTAssertTrue(hotkeyBackend.registeredCombos.contains(f19.combo))
+        XCTAssertEqual(store.discoveredProjects.map(\.path), [T3Paths.normalizePath(projectDir.path)])
     }
 
     // MARK: - Group 4 (A1 + A3 + B2 + C2 + C5 + C8 + C9.2): Hotkey Recorder Suspension, F21-F24, 97-Key Hygiene & Confirmation Panel
@@ -578,40 +606,42 @@ final class CodeReviewFixesTests: XCTestCase {
             sessions: [Self.makeProcesslessAggregate(id: "claude:wait-1", harness: .claude, workspace: "/tmp/w")]
         ))
 
-        let registrar = FakeCRCarbonRegistrar()
-        let hotkeyCenter = HotkeyCenter(store: store, registrar: registrar)
+        let backend = FakeHotkeyPlatformBackend()
+        let hotkeyCenter = HotkeyCenter(store: store, backend: backend)
         let f13 = try XCTUnwrap(HotkeyShortcut.functionKey(13))
         XCTAssertEqual(hotkeyCenter.bind(f13, to: .attentionQueue), .bound(f13))
-        XCTAssertEqual(registrar.registeredCombos, [f13.combo])
+        XCTAssertEqual(backend.registeredCombos, [f13.combo])
 
-        // Arming recorder for `.quickSwitcher` suspends Carbon registrations
+        // Arming recorder for `.quickSwitcher` suspends Carbon registrations & installs single monitor
         hotkeyCenter.beginRecording(for: .quickSwitcher)
         XCTAssertTrue(hotkeyCenter.isRecordingSuspended)
         XCTAssertEqual(hotkeyCenter.activeRecordingTarget, .quickSwitcher)
-        XCTAssertTrue(registrar.registeredCombos.isEmpty, "Active Carbon hotkeys must be unregistered while recording")
-        XCTAssertFalse(registrar.simulatePress(f13), "Pressing already-bound F13 while recording must NOT fire Carbon hotkey")
+        XCTAssertTrue(backend.registeredCombos.isEmpty, "Active Carbon hotkeys must be unregistered while recording")
+        XCTAssertTrue(backend.hasKeyDownMonitor)
+        XCTAssertFalse(backend.simulatePress(f13), "Pressing already-bound F13 while recording must NOT fire Carbon hotkey")
         XCTAssertEqual(router.jumpCount, 0)
 
         // Arming another recorder row switches `activeRecordingTarget` atomically to the new row while staying suspended
         hotkeyCenter.beginRecording(for: .toggleDashboard)
         XCTAssertTrue(hotkeyCenter.isRecordingSuspended)
         XCTAssertEqual(hotkeyCenter.activeRecordingTarget, .toggleDashboard)
-        XCTAssertTrue(registrar.registeredCombos.isEmpty)
+        XCTAssertTrue(backend.registeredCombos.isEmpty)
+        XCTAssertEqual(backend.activeMonitorCount, 1)
+        XCTAssertEqual(backend.suspendSymbolicCount, 1)
 
-        // Finishing recording with already-bound F13 restores active Carbon registrations AND surfaces Layer-1 `.inAppDuplicate`
-        hotkeyCenter.endRecording(for: .toggleDashboard)
+        // Pressing already-bound F13 via synthetic keyDown restores active Carbon registrations AND surfaces Layer-1 `.inAppDuplicate`
+        XCTAssertTrue(backend.sendKeyDown(HotkeyRecordedKeyEvent(keyCode: f13.keyCode, modifierFlags: [])))
         XCTAssertFalse(hotkeyCenter.isRecordingSuspended)
         XCTAssertNil(hotkeyCenter.activeRecordingTarget)
-        XCTAssertEqual(registrar.registeredCombos, [f13.combo], "Ending recording must restore existing Carbon registrations")
-
-        let duplicateAttempt = hotkeyCenter.bind(f13, to: .toggleDashboard)
-        if case .rejected(.inAppDuplicate(let conflictingTarget, _)) = duplicateAttempt {
+        XCTAssertFalse(backend.hasKeyDownMonitor)
+        XCTAssertEqual(backend.resumeSymbolicCount, 1)
+        XCTAssertEqual(backend.registeredCombos, [f13.combo], "Ending recording must restore existing Carbon registrations")
+        if case .inAppDuplicate(let conflictingTarget, _) = hotkeyCenter.issuesByTarget[.toggleDashboard] {
             XCTAssertEqual(conflictingTarget, .attentionQueue)
         } else {
-            XCTFail("Expected .inAppDuplicate conflict feedback when binding F13 to second target")
+            XCTFail("Expected .inAppDuplicate conflict feedback when recording F13 onto second target")
         }
-        XCTAssertNotNil(hotkeyCenter.issuesByTarget[.toggleDashboard])
-        XCTAssertEqual(registrar.registeredCombos, [f13.combo])
+        XCTAssertEqual(backend.registeredCombos, [f13.combo])
     }
 
     @MainActor
@@ -775,17 +805,16 @@ final class CodeReviewFixesTests: XCTestCase {
         try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: sandbox) }
 
-        let t3Spy = SpyCRT3Service()
+        let t3Spy = SpyCRT3SystemBackend()
         let resolver = StaticCRHostResolver(hosts: [
             "claude:t3-1": .t3(.init(threadId: "t3-thr-1", workspaceRoot: sandbox.path, environmentId: "env-1"))
         ])
         let store = DeckStore(
-            client: t3Spy,
+            t3Host: .noop(availability: .available(), system: t3Spy),
             persistence: PreferenceStore(url: sandbox.appendingPathComponent("preferences.json")),
             defaultProject: sandbox.path,
             hostResolver: resolver,
-            hostRouter: FakeCRSilentRouter(),
-            t3AvailabilityDetector: StaticT3AvailabilityDetector(.available())
+            hostRouter: FakeCRSilentRouter()
         )
         store.ingestSnapshot(MonitorSnapshot(
             capturedAt: "2026-12-21T11:00:00.000Z",
@@ -929,7 +958,7 @@ final class CodeReviewFixesTests: XCTestCase {
         XCTAssertEqual(
             store.sessions.map(\.id),
             ["codex:newer-utc", "claude:older-tz"],
-            "SessionBoard must sort by parsed Date rather than raw ISO-8601 string comparison"
+            "SessionStateEngine must sort by parsed Date rather than raw ISO-8601 string comparison"
         )
         XCTAssertEqual(
             switcher.results.map(\.id),
@@ -1153,16 +1182,16 @@ final class CodeReviewFixesTests: XCTestCase {
             }
         )
         let resolver = HostResolver(
-            t3Reader: NoopT3IdentityReader(),
-            codexOriginatorReader: NoopCodexOriginatorReader(),
+            t3Host: .unavailable(),
+            codexOriginatorReader: .disabled,
             processInspector: inspector,
             workspaceHostProbe: asyncProbe
         )
         let store = DeckStore(
+            t3Host: .unavailable(),
             persistence: PreferenceStore(url: sandbox.appendingPathComponent("preferences.json")),
             defaultProject: nil,
-            hostResolver: resolver,
-            t3AvailabilityDetector: StaticT3AvailabilityDetector(.unavailable)
+            hostResolver: resolver
         )
 
         let start = ContinuousClock.now
@@ -1187,45 +1216,40 @@ final class CodeReviewFixesTests: XCTestCase {
     @MainActor
     func testEndRecordingRestoresSymbolicHotKeysCarbonRegistrationsAndCleanupEvenWhenWindowCloses() async throws {
         // C12: Closing or minimizing Settings calls hotkeyCenter.endRecording() which must synchronously
-        // run local monitor cleanup, pop symbolic hotkey mode, and restore active Carbon registrations.
+        // tear down the backend keyDown monitor, pop symbolic hotkey mode, and restore active Carbon registrations.
         let sandbox = FileManager.default.temporaryDirectory.appendingPathComponent("ad-c12-\(UUID().uuidString.prefix(8))", isDirectory: true)
         try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: sandbox) }
 
         let store = DeckStore(
+            t3Host: .unavailable(),
             persistence: PreferenceStore(url: sandbox.appendingPathComponent("preferences.json")),
-            defaultProject: nil,
-            t3AvailabilityDetector: StaticT3AvailabilityDetector(.unavailable)
+            defaultProject: nil
         )
-        let registrar = FakeCRCarbonRegistrar()
-        let symbolicMode = NoopSymbolicHotKeyModeManager()
-        let center = HotkeyCenter(
-            store: store,
-            registrar: registrar,
-            symbolicProvider: NoopSymbolicHotKeyProvider(),
-            symbolicModeManager: symbolicMode
-        )
+        let backend = FakeHotkeyPlatformBackend()
+        let center = HotkeyCenter(store: store, backend: backend)
 
         let f13 = try XCTUnwrap(HotkeyShortcut.functionKey(13))
         XCTAssertEqual(center.bind(f13, to: .attentionQueue), HotkeyBindOutcome.bound(f13))
-        XCTAssertEqual(registrar.registeredCombos, [f13.combo])
+        XCTAssertEqual(backend.registeredCombos, [f13.combo])
 
-        var monitorRemovedCount = 0
-        center.beginRecording(for: .quickSwitcher) {
-            monitorRemovedCount += 1
-        }
+        center.beginRecording(for: .quickSwitcher)
         XCTAssertTrue(center.isRecordingSuspended)
-        XCTAssertTrue(symbolicMode.isSuspended)
-        XCTAssertTrue(registrar.registeredCombos.isEmpty)
+        XCTAssertTrue(backend.isSymbolicHotKeysSuspended)
+        XCTAssertTrue(backend.hasKeyDownMonitor)
+        XCTAssertEqual(backend.activeMonitorCount, 1)
+        XCTAssertTrue(backend.registeredCombos.isEmpty)
 
         // Simulate windowWillClose / windowDidMiniaturize calling endRecording() unconditionally
         center.endRecording()
         XCTAssertFalse(center.isRecordingSuspended)
         XCTAssertNil(center.activeRecordingTarget)
-        XCTAssertFalse(symbolicMode.isSuspended)
-        XCTAssertEqual(symbolicMode.resumeCount, 1)
-        XCTAssertEqual(monitorRemovedCount, 1)
-        XCTAssertEqual(registrar.registeredCombos, [f13.combo])
+        XCTAssertFalse(backend.isSymbolicHotKeysSuspended)
+        XCTAssertEqual(backend.resumeSymbolicCount, 1)
+        XCTAssertFalse(backend.hasKeyDownMonitor)
+        XCTAssertEqual(backend.activeMonitorCount, 0)
+        XCTAssertEqual(backend.removeMonitorCount, 1)
+        XCTAssertEqual(backend.registeredCombos, [f13.combo])
 
         // Standards: SettingsSearchIndex gates T3-only entries when T3 is disabled
         let disabledResults = SettingsSearchIndex.search("t3", includeT3: false).map(\.id)
@@ -1278,14 +1302,14 @@ final class CodeReviewFixesTests: XCTestCase {
         let errText = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         XCTAssertEqual(proc.terminationStatus, 0, "C13 verification failed: \(errText)")
 
-        // C14.2: T3HostActionService.discover(...) resolves a newly installed `t3` binary post-launch without restart
+        // C14.2: T3HostAdapter.live(...) resolves a newly installed `t3` binary post-launch without restart
         let sandbox = FileManager.default.temporaryDirectory.appendingPathComponent("ad-c14-\(UUID().uuidString.prefix(8))", isDirectory: true)
         try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: sandbox) }
         let binDir = sandbox.appendingPathComponent("custom-bin", isDirectory: true)
         try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
 
-        let service = T3HostActionService.discover(
+        let service = T3HostAdapter.live(
             homeDirectory: sandbox.path,
             environment: ["PATH": binDir.path]
         )
@@ -1345,13 +1369,13 @@ private struct StubWorkspaceHostProbe: WorkspaceHostProbing {
     let mapping: [String: DeckHost]
 
     func resolveHost(forWorkspacePath workspacePath: String) -> DeckHost? {
-        let normalized = T3Client.normalizePath(workspacePath)
+        let normalized = T3Paths.normalizePath(workspacePath)
         if let exact = mapping[normalized] {
             return exact
         }
         return mapping
             .filter { key, _ in
-                let base = T3Client.normalizePath(key)
+                let base = T3Paths.normalizePath(key)
                 return base != "/" && normalized.hasPrefix(base + "/")
             }
             .max(by: { $0.key.count < $1.key.count })?
@@ -1368,24 +1392,6 @@ private final class FakeCRProcessInspector: ProcessInspecting, @unchecked Sendab
 
     func inspectProcess(pid: Int) -> ProcessEnvironmentSnapshot? {
         processes[pid]
-    }
-}
-
-private final class MutableT3AvailabilityDetector: T3AvailabilityDetecting, @unchecked Sendable {
-    private let lock = NSLock()
-    private var current: T3AvailabilitySnapshot
-
-    init(snapshot: T3AvailabilitySnapshot) {
-        self.current = snapshot
-    }
-
-    var snapshot: T3AvailabilitySnapshot {
-        get { lock.withLock { current } }
-        set { lock.withLock { current = newValue } }
-    }
-
-    func detect() -> T3AvailabilitySnapshot {
-        snapshot
     }
 }
 
@@ -1426,38 +1432,6 @@ private final class FailingDeepLinkHostBackend: HostExecutionBackend, @unchecked
     }
 }
 
-@MainActor
-private final class FakeCRCarbonRegistrar: CarbonHotkeyRegistering {
-    var onHotKeyPressed: ((HotkeyRegistrationToken) -> Void)?
-    private var byToken: [HotkeyRegistrationToken: HotkeyKeyCombo] = [:]
-
-    var registeredCombos: Set<HotkeyKeyCombo> {
-        Set(byToken.values)
-    }
-
-    func registerHotKey(token: HotkeyRegistrationToken, keyCode: UInt16, carbonModifiers: UInt32) -> OSStatus {
-        byToken[token] = HotkeyKeyCombo(keyCode: keyCode, carbonModifiers: carbonModifiers)
-        return noErr
-    }
-
-    func unregisterHotKey(token: HotkeyRegistrationToken) {
-        byToken.removeValue(forKey: token)
-    }
-
-    func unregisterAll() {
-        byToken.removeAll()
-    }
-
-    @discardableResult
-    func simulatePress(_ shortcut: HotkeyShortcut) -> Bool {
-        guard let token = byToken.first(where: { $0.value == shortcut.combo })?.key else {
-            return false
-        }
-        onHotKeyPressed?(token)
-        return true
-    }
-}
-
 private struct StaticCRHostResolver: SessionHostResolving {
     let hosts: [String: DeckHost]
 
@@ -1486,7 +1460,7 @@ private final class FakeCRSilentRouter: HostRouting {
     }
 }
 
-private final class SpyCRT3Service: T3Serving, @unchecked Sendable {
+private final class SpyCRT3SystemBackend: T3SystemBackend, @unchecked Sendable {
     private let lock = NSLock()
     private var prompts: [String] = []
 
@@ -1494,8 +1468,25 @@ private final class SpyCRT3Service: T3Serving, @unchecked Sendable {
         lock.withLock { prompts }
     }
 
-    func perform(_ intent: ActionIntent) async throws -> T3ActionReceipt {
-        lock.withLock { prompts.append(intent.prompt) }
-        return T3ActionReceipt(threadId: "t3-thr-1", delivery: "sent")
+    func resolveInstalledAppURL(bundleIdentifiers: [String]) -> URL? { nil }
+    func isExecutableFile(atPath path: String) -> Bool { true }
+
+    func runCLI(
+        executable: String,
+        arguments: [String],
+        stdinData: Data?,
+        timeout: TimeInterval,
+        gracePeriod: TimeInterval
+    ) async throws -> SubprocessOutput {
+        let prompt = String(decoding: stdinData ?? Data(), as: UTF8.self)
+        lock.withLock { prompts.append(prompt) }
+        return SubprocessOutput(
+            exitCode: 0,
+            stdout: Data(#"{"threadId":"t3-thr-1","delivery":"sent"}"#.utf8)
+        )
     }
+
+    @MainActor func activateT3App(fallbackAppURL: URL?) async -> Bool { true }
+    @MainActor func isAccessibilityTrusted(prompt: Bool) -> Bool { true }
+    @MainActor func postCommandKeyShortcut(keyCode: CGKeyCode) async -> Bool { true }
 }

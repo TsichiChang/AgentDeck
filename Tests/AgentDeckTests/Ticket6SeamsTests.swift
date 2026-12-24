@@ -93,29 +93,24 @@ final class Ticket6SeamsTests: XCTestCase {
         )
         XCTAssertEqual(optSpace.displayString, "⌥Space")
 
-        // 3. Wire HotkeyCenter with injectable FakeCarbonHotkeyRegistrar + FakeSymbolicHotKeyProvider
-        let registrar = FakeCarbonHotkeyRegistrar()
-        let symbolicProvider = FakeSymbolicHotKeyProvider(hotKeys: [
+        // 3. Wire HotkeyCenter with injectable FakeHotkeyPlatformBackend
+        let backend = FakeHotkeyPlatformBackend(symbolicHotKeys: [
             // Spotlight Cmd+Space occupied by macOS
             SystemSymbolicHotKey(keyCode: UInt16(kVK_Space), carbonModifiers: UInt32(cmdKey), enabled: true)
         ])
         let store = DeckStore(persistence: prefStore, defaultProject: nil)
-        let hotkeyCenter = HotkeyCenter(
-            store: store,
-            registrar: registrar,
-            symbolicProvider: symbolicProvider
-        )
+        let hotkeyCenter = HotkeyCenter(store: store, backend: backend)
 
         // Zero pre-occupied registrations on initial sync even with globalHotkeys == true!
         hotkeyCenter.sync()
-        XCTAssertTrue(registrar.registeredByToken.isEmpty, "Zero global hotkeys may be registered before user binds any")
+        XCTAssertTrue(backend.registeredByToken.isEmpty, "Zero global hotkeys may be registered before user binds any")
 
         // Bind bare F13 to Attention Queue -> registers cleanly in Carbon with modifiers == 0
         let f13 = try XCTUnwrap(HotkeyShortcut.functionKey(13))
         let bindF13Outcome = hotkeyCenter.bind(f13, to: .attentionQueue)
         XCTAssertEqual(bindF13Outcome, .bound(f13))
         XCTAssertEqual(store.preferences.hotkeyBindings.attentionQueue, f13)
-        XCTAssertEqual(registrar.registeredCombos, [f13.combo])
+        XCTAssertEqual(backend.registeredCombos, [f13.combo])
 
         // Layer 1 conflict: In-app duplicate binding rejected with conflicting action title
         let dupOutcome = hotkeyCenter.bind(f13, to: .quickSwitcher)
@@ -144,7 +139,7 @@ final class Ticket6SeamsTests: XCTestCase {
 
         // Layer 3 conflict: Carbon RegisterEventHotKey returns eventHotKeyExistsErr (-9878)
         let f14 = try XCTUnwrap(HotkeyShortcut.functionKey(14))
-        registrar.stubStatus(OSStatus(eventHotKeyExistsErr), for: f14.combo)
+        backend.stubStatus(OSStatus(eventHotKeyExistsErr), for: f14.combo)
         let exclusiveFailOutcome = hotkeyCenter.bind(f14, to: .quickSwitcher)
         if case .rejected(.carbonRegistrationFailed(let code, let msg)) = exclusiveFailOutcome {
             XCTAssertEqual(code, Int32(eventHotKeyExistsErr))
@@ -160,13 +155,13 @@ final class Ticket6SeamsTests: XCTestCase {
         // Valid binding for Quick Switcher (Opt+Space) clears prior issue and persists
         XCTAssertEqual(hotkeyCenter.bind(optSpace, to: .quickSwitcher), .bound(optSpace))
         XCTAssertNil(hotkeyCenter.issuesByTarget[.quickSwitcher])
-        XCTAssertEqual(Set(registrar.registeredCombos), [f13.combo, optSpace.combo])
+        XCTAssertEqual(Set(backend.registeredCombos), [f13.combo, optSpace.combo])
 
         // Unbinding Attention Queue calls UnregisterEventHotKey cleanly and sets explicit feedback
         XCTAssertEqual(hotkeyCenter.bind(nil, to: .attentionQueue), .unbound)
         XCTAssertNil(store.preferences.hotkeyBindings.attentionQueue)
-        XCTAssertEqual(registrar.registeredCombos, [optSpace.combo])
-        XCTAssertGreaterThanOrEqual(registrar.unregisterCallCount, 1)
+        XCTAssertEqual(backend.registeredCombos, [optSpace.combo])
+        XCTAssertGreaterThanOrEqual(backend.unregisterCallCount, 1)
         XCTAssertTrue(store.hotkeyMessage?.contains("已解除") == true)
 
         // Verify persisted JSON strips legacy slotProjects / liveSlotOrder and round-trips HotkeyShortcut
@@ -204,8 +199,8 @@ final class Ticket6SeamsTests: XCTestCase {
             hostResolver: resolver,
             hostRouter: router
         )
-        let registrar = FakeCarbonHotkeyRegistrar()
-        let hotkeyCenter = HotkeyCenter(store: store, registrar: registrar)
+        let backend = FakeHotkeyPlatformBackend()
+        let hotkeyCenter = HotkeyCenter(store: store, backend: backend)
         var dashboardToggleCount = 0
         hotkeyCenter.onToggleDashboard = { dashboardToggleCount += 1 }
 
@@ -240,7 +235,7 @@ final class Ticket6SeamsTests: XCTestCase {
             "pi:101:wait-newer"
         ] {
             let countBefore = router.jumpedSessionIDs.count
-            XCTAssertTrue(registrar.simulatePress(f13))
+            XCTAssertTrue(backend.simulatePress(f13))
             await Self.waitUntil { router.jumpedSessionIDs.count == countBefore + 1 }
             XCTAssertEqual(router.jumpedSessionIDs.last, expectedID)
         }
@@ -272,14 +267,14 @@ final class Ticket6SeamsTests: XCTestCase {
         ])
         let prefStore = PreferenceStore(url: sandbox.appendingPathComponent("preferences.json"))
         let store = DeckStore(
+            t3Host: .noop(availability: .available()),
             persistence: prefStore,
             defaultProject: nil,
             hostResolver: resolver,
-            hostRouter: router,
-            t3AvailabilityDetector: StaticT3AvailabilityDetector(.available())
+            hostRouter: router
         )
-        let registrar = FakeCarbonHotkeyRegistrar()
-        let hotkeyCenter = HotkeyCenter(store: store, registrar: registrar)
+        let backend = FakeHotkeyPlatformBackend()
+        let hotkeyCenter = HotkeyCenter(store: store, backend: backend)
         var dashboardToggleCount = 0
         hotkeyCenter.onToggleDashboard = { dashboardToggleCount += 1 }
 
@@ -333,25 +328,25 @@ final class Ticket6SeamsTests: XCTestCase {
         XCTAssertEqual(store.anchors(matching: pinnedSession).map(\.label), ["Pinned Pi"])
 
         // 2. Pressing Workspace Anchor (F15) with 3 active sessions jumps silently to highest-urgency session (waiting_input)
-        XCTAssertTrue(registrar.simulatePress(f15))
+        XCTAssertTrue(backend.simulatePress(f15))
         await Self.waitUntil { router.jumpedSessionIDs.count == 1 }
         XCTAssertEqual(router.jumpedSessionIDs.last, "codex:alpha-wait")
 
         // 3. Pressing Empty Workspace Anchors (F16 -> t3 app, F17 -> codex app) opens new session UI directly WITHOUT confirmation!
-        XCTAssertTrue(registrar.simulatePress(f16))
+        XCTAssertTrue(backend.simulatePress(f16))
         await Self.waitUntil { router.openedWorkspaces.count == 1 }
         XCTAssertNil(store.intent, "Empty workspace Anchor must bypass CommandGate confirmation")
-        XCTAssertEqual(router.openedWorkspaces[0].path, T3Client.normalizePath(repoEmptyT3.path))
+        XCTAssertEqual(router.openedWorkspaces[0].path, T3Paths.normalizePath(repoEmptyT3.path))
         XCTAssertEqual(router.openedWorkspaces[0].host, .t3)
 
-        XCTAssertTrue(registrar.simulatePress(f17))
+        XCTAssertTrue(backend.simulatePress(f17))
         await Self.waitUntil { router.openedWorkspaces.count == 2 }
         XCTAssertNil(store.intent)
-        XCTAssertEqual(router.openedWorkspaces[1].path, T3Client.normalizePath(repoEmptyCodex.path))
+        XCTAssertEqual(router.openedWorkspaces[1].path, T3Paths.normalizePath(repoEmptyCodex.path))
         XCTAssertEqual(router.openedWorkspaces[1].host, .codexDesktop)
 
         // 4. Pressing Pinned Session Anchor (F18) jumps directly to that pinned session
-        XCTAssertTrue(registrar.simulatePress(f18))
+        XCTAssertTrue(backend.simulatePress(f18))
         await Self.waitUntil { router.jumpedSessionIDs.count == 2 }
         XCTAssertEqual(router.jumpedSessionIDs.last, "pi:777:pinned")
         XCTAssertEqual(dashboardToggleCount, 0)
@@ -368,36 +363,36 @@ final class Ticket6SeamsTests: XCTestCase {
         ]
         for digit in 1...9 {
             XCTAssertEqual(
-                MacT3DesktopController.keyCode(forSidebarDigit: digit),
+                T3HostAdapter.keyCode(forSidebarDigit: digit),
                 expectedCodes[digit],
                 "Mismatch for T3 ⌘\(digit) Carbon virtual keyCode"
             )
         }
-        XCTAssertNil(MacT3DesktopController.keyCode(forSidebarDigit: 0))
-        XCTAssertNil(MacT3DesktopController.keyCode(forSidebarDigit: 10))
+        XCTAssertNil(T3HostAdapter.keyCode(forSidebarDigit: 0))
+        XCTAssertNil(T3HostAdapter.keyCode(forSidebarDigit: 10))
 
-        // 2. Wire store + RecordingT3DesktopController + HotkeyCenter
+        // 2. Wire store + T3HostAdapter with RecordingT3SystemBackend + HotkeyCenter
         let sandbox = FileManager.default.temporaryDirectory
             .appendingPathComponent("agentdeck-t6-seam4-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: sandbox) }
 
-        let desktop = RecordingT3DesktopController()
+        let t3System = RecordingT3SystemBackend()
+        let t3Host = T3HostAdapter.noop(availability: .available(), system: t3System)
         let router = RecordingSilentHostRouter()
         let resolver = StaticMapHostResolver(hosts: [
             "claude:t3-live": .t3(.init(threadId: "t3-thr-77", workspaceRoot: "/tmp/t3-ws", environmentId: "env-1"))
         ])
         let prefStore = PreferenceStore(url: sandbox.appendingPathComponent("preferences.json"))
         let store = DeckStore(
+            t3Host: t3Host,
             persistence: prefStore,
             defaultProject: nil,
-            desktop: desktop,
             hostResolver: resolver,
-            hostRouter: router,
-            t3AvailabilityDetector: StaticT3AvailabilityDetector(.available())
+            hostRouter: router
         )
-        let registrar = FakeCarbonHotkeyRegistrar()
-        let hotkeyCenter = HotkeyCenter(store: store, registrar: registrar)
+        let backend = FakeHotkeyPlatformBackend()
+        let hotkeyCenter = HotkeyCenter(store: store, backend: backend)
         var presentedConfirmations: [ActionIntent] = []
         hotkeyCenter.onPresentCommandConfirmation = { presentedConfirmations.append($0) }
 
@@ -425,10 +420,22 @@ final class Ticket6SeamsTests: XCTestCase {
         )
         XCTAssertEqual(reqWithT3Sidebar.first { $0.kind == .accessibility }?.neededByCurrentConfig, true)
 
-        // Pressing F19 silently activates T3 and forwards ⌘8
-        XCTAssertTrue(registrar.simulatePress(f19))
-        await Self.waitUntil { desktop.forwardedDigits == [8] }
-        XCTAssertEqual(desktop.forwardedDigits, [8])
+        // Pressing F19 silently activates T3 and forwards ⌘8 (Carbon keyCode 0x1C)
+        XCTAssertTrue(backend.simulatePress(f19))
+        await Self.waitUntil { t3System.postedKeyCodes == [CGKeyCode(kVK_ANSI_8)] }
+        XCTAssertEqual(t3System.postedKeyCodes, [CGKeyCode(kVK_ANSI_8)])
+        XCTAssertEqual(t3System.activateCount, 1)
+
+        // Verify Accessibility-denied path prompts only once and reports actionable Chinese warning
+        t3System.accessibilityTrusted = false
+        let warning1 = await t3Host.activateAndSelectShortcut(3)
+        XCTAssertTrue(warning1?.contains("辅助功能") == true)
+        XCTAssertEqual(t3System.accessibilityPromptCount, 1)
+        let warning2 = await t3Host.activateAndSelectShortcut(4)
+        XCTAssertTrue(warning2?.contains("辅助功能") == true)
+        XCTAssertEqual(t3System.accessibilityPromptCount, 1, "Accessibility prompt must only be shown once per session")
+        XCTAssertEqual(t3System.postedKeyCodes, [CGKeyCode(kVK_ANSI_8)], "No CGEvent may be posted while Accessibility is denied")
+        t3System.accessibilityTrusted = true
 
         // Ingest a T3-hosted session and press F20 -> drafts CommandGate intent & invokes confirmation presenter
         store.ingestSnapshot(MonitorSnapshot(
@@ -437,7 +444,7 @@ final class Ticket6SeamsTests: XCTestCase {
                 Self.makeAggregate(id: "claude:t3-live", harness: .claude, state: .waitingInput, cwd: "/tmp/t3-ws")
             ]
         ))
-        XCTAssertTrue(registrar.simulatePress(f20))
+        XCTAssertTrue(backend.simulatePress(f20))
         XCTAssertEqual(presentedConfirmations.count, 1)
         XCTAssertEqual(store.intent?.prompt, firstCommand.prompt)
         store.cancelIntent()
@@ -445,8 +452,8 @@ final class Ticket6SeamsTests: XCTestCase {
         // Disabling T3 integration unregisters both T3 global hotkeys AND drops Accessibility requirement to false!
         XCTAssertTrue(store.edit(.t3IntegrationEnabled(false)))
         hotkeyCenter.sync()
-        XCTAssertFalse(registrar.registeredCombos.contains(f19.combo))
-        XCTAssertFalse(registrar.registeredCombos.contains(f20.combo))
+        XCTAssertFalse(backend.registeredCombos.contains(f19.combo))
+        XCTAssertFalse(backend.registeredCombos.contains(f20.combo))
         let reqT3Disabled = DeckPermissionRequirement.evaluate(
             snapshot: deniedSnap,
             preferences: store.preferences,
@@ -457,8 +464,8 @@ final class Ticket6SeamsTests: XCTestCase {
         // Re-enabling T3 integration restores registration of saved T3 hotkeys
         XCTAssertTrue(store.edit(.t3IntegrationEnabled(true)))
         hotkeyCenter.sync()
-        XCTAssertTrue(registrar.registeredCombos.contains(f19.combo))
-        XCTAssertTrue(registrar.registeredCombos.contains(f20.combo))
+        XCTAssertTrue(backend.registeredCombos.contains(f19.combo))
+        XCTAssertTrue(backend.registeredCombos.contains(f20.combo))
     }
 
     // MARK: - Seam 5: Quick Switcher Keyboard Search, Unbound/All Filtering, Arrow Navigation & Silent Enter Jump
@@ -494,14 +501,14 @@ final class Ticket6SeamsTests: XCTestCase {
         )))
 
         let switcher = QuickSwitcherModel(store: store)
-        let registrar = FakeCarbonHotkeyRegistrar()
-        let hotkeyCenter = HotkeyCenter(store: store, registrar: registrar)
+        let backend = FakeHotkeyPlatformBackend()
+        let hotkeyCenter = HotkeyCenter(store: store, backend: backend)
         var summonCount = 0
         hotkeyCenter.onSummonQuickSwitcher = { summonCount += 1 }
 
         let optK = HotkeyShortcut(keyCode: UInt16(kVK_ANSI_K), modifiers: [.option])
         XCTAssertEqual(hotkeyCenter.bind(optK, to: .quickSwitcher), .bound(optK))
-        XCTAssertTrue(registrar.simulatePress(optK))
+        XCTAssertTrue(backend.simulatePress(optK))
         XCTAssertEqual(summonCount, 1)
 
         store.ingestSnapshot(MonitorSnapshot(
@@ -701,6 +708,260 @@ final class Ticket6SeamsTests: XCTestCase {
         adapter.stopSynchronously()
     }
 
+    // MARK: - Seam 7: Internalized HotkeyCenter Recording Lifecycle & Pure Settings Form Helpers
+
+    @MainActor
+    func testHotkeyCenterRecordingLifecycleSuspendsRestoresSwitchesTargetsAndEvaluatesSyntheticKeyEvents() throws {
+        let sandbox = FileManager.default.temporaryDirectory
+            .appendingPathComponent("agentdeck-t6-seam7-recording-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        let prefStore = PreferenceStore(url: sandbox.appendingPathComponent("preferences.json"))
+        let store = DeckStore(persistence: prefStore, defaultProject: nil)
+        let backend = FakeHotkeyPlatformBackend(symbolicHotKeys: [
+            SystemSymbolicHotKey(keyCode: UInt16(kVK_Space), carbonModifiers: UInt32(cmdKey), enabled: true)
+        ])
+        let center = HotkeyCenter(store: store, backend: backend)
+
+        var centerCommits: [(DeckHotkeyTarget, HotkeyShortcut?, HotkeyBindOutcome)] = []
+        center.onRecordingCommitted = { target, shortcut, outcome in
+            centerCommits.append((target, shortcut, outcome))
+        }
+
+        let f13 = try XCTUnwrap(HotkeyShortcut.functionKey(13))
+        let optSpace = HotkeyShortcut(keyCode: UInt16(kVK_Space), modifiers: [.option])
+        XCTAssertEqual(center.bind(f13, to: .attentionQueue), .bound(f13))
+        XCTAssertEqual(backend.registeredCombos, [f13.combo])
+
+        // 1. Start recording suspends global hotkeys & disables system symbolic hotkeys; endRecording() restores both
+        center.beginRecording(for: .quickSwitcher)
+        XCTAssertTrue(center.isRecordingSuspended)
+        XCTAssertEqual(center.activeRecordingTarget, .quickSwitcher)
+        XCTAssertTrue(backend.registeredCombos.isEmpty)
+        XCTAssertTrue(backend.isSymbolicHotKeysSuspended)
+        XCTAssertEqual(backend.suspendSymbolicCount, 1)
+        XCTAssertEqual(backend.resumeSymbolicCount, 0)
+        XCTAssertTrue(backend.hasKeyDownMonitor)
+        XCTAssertEqual(backend.activeMonitorCount, 1)
+        XCTAssertEqual(backend.installMonitorCount, 1)
+        XCTAssertEqual(backend.removeMonitorCount, 0)
+
+        // Mismatched endRecording(for:) is ignored while recording another target
+        center.endRecording(for: .toggleDashboard)
+        XCTAssertEqual(center.activeRecordingTarget, .quickSwitcher)
+        XCTAssertTrue(backend.hasKeyDownMonitor)
+
+        center.endRecording()
+        XCTAssertFalse(center.isRecordingSuspended)
+        XCTAssertNil(center.activeRecordingTarget)
+        XCTAssertFalse(backend.isSymbolicHotKeysSuspended)
+        XCTAssertEqual(backend.suspendSymbolicCount, 1)
+        XCTAssertEqual(backend.resumeSymbolicCount, 1)
+        XCTAssertFalse(backend.hasKeyDownMonitor)
+        XCTAssertEqual(backend.activeMonitorCount, 0)
+        XCTAssertEqual(backend.removeMonitorCount, 1)
+        XCTAssertEqual(backend.registeredCombos, [f13.combo])
+
+        // 2. Switching directly from Target A to Target B tears down Target A's monitor and keeps symbolic hotkeys balanced
+        center.beginRecording(for: .quickSwitcher)
+        XCTAssertEqual(backend.installMonitorCount, 2)
+        XCTAssertEqual(backend.removeMonitorCount, 1)
+        XCTAssertEqual(backend.activeMonitorCount, 1)
+        XCTAssertEqual(backend.suspendSymbolicCount, 2)
+        XCTAssertEqual(backend.resumeSymbolicCount, 1)
+
+        // Trigger a rejection on Target A first to confirm switching clears Target A's rejection
+        let bareA = HotkeyRecordedKeyEvent(keyCode: UInt16(kVK_ANSI_A), modifierFlags: [], charactersIgnoringModifiers: "a")
+        XCTAssertTrue(backend.sendKeyDown(bareA))
+        XCTAssertNotNil(center.recordingRejection(for: .quickSwitcher))
+
+        center.beginRecording(for: .toggleDashboard)
+        XCTAssertEqual(center.activeRecordingTarget, .toggleDashboard)
+        XCTAssertNil(center.recordingRejection)
+        XCTAssertNil(center.recordingRejection(for: .quickSwitcher))
+        XCTAssertEqual(backend.installMonitorCount, 3, "Target B must install a fresh monitor")
+        XCTAssertEqual(backend.removeMonitorCount, 2, "Switching A -> B must tear down Target A's monitor first")
+        XCTAssertEqual(backend.activeMonitorCount, 1)
+        XCTAssertEqual(backend.suspendSymbolicCount, 2, "Symbolic hotkeys must NOT be double-suspended across target switches")
+        XCTAssertEqual(backend.resumeSymbolicCount, 1)
+
+        center.endRecording(for: .toggleDashboard)
+        XCTAssertEqual(backend.removeMonitorCount, 3)
+        XCTAssertEqual(backend.activeMonitorCount, 0)
+        XCTAssertEqual(backend.suspendSymbolicCount, 2)
+        XCTAssertEqual(backend.resumeSymbolicCount, 2, "Symbolic hotkeys must be restored exactly once on final end")
+        XCTAssertFalse(backend.isSymbolicHotKeysSuspended)
+        XCTAssertEqual(backend.registeredCombos, [f13.combo])
+
+        // 3. Synthetic keyDown evaluation: modifier-only ignored, F21-F24 rejected, Esc cancels, valid commits, Delete clears
+        var sessionCommits: [(HotkeyShortcut?, HotkeyBindOutcome)] = []
+        center.beginRecording(for: .quickSwitcher) { shortcut, outcome in
+            sessionCommits.append((shortcut, outcome))
+        }
+
+        // 3a. Modifier-only keyDown is consumed and ignored; remains recording
+        XCTAssertTrue(backend.sendKeyDown(HotkeyRecordedKeyEvent(keyCode: UInt16(kVK_Command), modifierFlags: [.command])))
+        XCTAssertEqual(center.activeRecordingTarget, .quickSwitcher)
+        XCTAssertTrue(backend.hasKeyDownMonitor)
+        XCTAssertNil(center.recordingRejection)
+        XCTAssertTrue(sessionCommits.isEmpty)
+
+        // 3b. Unmapped F21 (encoded via charactersIgnoringModifiers Unicode scalar NSF21FunctionKey) sets recordingRejection
+        let f21Scalar = String(UnicodeScalar(NSF21FunctionKey)!)
+        XCTAssertTrue(backend.sendKeyDown(HotkeyRecordedKeyEvent(
+            keyCode: 0x80,
+            modifierFlags: [],
+            charactersIgnoringModifiers: f21Scalar
+        )))
+        XCTAssertEqual(center.activeRecordingTarget, .quickSwitcher, "Rejection keeps recorder armed so user can retry")
+        XCTAssertTrue(center.recordingRejection(for: .quickSwitcher)?.contains("F21") == true)
+        XCTAssertTrue(center.recordingRejection(for: .quickSwitcher)?.contains("F13–F20") == true)
+        XCTAssertNil(center.recordingRejection(for: .toggleDashboard))
+        XCTAssertTrue(sessionCommits.isEmpty)
+
+        // 3c. Esc cancels recording, clears rejection, tears down monitor, restores symbolic hotkeys & global registrations
+        XCTAssertTrue(backend.sendKeyDown(HotkeyRecordedKeyEvent(keyCode: UInt16(kVK_Escape), modifierFlags: [])))
+        XCTAssertNil(center.activeRecordingTarget)
+        XCTAssertFalse(center.isRecordingSuspended)
+        XCTAssertNil(center.recordingRejection)
+        XCTAssertFalse(backend.hasKeyDownMonitor)
+        XCTAssertFalse(backend.isSymbolicHotKeysSuspended)
+        XCTAssertEqual(backend.registeredCombos, [f13.combo])
+        XCTAssertTrue(sessionCommits.isEmpty)
+
+        // 3d. Re-enter recording, reject F24 first, then commit valid Opt+Space -> clears rejection, binds & re-registers
+        center.beginRecording(for: .quickSwitcher) { shortcut, outcome in
+            sessionCommits.append((shortcut, outcome))
+        }
+        XCTAssertTrue(backend.sendKeyDown(HotkeyRecordedKeyEvent(keyCode: 0x81, modifierFlags: [], specialFunctionNumber: 24)))
+        XCTAssertTrue(center.recordingRejection(for: .quickSwitcher)?.contains("F24") == true)
+
+        XCTAssertTrue(backend.sendKeyDown(HotkeyRecordedKeyEvent(
+            keyCode: UInt16(kVK_Space),
+            modifierFlags: [.option],
+            charactersIgnoringModifiers: " "
+        )))
+        XCTAssertNil(center.activeRecordingTarget)
+        XCTAssertNil(center.recordingRejection)
+        XCTAssertFalse(center.isRecordingSuspended)
+        XCTAssertFalse(backend.hasKeyDownMonitor)
+        XCTAssertFalse(backend.isSymbolicHotKeysSuspended)
+        XCTAssertEqual(store.preferences.hotkeyBindings.quickSwitcher, optSpace)
+        XCTAssertEqual(Set(backend.registeredCombos), [f13.combo, optSpace.combo])
+        XCTAssertEqual(sessionCommits.count, 1)
+        XCTAssertEqual(sessionCommits.last?.0, optSpace)
+        XCTAssertEqual(sessionCommits.last?.1, .bound(optSpace))
+        XCTAssertEqual(centerCommits.last?.0, .quickSwitcher)
+        XCTAssertEqual(centerCommits.last?.1, optSpace)
+        XCTAssertEqual(center.noticeMessage(for: .bound(optSpace), target: .quickSwitcher), "已绑定 ⌥Space → 搜索会话")
+
+        // 3e. Delete clears existing binding, tears down monitor, restores symbolic hotkeys & keeps other hotkeys active
+        center.beginRecording(for: .quickSwitcher) { shortcut, outcome in
+            sessionCommits.append((shortcut, outcome))
+        }
+        XCTAssertTrue(backend.sendKeyDown(HotkeyRecordedKeyEvent(keyCode: UInt16(kVK_Delete), modifierFlags: [])))
+        XCTAssertNil(center.activeRecordingTarget)
+        XCTAssertFalse(center.isRecordingSuspended)
+        XCTAssertFalse(backend.hasKeyDownMonitor)
+        XCTAssertFalse(backend.isSymbolicHotKeysSuspended)
+        XCTAssertNil(store.preferences.hotkeyBindings.quickSwitcher)
+        XCTAssertEqual(backend.registeredCombos, [f13.combo])
+        XCTAssertEqual(sessionCommits.count, 2)
+        XCTAssertNil(sessionCommits.last?.0)
+        XCTAssertEqual(sessionCommits.last?.1, .unbound)
+        XCTAssertEqual(center.noticeMessage(for: .unbound, target: .quickSwitcher), "已解除「搜索会话」快捷键")
+
+        // 4. Window-close teardown (`endRecording()`) after target switch & rejection leaks ZERO monitors or symbolic suppression
+        center.beginRecording(for: .quickSwitcher)
+        XCTAssertTrue(backend.sendKeyDown(HotkeyRecordedKeyEvent(keyCode: 0x80, modifierFlags: [], specialFunctionNumber: 22)))
+        XCTAssertNotNil(center.recordingRejection(for: .quickSwitcher))
+        center.beginRecording(for: .toggleDashboard)
+        XCTAssertEqual(backend.activeMonitorCount, 1)
+
+        // Simulate NSWindowDelegate.windowWillClose / windowDidMiniaturize calling endRecording() unconditionally
+        center.endRecording()
+        XCTAssertNil(center.activeRecordingTarget)
+        XCTAssertFalse(center.isRecordingSuspended)
+        XCTAssertNil(center.recordingRejection)
+        XCTAssertEqual(backend.activeMonitorCount, 0)
+        XCTAssertFalse(backend.hasKeyDownMonitor)
+        XCTAssertEqual(backend.installMonitorCount, backend.removeMonitorCount)
+        XCTAssertFalse(backend.isSymbolicHotKeysSuspended)
+        XCTAssertEqual(backend.suspendSymbolicCount, backend.resumeSymbolicCount)
+        XCTAssertEqual(backend.registeredCombos, [f13.combo])
+
+        // Post-teardown keyDown is not consumed & repeated endRecording() is idempotent
+        XCTAssertFalse(backend.sendKeyDown(HotkeyRecordedKeyEvent(keyCode: UInt16(kVK_Space), modifierFlags: [.option])))
+        let resumeBefore = backend.resumeSymbolicCount
+        let removeBefore = backend.removeMonitorCount
+        center.endRecording()
+        XCTAssertEqual(backend.resumeSymbolicCount, resumeBefore)
+        XCTAssertEqual(backend.removeMonitorCount, removeBefore)
+    }
+
+    func testSettingsAnchorDraftAndPermissionsOrderingHelpers() throws {
+        // 1. Empty workspace host choices gate T3 cleanly and effectiveHost falls back to Codex Desktop
+        XCTAssertTrue(SettingsAnchorDraft.availableEmptyWorkspaceHosts(t3Enabled: true).contains(.t3))
+        XCTAssertFalse(SettingsAnchorDraft.availableEmptyWorkspaceHosts(t3Enabled: false).contains(.t3))
+
+        var draft = SettingsAnchorDraft()
+        XCTAssertFalse(draft.canSubmit)
+        XCTAssertNil(draft.buildWorkspaceAnchor(t3Enabled: true))
+        XCTAssertEqual(draft.effectiveHost(t3Enabled: true), .t3)
+        XCTAssertEqual(draft.effectiveHost(t3Enabled: false), .codexDesktop)
+
+        draft.preferredHost = .cursor
+        XCTAssertEqual(draft.effectiveHost(t3Enabled: false), .cursor)
+
+        // 2. Applying selected workspace populates path and fills blank label without clobbering custom label
+        draft.applySelectedWorkspace(path: "  /tmp/my-repo  ", suggestedLabel: "my-repo")
+        XCTAssertTrue(draft.canSubmit)
+        XCTAssertEqual(draft.label, "my-repo")
+        draft.label = "Custom Name"
+        draft.applySelectedWorkspace(path: "/tmp/other-repo", suggestedLabel: "other-repo")
+        XCTAssertEqual(draft.label, "Custom Name")
+
+        draft.preferredHost = .t3
+        let built = try XCTUnwrap(draft.buildWorkspaceAnchor(t3Enabled: false))
+        XCTAssertEqual(built.label, "Custom Name")
+        XCTAssertEqual(built.target, .workspace(path: "/tmp/other-repo", preferredHost: .codexDesktop))
+
+        let updatedHost = SettingsAnchorDraft.updatingWorkspaceHost(built, to: .vscode)
+        XCTAssertEqual(updatedHost.target, .workspace(path: "/tmp/other-repo", preferredHost: .vscode))
+
+        let updatedIndicator = SettingsAnchorDraft.updatingIndicatorMode(updatedHost, to: .explicit(.numpad4))
+        XCTAssertEqual(updatedIndicator.indicatorKeyMode, .explicit(.numpad4))
+
+        draft.reset()
+        XCTAssertFalse(draft.canSubmit)
+        XCTAssertEqual(draft.label, "")
+        XCTAssertEqual(draft.path, "")
+
+        // 3. Permissions ordering places items needing attention first while preserving group order
+        var prefs = DeckPreferences(projects: [])
+        prefs.notifications = true
+        let snapshot = DeckPermissionSnapshot(accessibility: .granted, notifications: .denied)
+        let evaluated = DeckPermissionRequirement.evaluate(
+            snapshot: snapshot,
+            preferences: prefs,
+            t3DetectedAvailable: false
+        )
+        let ordered = SettingsPermissionsOrdering.prioritized(evaluated)
+        XCTAssertEqual(ordered.first?.kind, .notifications)
+        XCTAssertTrue(ordered.first?.needsAttention == true)
+        XCTAssertFalse(SettingsPermissionsOrdering.defaultTroubleshootingExpanded(
+            missingPermissionCount: 0,
+            signingIsStable: true,
+            highlightedEntryID: nil
+        ))
+        XCTAssertTrue(SettingsPermissionsOrdering.defaultTroubleshootingExpanded(
+            missingPermissionCount: 0,
+            signingIsStable: true,
+            highlightedEntryID: "perm-tcc-reset"
+        ))
+    }
+
     // MARK: - Helpers
 
     static func makeAggregate(
@@ -753,17 +1014,35 @@ final class Ticket6SeamsTests: XCTestCase {
     }
 }
 
-// MARK: - Boundary Doubles for Carbon Global Hotkeys & System Symbolic Hotkeys
+// MARK: - Unified Boundary Double for HotkeyPlatformBackend
 
 @MainActor
-final class FakeCarbonHotkeyRegistrar: CarbonHotkeyRegistering {
+final class FakeHotkeyPlatformBackend: HotkeyPlatformBackend {
     var onHotKeyPressed: ((HotkeyRegistrationToken) -> Void)?
+    var symbolicHotKeys: [SystemSymbolicHotKey]
+
     private(set) var registeredByToken: [HotkeyRegistrationToken: HotkeyKeyCombo] = [:]
     private(set) var unregisterCallCount = 0
+    private(set) var isSymbolicHotKeysSuspended = false
+    private(set) var suspendSymbolicCount = 0
+    private(set) var resumeSymbolicCount = 0
+    private(set) var installMonitorCount = 0
+    private(set) var removeMonitorCount = 0
+    private(set) var activeMonitorCount = 0
+
     private var stubbedStatuses: [HotkeyKeyCombo: OSStatus] = [:]
+    private var keyDownHandler: (@MainActor (HotkeyRecordedKeyEvent) -> Bool)?
+
+    init(symbolicHotKeys: [SystemSymbolicHotKey] = []) {
+        self.symbolicHotKeys = symbolicHotKeys
+    }
 
     var registeredCombos: [HotkeyKeyCombo] {
         registeredByToken.keys.sorted().compactMap { registeredByToken[$0] }
+    }
+
+    var hasKeyDownMonitor: Bool {
+        keyDownHandler != nil
     }
 
     func stubStatus(_ status: OSStatus, for combo: HotkeyKeyCombo) {
@@ -790,6 +1069,39 @@ final class FakeCarbonHotkeyRegistrar: CarbonHotkeyRegistering {
         registeredByToken.removeAll()
     }
 
+    func enabledSymbolicHotKeys() -> [SystemSymbolicHotKey] {
+        symbolicHotKeys.filter(\.enabled)
+    }
+
+    func suspendSystemSymbolicHotKeys() {
+        guard !isSymbolicHotKeysSuspended else { return }
+        isSymbolicHotKeysSuspended = true
+        suspendSymbolicCount += 1
+    }
+
+    func resumeSystemSymbolicHotKeys() {
+        guard isSymbolicHotKeysSuspended else { return }
+        isSymbolicHotKeysSuspended = false
+        resumeSymbolicCount += 1
+    }
+
+    func installKeyDownMonitor(_ handler: @escaping @MainActor (HotkeyRecordedKeyEvent) -> Bool) {
+        if keyDownHandler != nil {
+            removeMonitorCount += 1
+            activeMonitorCount -= 1
+        }
+        keyDownHandler = handler
+        installMonitorCount += 1
+        activeMonitorCount += 1
+    }
+
+    func removeKeyDownMonitor() {
+        guard keyDownHandler != nil else { return }
+        keyDownHandler = nil
+        removeMonitorCount += 1
+        activeMonitorCount -= 1
+    }
+
     @discardableResult
     func simulatePress(_ shortcut: HotkeyShortcut) -> Bool {
         guard let token = registeredByToken.first(where: { $0.value == shortcut.combo })?.key else {
@@ -798,13 +1110,10 @@ final class FakeCarbonHotkeyRegistrar: CarbonHotkeyRegistering {
         onHotKeyPressed?(token)
         return true
     }
-}
 
-struct FakeSymbolicHotKeyProvider: SymbolicHotKeyProviding {
-    var hotKeys: [SystemSymbolicHotKey]
-
-    func enabledSymbolicHotKeys() -> [SystemSymbolicHotKey] {
-        hotKeys.filter(\.enabled)
+    @discardableResult
+    func sendKeyDown(_ event: HotkeyRecordedKeyEvent) -> Bool {
+        keyDownHandler?(event) ?? false
     }
 }
 
@@ -860,15 +1169,41 @@ final class RecordingSilentHostRouter: HostRouting {
 }
 
 @MainActor
-final class RecordingT3DesktopController: T3DesktopControlling {
-    private(set) var forwardedDigits: [Int] = []
+final class RecordingT3SystemBackend: T3SystemBackend, @unchecked Sendable {
+    var accessibilityTrusted = true
+    private(set) var activateCount = 0
+    private(set) var accessibilityPromptCount = 0
+    private(set) var postedKeyCodes: [CGKeyCode] = []
 
-    func activateAndSelectShortcut(_ digit: Int) async -> String? {
-        forwardedDigits.append(digit)
-        return nil
+    nonisolated func resolveInstalledAppURL(bundleIdentifiers: [String]) -> URL? { nil }
+    nonisolated func isExecutableFile(atPath path: String) -> Bool { true }
+
+    nonisolated func runCLI(
+        executable: String,
+        arguments: [String],
+        stdinData: Data?,
+        timeout: TimeInterval,
+        gracePeriod: TimeInterval
+    ) async throws -> SubprocessOutput {
+        SubprocessOutput(exitCode: 0, stdout: Data("{}".utf8))
     }
 
-    func activateApp() async -> Bool { true }
+    func activateT3App(fallbackAppURL: URL?) async -> Bool {
+        activateCount += 1
+        return true
+    }
+
+    func isAccessibilityTrusted(prompt: Bool) -> Bool {
+        if !accessibilityTrusted && prompt {
+            accessibilityPromptCount += 1
+        }
+        return accessibilityTrusted
+    }
+
+    func postCommandKeyShortcut(keyCode: CGKeyCode) async -> Bool {
+        postedKeyCodes.append(keyCode)
+        return true
+    }
 }
 
 

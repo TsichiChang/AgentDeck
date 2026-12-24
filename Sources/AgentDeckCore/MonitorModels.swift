@@ -332,7 +332,7 @@ public struct MonitorSessionAggregate: Codable, Equatable, Hashable, Sendable {
         MonitorSessionProjector.extractNativeSessionID(from: rootInstanceId ?? sessionId, harness: harness)
     }
 
-    fileprivate func hasPersistentHost(in ids: Set<String>) -> Bool {
+    func hasPersistentHost(in ids: Set<String>) -> Bool {
         ids.contains(sessionId) || ids.contains(nativeSessionID)
     }
 
@@ -447,8 +447,8 @@ public enum MonitorSessionProjector {
             return rawID
         }
         let remainder = rawID.dropFirst(harnessPrefix.count)
-        switch harness.definition?.nativeID {
-        case "omitPID":
+        switch harness.hostMetadata.nativeIDRule {
+        case .omitPID:
             if let colon = remainder.firstIndex(of: ":") {
                 let firstSegment = remainder[..<colon]
                 if !firstSegment.isEmpty, firstSegment.allSatisfy(\.isASCIIWholeNumber) {
@@ -456,12 +456,12 @@ public enum MonitorSessionProjector {
                 }
             }
             return String(remainder)
-        case "firstSegment":
+        case .firstSegment:
             if let colon = remainder.firstIndex(of: ":") {
                 return String(remainder[..<colon])
             }
             return String(remainder)
-        default:
+        case .fullRemainder:
             return String(remainder)
         }
     }
@@ -478,27 +478,6 @@ public enum MonitorSessionProjector {
     ) -> [MonitorSessionAggregate] {
         snapshot.sessions.filter {
             !$0.archived && ($0.isAlive || $0.hasPersistentHost(in: persistentHostSessionIDs))
-        }
-    }
-
-    static func project(
-        _ snapshot: MonitorSnapshot,
-        hosts: ResolvedSnapshotHosts,
-        projects: [DeckProject],
-        acknowledged: [String: SessionStateWatermark]
-    ) -> [DeckSession] {
-        let persistent = hosts.persistentHostSessionIDs
-        let projectIndex = DeckProjectIndex(projects)
-        return filterActiveAggregates(from: snapshot, persistentHostSessionIDs: persistent).map { aggregate in
-            let id = aggregate.sessionId
-            return DeckSession(
-                aggregate: aggregate,
-                projectIndex: projectIndex,
-                acknowledged: acknowledged[id],
-                host: hosts.hostsBySessionID[id] ?? .statusOnly(kind: aggregate.harness.usesProcessHost ? .unknownTerminal : .observer),
-                hasPersistentHostEntry: aggregate.hasPersistentHost(in: persistent),
-                externalLink: hosts.externalLinksBySessionID[id]
-            )
         }
     }
 }

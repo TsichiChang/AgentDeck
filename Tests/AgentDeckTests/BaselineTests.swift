@@ -18,7 +18,8 @@ private func makeSession(
     pendingCount: Int = 0,
     unseenError: Bool? = nil,
     unseenFinished: Bool? = nil,
-    externalLink: String? = nil
+    externalLink: String? = nil,
+    host: DeckHost = .statusOnly(kind: .unknownTerminal)
 ) -> DeckSession {
     let blockers = (0..<pendingCount).map { idx in
         MonitorPendingBlocker(blockerId: "b-\(idx)", kind: "permission_approval", summary: "Approval \(idx)")
@@ -37,6 +38,7 @@ private func makeSession(
         updatedAt: updatedAt,
         stateSince: stateSince ?? updatedAt,
         pendingBlockers: blockers,
+        host: host,
         hasUnseenError: unseenError,
         hasUnseenFinished: unseenFinished,
         externalLink: externalLink
@@ -93,40 +95,66 @@ final class BaselineTests: XCTestCase {
     @MainActor
     func testCoreSessionBoardPreferencesCommandsAndT3Adapter() async throws {
         let project = DeckProject(path: "/tmp/project")
-        var sessions = [
-            makeSession("a", state: .working, project: project),
-            makeSession("b", state: .finished, reason: "turn_completed", project: project)
+        let second = DeckProject(path: "/tmp/b")
+        var aggregates = [
+            makeAggregate("a", state: .working, cwd: project.path),
+            makeAggregate("b", state: .finished, reason: "turn_completed", cwd: project.path)
         ]
-        var board = SessionBoard()
-        board.replace(sessions, favorites: [])
-        try check(board.visible.map(\.id) == ["claude:a", "claude:b"], "Initial working session ordered first")
+        var engine = SessionStateEngine()
+        engine.ingest(
+            snapshot: MonitorSnapshot(capturedAt: "2026-12-18T10:00:00Z", sessions: aggregates),
+            projects: [project],
+            favorites: [],
+            autoSort: false
+        )
+        try check(engine.visibleSessions.map(\.id) == ["claude:a", "claude:b"], "Initial working session ordered first")
 
-        sessions[1] = makeSession("b", state: .waitingInput, project: project, pendingCount: 1)
-        board.selectVisible(at: 1)
-        board.replace(sessions, favorites: [])
-        try check(board.visible.map(\.id) == ["claude:a", "claude:b"] && board.selection?.id == "claude:b",
+        aggregates[1] = makeAggregate("b", state: .waitingInput, cwd: project.path, pendingCount: 1)
+        engine.selectVisible(at: 1)
+        engine.ingest(
+            snapshot: MonitorSnapshot(capturedAt: "2026-12-18T10:00:01Z", sessions: aggregates),
+            projects: [project],
+            favorites: [],
+            autoSort: false
+        )
+        try check(engine.visibleSessions.map(\.id) == ["claude:a", "claude:b"] && engine.selection?.id == "claude:b",
                   "Snapshot update preserves session ordering and selection")
 
-        board.prioritize(favorites: [])
-        try check(board.visible.map(\.id) == ["claude:b", "claude:a"], "Explicit priority promotes waiting_input session")
-        board.prioritize(favorites: ["claude:a"])
-        try check(board.visible.map(\.id) == ["claude:a", "claude:b"], "Favorite takes priority")
+        engine.prioritize(favorites: [])
+        try check(engine.visibleSessions.map(\.id) == ["claude:b", "claude:a"], "Explicit priority promotes waiting_input session")
+        engine.prioritize(favorites: ["claude:a"])
+        try check(engine.visibleSessions.map(\.id) == ["claude:a", "claude:b"], "Favorite takes priority")
 
-        let second = DeckProject(path: "/tmp/b")
-        sessions = (0..<8).map { i in makeSession("\(i)", state: .working, project: i < 5 ? project : second) }
-        board.replace(sessions, favorites: [])
-        try check(board.visible.count == 8 && board.selection != nil, "All 8 active sessions stay visible without 6-slot pagination")
-        board.setFilter(project.id)
-        try check(board.visible.count == 5, "Project filter scopes unbounded visible sessions")
-        board.removeProject(project.id)
-        try check(board.filter == nil && board.visible.count == 8, "Removing filtered project clears filter")
+        aggregates = (0..<8).map { i in
+            makeAggregate("\(i)", state: .working, cwd: i < 5 ? project.path : second.path)
+        }
+        engine.ingest(
+            snapshot: MonitorSnapshot(capturedAt: "2026-12-18T10:00:02Z", sessions: aggregates),
+            projects: [project, second],
+            favorites: [],
+            autoSort: false
+        )
+        try check(engine.visibleSessions.count == 8 && engine.selection != nil, "All 8 active sessions stay visible without 6-slot pagination")
+        engine.setProjectFilter(project.id)
+        try check(engine.visibleSessions.count == 5, "Project filter scopes unbounded visible sessions")
+        engine.reapplyContext(projects: [second], removedProjectIDs: [project.id], autoSort: false)
+        try check(engine.projectFilter == nil && engine.visibleSessions.count == 8, "Removing filtered project clears filter")
 
-        var staleCopy = sessions[0]
-        staleCopy.state = .stale
-        board.replace([staleCopy, sessions[0]], favorites: [])
-        try check(board.sessions.count == 1 && board.selection?.isStale == false, "Stale duplicate cannot shadow fresh session")
-        board.replace([staleCopy], favorites: [])
-        try check(board.sessions.first?.state == .stale, "Stale session retains canonical stale state")
+        let staleCopy = makeAggregate("0", state: .stale, cwd: project.path)
+        engine.ingest(
+            snapshot: MonitorSnapshot(capturedAt: "2026-12-18T10:00:03Z", sessions: [staleCopy, aggregates[0]]),
+            projects: [project],
+            favorites: [],
+            autoSort: false
+        )
+        try check(engine.sessions.count == 1 && engine.selection?.isStale == false, "Stale duplicate cannot shadow fresh session")
+        engine.ingest(
+            snapshot: MonitorSnapshot(capturedAt: "2026-12-18T10:00:04Z", sessions: [staleCopy]),
+            projects: [project],
+            favorites: [],
+            autoSort: false
+        )
+        try check(engine.sessions.first?.state == .stale, "Stale session retains canonical stale state")
 
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -188,23 +216,36 @@ final class BaselineTests: XCTestCase {
         try check(migrated.warning == nil && migrated.value.commands.count == 7 && migrated.value.ambientEnabled == true && migrated.value.colors == ["working": "ABCDEF"] && migrated.value.menuBarStyle == .smartCount && migrated.value.openWindowOnLaunch == true, "Legacy settings migrate running color key to working and normalize missing/invalid values")
 
         var gate = CommandGate()
-        let row = makeSession("gate", state: .working, project: project)
-        try gate.prepareSend(selection: row, prompt: "first")
+        let statusOnlyRow = makeSession("gate-readonly", state: .working, project: project)
+        do {
+            try gate.prepareSend(selection: statusOnlyRow, prompt: "blocked", enabledActionHosts: [.t3])
+            throw Failure(description: "Status-only session accepted by CommandGate")
+        } catch is CommandGate.Rejection {
+            try check(gate.intent == nil, "CommandGate rejects sessions without a Host Action target")
+        }
+        let row = makeSession("gate", state: .working, project: project, host: .t3(.init(threadId: "gate-thread")))
+        do {
+            try gate.prepareSend(selection: row, prompt: "blocked-disabled", enabledActionHosts: [])
+            throw Failure(description: "Disabled Host Action accepted by CommandGate")
+        } catch is CommandGate.Rejection {
+            try check(gate.intent == nil, "CommandGate rejects sends when session Host kind is not enabled")
+        }
+        try gate.prepareSend(selection: row, prompt: "first", enabledActionHosts: [.t3])
         let firstToken = gate.intent!.id
         gate.cancel()
-        try gate.prepareSend(selection: row, prompt: "second")
+        try gate.prepareSend(selection: row, prompt: "second", enabledActionHosts: [.t3])
         let secondToken = gate.intent!.id
-        let obsolete = try gate.confirm(firstToken, sessions: [row], projects: [project])
+        let obsolete = try gate.confirm(firstToken, sessions: [row], projects: [project], enabledActionHosts: [.t3])
         try check(obsolete == nil && gate.intent?.id == secondToken, "Canceled confirmation cannot consume a newer draft")
-        let approved = try gate.confirm(secondToken, sessions: [row], projects: [project])
-        let duplicate = try gate.confirm(secondToken, sessions: [row], projects: [project])
+        let approved = try gate.confirm(secondToken, sessions: [row], projects: [project], enabledActionHosts: [.t3])
+        let duplicate = try gate.confirm(secondToken, sessions: [row], projects: [project], enabledActionHosts: [.t3])
         try check(approved?.prompt == "second" && duplicate == nil && gate.isSending, "Confirmation is single-use")
         gate.finish(firstToken)
         try check(gate.isSending, "Stale completion cannot clear active operation")
         gate.finish(secondToken)
-        try gate.prepareSend(selection: row, prompt: "removed")
+        try gate.prepareSend(selection: row, prompt: "removed", enabledActionHosts: [.t3])
         do {
-            _ = try gate.confirm(gate.intent!.id, sessions: [], projects: [])
+            _ = try gate.confirm(gate.intent!.id, sessions: [], projects: [], enabledActionHosts: [.t3])
             throw Failure(description: "Removed session accepted")
         } catch is CommandGate.Rejection {
             try check(gate.intent == nil && !gate.isSending, "Missing session invalidates captured confirmation")
@@ -229,7 +270,7 @@ final class BaselineTests: XCTestCase {
         """
         try Data(script.utf8).write(to: fakeCLI)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeCLI.path)
-        let adapter = T3Client(executable: fakeCLI.path)
+        let adapter = T3HostAdapter(executable: fakeCLI.path)
         let command = "hello ; $(not a shell expression)"
         try await adapter.perform(ActionIntent(target: .existing(sessionID: "thread-id", title: "Test", project: project), prompt: command))
         try await adapter.perform(ActionIntent(target: .new(project: DeckProject(path: "/tmp/project with spaces")), prompt: command))
@@ -239,7 +280,7 @@ final class BaselineTests: XCTestCase {
         try Data("#!/bin/sh\nexec /bin/sleep 10\n".utf8).write(to: slowCLI)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: slowCLI.path)
         let started = Date()
-        let readTask = Task { try await T3Client(executable: slowCLI.path).invokeCommand(["app", project.path]) }
+        let readTask = Task { try await T3HostAdapter(executable: slowCLI.path).invokeCommand(["app", project.path]) }
         try await Task.sleep(for: .milliseconds(100))
         readTask.cancel()
         do {
@@ -253,7 +294,7 @@ final class BaselineTests: XCTestCase {
         try Data("#!/bin/sh\ntrap '' TERM\n/bin/sleep 10\n".utf8).write(to: stubbornCLI)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stubbornCLI.path)
         let stubbornStart = Date()
-        let stubbornTask = Task { try await T3Client(executable: stubbornCLI.path).invokeCommand(["app", project.path]) }
+        let stubbornTask = Task { try await T3HostAdapter(executable: stubbornCLI.path).invokeCommand(["app", project.path]) }
         try await Task.sleep(for: .milliseconds(100))
         stubbornTask.cancel()
         do {

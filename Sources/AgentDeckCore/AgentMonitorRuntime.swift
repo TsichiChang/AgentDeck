@@ -280,9 +280,6 @@ public struct AgentMonitorRuntimeSync: Sendable {
         }
     }
 
-    // The setup panel and monitor create separate sync values, but install
-    // into the same Application Support directory in this process.
-    private static let installationLock = NSLock()
     private static let stampFilename = ".agentdeck-runtime-stamp"
     private static let requiredRelativePaths = [
         "package.json",
@@ -327,6 +324,10 @@ public struct AgentMonitorRuntimeSync: Sendable {
     }
 
     public func syncIfNeeded() throws -> SyncResult {
+        try syncIfNeededTrackingFiles().result
+    }
+
+    func syncIfNeededTrackingFiles() throws -> (result: SyncResult, trackedFiles: Set<String>) {
         let fm = FileManager.default
         for rel in Self.requiredRelativePaths {
             let candidate = sourceDirectory.appendingPathComponent(rel).path
@@ -343,10 +344,8 @@ public struct AgentMonitorRuntimeSync: Sendable {
         }
 
         let (stamp, files) = try runtimeManifest(in: sourceDirectory)
-        Self.installationLock.lock()
-        defer { Self.installationLock.unlock() }
         if isDestinationUpToDate(expectedStamp: stamp, files: files) {
-            return SyncResult(runtimeDirectory: destinationDirectory, didCopyFiles: false, stamp: stamp)
+            return (SyncResult(runtimeDirectory: destinationDirectory, didCopyFiles: false, stamp: stamp), files)
         }
 
         let parentDir = destinationDirectory.deletingLastPathComponent()
@@ -371,10 +370,10 @@ public struct AgentMonitorRuntimeSync: Sendable {
             try fm.moveItem(at: stagingDir, to: destinationDirectory)
         }
 
-        return SyncResult(runtimeDirectory: destinationDirectory, didCopyFiles: true, stamp: stamp)
+        return (SyncResult(runtimeDirectory: destinationDirectory, didCopyFiles: true, stamp: stamp), files)
     }
 
-    private func isDestinationUpToDate(expectedStamp: String, files: Set<String>) -> Bool {
+    func isDestinationUpToDate(expectedStamp: String, files: Set<String>) -> Bool {
         let fm = FileManager.default
         let stampURL = destinationDirectory.appendingPathComponent(Self.stampFilename)
         guard let rawStamp = try? String(contentsOf: stampURL, encoding: .utf8),
@@ -465,6 +464,199 @@ public struct AgentMonitorRuntimeSync: Sendable {
     }
 }
 
+/// Single owner of the embedded `agent-monitor` installation for an app or test
+/// instance. Lazily syncs the runtime bundle, resolves Node.js, and loads
+/// `src/harnesses.json` once per instance (re-syncing automatically if runtime
+/// files disappear or `forceResync` is requested), then vends both the
+/// supervised monitoring daemon and the setup RPC service.
+public final class AgentMonitorRuntime: @unchecked Sendable {
+    public typealias NodeResolver = @Sendable (URL, URL, String, Bool) -> ResolvedNodeRuntime?
+
+    public struct Configuration: Sendable {
+        public var runtimeSync: AgentMonitorRuntimeSync
+        public var homeDir: String
+        public var nodeOverride: ResolvedNodeRuntime?
+        public var probeLoginShellPath: Bool
+
+        public init(
+            runtimeSync: AgentMonitorRuntimeSync = .init(),
+            homeDir: String = FileManager.default.homeDirectoryForCurrentUser.path,
+            nodeOverride: ResolvedNodeRuntime? = nil,
+            probeLoginShellPath: Bool = true
+        ) {
+            self.runtimeSync = runtimeSync
+            self.homeDir = homeDir
+            self.nodeOverride = nodeOverride
+            self.probeLoginShellPath = probeLoginShellPath
+        }
+    }
+
+    public struct Prepared: Equatable, Sendable {
+        public let runtimeDirectory: URL
+        public let stamp: String
+        public let didCopyFiles: Bool
+        public let node: ResolvedNodeRuntime
+        public let harnessCatalog: HarnessCatalog
+
+        public init(
+            runtimeDirectory: URL,
+            stamp: String,
+            didCopyFiles: Bool,
+            node: ResolvedNodeRuntime,
+            harnessCatalog: HarnessCatalog
+        ) {
+            self.runtimeDirectory = runtimeDirectory
+            self.stamp = stamp
+            self.didCopyFiles = didCopyFiles
+            self.node = node
+            self.harnessCatalog = harnessCatalog
+        }
+    }
+
+    public struct MonitorOptions: Sendable {
+        public var socketPath: String?
+        public var watchedHarnesses: [DeckHarness]?
+        public var scanIntervalMilliseconds: Int
+        public var initialRestartBackoff: Duration
+        public var maxRestartBackoff: Duration
+        public var enableT3AcpScan: Bool
+
+        public init(
+            socketPath: String? = nil,
+            watchedHarnesses: [DeckHarness]? = nil,
+            scanIntervalMilliseconds: Int = 5000,
+            initialRestartBackoff: Duration = .milliseconds(500),
+            maxRestartBackoff: Duration = .seconds(5),
+            enableT3AcpScan: Bool = true
+        ) {
+            self.socketPath = socketPath
+            self.watchedHarnesses = watchedHarnesses
+            self.scanIntervalMilliseconds = scanIntervalMilliseconds
+            self.initialRestartBackoff = initialRestartBackoff
+            self.maxRestartBackoff = maxRestartBackoff
+            self.enableT3AcpScan = enableT3AcpScan
+        }
+    }
+
+    public struct SetupOptions: Sendable {
+        public var isolateEnvironment: Bool
+        public var pathEnvOverride: String?
+
+        public init(
+            isolateEnvironment: Bool = false,
+            pathEnvOverride: String? = nil
+        ) {
+            self.isolateEnvironment = isolateEnvironment
+            self.pathEnvOverride = pathEnvOverride
+        }
+    }
+
+    private struct CachedPrepared {
+        let prepared: Prepared
+        let trackedFiles: Set<String>
+    }
+
+    public let configuration: Configuration
+    private let nodeResolver: NodeResolver
+    private let lock = NSLock()
+    private var cached: CachedPrepared?
+    private var fallbackCatalog: HarnessCatalog?
+
+    public init(
+        configuration: Configuration = .init(),
+        nodeResolver: @escaping NodeResolver = { runtimeDir, bundledDir, homeDir, probeLoginShellPath in
+            NodeRuntimeResolver.resolve(
+                runtimeDirectory: runtimeDir,
+                bundledRuntimeDirectory: bundledDir,
+                homeDir: homeDir,
+                probeLoginShellPath: probeLoginShellPath
+            )
+        }
+    ) {
+        self.configuration = configuration
+        self.nodeResolver = nodeResolver
+    }
+
+    /// Returns the runtime's loaded harness catalog without triggering a full
+    /// sync or shell probe. Once `prepare()` completes, reflects the synced
+    /// runtime directory's `src/harnesses.json`.
+    public var harnessCatalog: HarnessCatalog {
+        lock.withLock {
+            if let preparedCatalog = cached?.prepared.harnessCatalog {
+                return preparedCatalog
+            }
+            if let fallbackCatalog {
+                return fallbackCatalog
+            }
+            let loaded = HarnessCatalog.load(fromRuntimeDirectory: configuration.runtimeSync.sourceDirectory)
+            fallbackCatalog = loaded
+            return loaded
+        }
+    }
+
+    /// Lazily prepares and caches `(runtimeDirectory, node, harnessCatalog)`
+    /// once per instance under an instance-scoped lock. If any tracked runtime
+    /// file or resolved Node binary disappears on disk, automatically re-syncs
+    /// and re-resolves. Failures are never cached so retry attempts recover.
+    public func prepare(forceResync: Bool = false) throws -> Prepared {
+        try lock.withLock {
+            if !forceResync, let state = cached, isCachedStateIntact(state) {
+                return Prepared(
+                    runtimeDirectory: state.prepared.runtimeDirectory,
+                    stamp: state.prepared.stamp,
+                    didCopyFiles: false,
+                    node: state.prepared.node,
+                    harnessCatalog: state.prepared.harnessCatalog
+                )
+            }
+
+            let sync = try configuration.runtimeSync.syncIfNeededTrackingFiles()
+            let resolvedNode = configuration.nodeOverride ?? nodeResolver(
+                sync.result.runtimeDirectory,
+                configuration.runtimeSync.sourceDirectory,
+                configuration.homeDir,
+                configuration.probeLoginShellPath
+            )
+            guard let node = resolvedNode else {
+                throw AgentMonitorRuntimeError(
+                    message: "未检测到 Node.js (>= 22.5 / 推荐 24+)，无法启动内置 agent-monitor 观测服务。"
+                )
+            }
+
+            let catalog = HarnessCatalog.load(fromRuntimeDirectory: sync.result.runtimeDirectory)
+            let prepared = Prepared(
+                runtimeDirectory: sync.result.runtimeDirectory,
+                stamp: sync.result.stamp,
+                didCopyFiles: sync.result.didCopyFiles,
+                node: node,
+                harnessCatalog: catalog
+            )
+            cached = CachedPrepared(prepared: prepared, trackedFiles: sync.trackedFiles)
+            fallbackCatalog = catalog
+            return prepared
+        }
+    }
+
+    public func makeMonitorService(options: MonitorOptions = .init()) -> SupervisedAgentMonitorService {
+        SupervisedAgentMonitorService(runtime: self, options: options)
+    }
+
+    public func makeSetupService(options: SetupOptions = .init()) -> AgentMonitorSetupService {
+        AgentMonitorSetupService(runtime: self, options: options)
+    }
+
+    private func isCachedStateIntact(_ state: CachedPrepared) -> Bool {
+        let fm = FileManager.default
+        guard fm.isExecutableFile(atPath: state.prepared.node.executablePath) else {
+            return false
+        }
+        return configuration.runtimeSync.isDestinationUpToDate(
+            expectedStamp: state.prepared.stamp,
+            files: state.trackedFiles
+        )
+    }
+}
+
 public final class SupervisedAgentMonitorService: AgentMonitorStreaming, @unchecked Sendable {
     public struct Configuration: Sendable {
         public var runtimeSync: AgentMonitorRuntimeSync
@@ -476,6 +668,7 @@ public final class SupervisedAgentMonitorService: AgentMonitorStreaming, @unchec
         public var maxRestartBackoff: Duration
         public var nodeOverride: ResolvedNodeRuntime?
         public var probeLoginShellPath: Bool
+        public var enableT3AcpScan: Bool
 
         public init(
             runtimeSync: AgentMonitorRuntimeSync = .init(),
@@ -486,7 +679,8 @@ public final class SupervisedAgentMonitorService: AgentMonitorStreaming, @unchec
             initialRestartBackoff: Duration = .milliseconds(500),
             maxRestartBackoff: Duration = .seconds(5),
             nodeOverride: ResolvedNodeRuntime? = nil,
-            probeLoginShellPath: Bool = true
+            probeLoginShellPath: Bool = true,
+            enableT3AcpScan: Bool = true
         ) {
             self.runtimeSync = runtimeSync
             self.homeDir = homeDir
@@ -497,18 +691,45 @@ public final class SupervisedAgentMonitorService: AgentMonitorStreaming, @unchec
             self.maxRestartBackoff = maxRestartBackoff
             self.nodeOverride = nodeOverride
             self.probeLoginShellPath = probeLoginShellPath
+            self.enableT3AcpScan = enableT3AcpScan
         }
     }
 
-    private let configuration: Configuration
+    private let runtime: AgentMonitorRuntime
     private let lock = NSLock()
+    private var options: AgentMonitorRuntime.MonitorOptions
     private var subscription: MonitorSubscription?
 
-    public init(configuration: Configuration = .init()) {
-        self.configuration = configuration
+    public init(runtime: AgentMonitorRuntime, options: AgentMonitorRuntime.MonitorOptions = .init()) {
+        self.runtime = runtime
+        self.options = options
+    }
+
+    public convenience init(configuration: Configuration = .init()) {
+        let runtime = AgentMonitorRuntime(
+            configuration: .init(
+                runtimeSync: configuration.runtimeSync,
+                homeDir: configuration.homeDir,
+                nodeOverride: configuration.nodeOverride,
+                probeLoginShellPath: configuration.probeLoginShellPath
+            )
+        )
+        let options = AgentMonitorRuntime.MonitorOptions(
+            socketPath: configuration.socketPath,
+            watchedHarnesses: configuration.watchedHarnesses,
+            scanIntervalMilliseconds: configuration.scanIntervalMilliseconds,
+            initialRestartBackoff: configuration.initialRestartBackoff,
+            maxRestartBackoff: configuration.maxRestartBackoff,
+            enableT3AcpScan: configuration.enableT3AcpScan
+        )
+        self.init(runtime: runtime, options: options)
     }
 
     deinit { stop() }
+
+    public func setT3AcpScanEnabled(_ enabled: Bool) {
+        lock.withLock { options.enableT3AcpScan = enabled }
+    }
 
     public func currentChildPID() -> Int32? {
         lock.withLock { subscription }?.currentChildPID
@@ -516,7 +737,8 @@ public final class SupervisedAgentMonitorService: AgentMonitorStreaming, @unchec
 
     public func events() -> AsyncStream<AgentMonitorStreamEvent> {
         let (stream, output) = AsyncStream<AgentMonitorStreamEvent>.makeStream()
-        let next = MonitorSubscription(configuration: configuration, output: output)
+        let currentOptions = lock.withLock { options }
+        let next = MonitorSubscription(runtime: runtime, options: currentOptions, output: output)
         let previous = lock.withLock {
             defer { subscription = next }
             return subscription
@@ -542,15 +764,21 @@ public final class SupervisedAgentMonitorService: AgentMonitorStreaming, @unchec
 /// Each subscription owns its continuation and its children. A late callback
 /// can only finish or publish into the subscription that created it.
 private final class MonitorSubscription: @unchecked Sendable {
-    private let configuration: SupervisedAgentMonitorService.Configuration
+    private let runtime: AgentMonitorRuntime
+    private let options: AgentMonitorRuntime.MonitorOptions
     private let output: AsyncStream<AgentMonitorStreamEvent>.Continuation
     private let lock = NSLock()
     private var stopped = false
     private var task: Task<Void, Never>?
     private var child: MonitorDaemon?
 
-    init(configuration: SupervisedAgentMonitorService.Configuration, output: AsyncStream<AgentMonitorStreamEvent>.Continuation) {
-        self.configuration = configuration
+    init(
+        runtime: AgentMonitorRuntime,
+        options: AgentMonitorRuntime.MonitorOptions,
+        output: AsyncStream<AgentMonitorStreamEvent>.Continuation
+    ) {
+        self.runtime = runtime
+        self.options = options
         self.output = output
     }
 
@@ -582,27 +810,25 @@ private final class MonitorSubscription: @unchecked Sendable {
 
     private func supervise() async {
         guard !Task.isCancelled else { return }
-        let runtime: URL
+        let prepared: AgentMonitorRuntime.Prepared
         do {
-            runtime = try configuration.runtimeSync.syncIfNeeded().runtimeDirectory
+            prepared = try runtime.prepare()
         } catch {
             output.yield(.disconnected(reason: error.localizedDescription))
             return
         }
         guard !Task.isCancelled else { return }
-        guard let node = configuration.nodeOverride ?? NodeRuntimeResolver.resolve(
-            runtimeDirectory: runtime,
-            bundledRuntimeDirectory: configuration.runtimeSync.sourceDirectory,
-            homeDir: configuration.homeDir,
-            probeLoginShellPath: configuration.probeLoginShellPath
-        ) else {
-            output.yield(.disconnected(reason: "未检测到 Node.js (>= 22.5 / 推荐 24+)，无法启动内置 agent-monitor 观测服务。"))
-            return
-        }
 
-        var backoff = configuration.initialRestartBackoff
+        var currentPrepared = prepared
+        var backoff = options.initialRestartBackoff
         while !Task.isCancelled {
-            let daemon = MonitorDaemon(configuration: configuration, node: node, runtimeDirectory: runtime, output: output)
+            let daemon = MonitorDaemon(
+                homeDir: runtime.configuration.homeDir,
+                options: options,
+                node: currentPrepared.node,
+                runtimeDirectory: currentPrepared.runtimeDirectory,
+                output: output
+            )
             let reason: String
             do {
                 // Stop cannot observe a Process before run() has succeeded.
@@ -615,7 +841,7 @@ private final class MonitorSubscription: @unchecked Sendable {
                 guard launched else { return }
                 let result = await daemon.waitForExit()
                 lock.withLock { child = nil }
-                if result.emittedSnapshot { backoff = configuration.initialRestartBackoff }
+                if result.emittedSnapshot { backoff = options.initialRestartBackoff }
                 reason = result.reason
             } catch {
                 reason = "无法启动 agent-monitor 观测进程，正在自动重试。\(error.localizedDescription)"
@@ -623,7 +849,10 @@ private final class MonitorSubscription: @unchecked Sendable {
             guard !Task.isCancelled else { return }
             output.yield(.disconnected(reason: reason))
             do { try await Task.sleep(for: backoff) } catch { return }
-            backoff = min(backoff * 2, configuration.maxRestartBackoff)
+            backoff = min(backoff * 2, options.maxRestartBackoff)
+            if let refreshed = try? runtime.prepare() {
+                currentPrepared = refreshed
+            }
         }
     }
 }

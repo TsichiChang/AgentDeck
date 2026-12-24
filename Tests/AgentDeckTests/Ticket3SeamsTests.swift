@@ -380,64 +380,93 @@ final class Ticket3SeamsTests: XCTestCase {
         XCTAssertTrue(store.dashboardSurface.snapshot.isMonitorConnected)
     }
 
-    // MARK: - Seam 3: Cross-Harness Notification Deduplication (SessionTransitions)
+    // MARK: - Seam 3: Cross-Harness Notification Deduplication (SessionStateEngine)
 
     func testSessionTransitionsEstablishesSilentBaselineDeduplicatesStaleOscillationAndSuppressesExitedSpam() {
         let project = DeckProject(path: "/tmp/repo")
-        var transitions = SessionTransitions()
+        var engine = SessionStateEngine()
 
-        let working = DeckSession(
-            sessionId: "claude:s1", harness: .claude, state: .working,
-            lifecycle: .alive, reason: "running", project: project
+        func ingest(
+            _ aggregates: [MonitorSessionAggregate],
+            hosts: ResolvedSnapshotHosts = .init()
+        ) -> [DeckSession] {
+            engine.ingest(
+                snapshot: MonitorSnapshot(capturedAt: "2026-12-21T06:00:00.000Z", sessions: aggregates),
+                hosts: hosts,
+                projects: [project]
+            ).transitionedSessions
+        }
+
+        let working = Self.singleInstanceAggregate(
+            id: "claude:s1", harness: .claude, state: .working, reason: "running",
+            lifecycle: .alive, cwd: project.path, title: "S1",
+            stateSince: "2026-12-21T05:55:00.000Z", updatedAt: "2026-12-21T05:55:00.000Z", turnGeneration: 1
         )
-        let waiting = DeckSession(
-            sessionId: "claude:s1", harness: .claude, state: .waitingInput,
-            lifecycle: .alive, reason: "permission_approval", project: project
+        let waiting = Self.singleInstanceAggregate(
+            id: "claude:s1", harness: .claude, state: .waitingInput, reason: "permission_approval",
+            lifecycle: .alive, cwd: project.path, title: "S1",
+            stateSince: "2026-12-21T05:56:00.000Z", updatedAt: "2026-12-21T05:56:00.000Z", turnGeneration: 1
         )
-        let stale = DeckSession(
-            sessionId: "claude:s1", harness: .claude, state: .stale,
-            lifecycle: .alive, reason: "heartbeat_timeout", project: project
+        let stale = Self.singleInstanceAggregate(
+            id: "claude:s1", harness: .claude, state: .stale, reason: "heartbeat_timeout",
+            lifecycle: .alive, cwd: project.path, title: "S1",
+            stateSince: "2026-12-21T05:56:30.000Z", updatedAt: "2026-12-21T05:56:30.000Z", turnGeneration: 1
         )
-        let turnDone = DeckSession(
-            sessionId: "claude:s1", harness: .claude, state: .finished,
-            lifecycle: .alive, reason: "turn_completed", project: project
+        let turnDone = Self.singleInstanceAggregate(
+            id: "claude:s1", harness: .claude, state: .finished, reason: "turn_completed",
+            lifecycle: .alive, cwd: project.path, title: "S1",
+            stateSince: "2026-12-21T05:57:00.000Z", updatedAt: "2026-12-21T05:57:00.000Z", turnGeneration: 1
         )
-        let exited = DeckSession(
-            sessionId: "claude:s1", harness: .claude, state: .finished,
-            lifecycle: .ended, reason: "exited", project: project
+        var completionReadDone = Self.singleInstanceAggregate(
+            id: "claude:s1", harness: .claude, state: .finished, reason: "turn_completed",
+            lifecycle: .alive, cwd: project.path, title: "S1",
+            stateSince: "2026-12-21T05:58:00.000Z", updatedAt: "2026-12-21T05:58:00.000Z", turnGeneration: 2
         )
-        let crashed = DeckSession(
-            sessionId: "claude:s2", harness: .claude, state: .error,
-            lifecycle: .alive, reason: "runtime_error", project: project
+        completionReadDone.instances[0].metadata.completionRead = true
+        let exited = Self.singleInstanceAggregate(
+            id: "claude:s1", harness: .claude, state: .finished, reason: "exited",
+            lifecycle: .ended, cwd: project.path, title: "S1",
+            stateSince: "2026-12-21T05:59:00.000Z", updatedAt: "2026-12-21T05:59:00.000Z", turnGeneration: 3
         )
-        let s2Working = DeckSession(
-            sessionId: "claude:s2", harness: .claude, state: .working,
-            lifecycle: .alive, reason: "running", project: project
+        let s2Working = Self.singleInstanceAggregate(
+            id: "claude:s2", harness: .claude, state: .working, reason: "running",
+            lifecycle: .alive, cwd: project.path, title: "S2",
+            stateSince: "2026-12-21T05:55:00.000Z", updatedAt: "2026-12-21T05:55:00.000Z", turnGeneration: 1
+        )
+        let crashed = Self.singleInstanceAggregate(
+            id: "claude:s2", harness: .claude, state: .error, reason: "runtime_error",
+            lifecycle: .alive, cwd: project.path, title: "S2",
+            stateSince: "2026-12-21T05:59:30.000Z", updatedAt: "2026-12-21T05:59:30.000Z", turnGeneration: 1
         )
 
         // 1. Cold-start baseline never fires notifications
-        XCTAssertTrue(transitions.observe([working, s2Working]).isEmpty)
+        XCTAssertTrue(ingest([working, s2Working]).isEmpty)
 
         // 2. Verified transition working -> waiting_input fires once
-        XCTAssertEqual(transitions.observe([waiting, s2Working]).map(\.id), ["claude:s1"])
-        XCTAssertTrue(transitions.observe([waiting, s2Working]).isEmpty)
+        XCTAssertEqual(ingest([waiting, s2Working]).map(\.id), ["claude:s1"])
+        XCTAssertTrue(ingest([waiting, s2Working]).isEmpty)
 
         // 3. Flicker waiting_input -> stale -> waiting_input must NOT repeat notification
-        XCTAssertTrue(transitions.observe([stale, s2Working]).isEmpty)
-        XCTAssertTrue(transitions.observe([waiting, s2Working]).isEmpty)
+        XCTAssertTrue(ingest([stale, s2Working]).isEmpty)
+        XCTAssertTrue(ingest([waiting, s2Working]).isEmpty)
 
         // 4. Live turn completion (working -> finished / turn_completed) fires once
-        XCTAssertTrue(transitions.observe([working, s2Working]).isEmpty)
-        XCTAssertEqual(transitions.observe([turnDone, s2Working]).map(\.state), [.finished])
-        XCTAssertTrue(transitions.observe([turnDone, s2Working]).isEmpty)
+        XCTAssertTrue(ingest([working, s2Working]).isEmpty)
+        XCTAssertEqual(ingest([turnDone, s2Working]).map(\.state), [.finished])
+        XCTAssertTrue(ingest([turnDone, s2Working]).isEmpty)
 
-        // 5. Normal terminal exit (working -> finished / exited) NEVER fires a false completion notification!
-        XCTAssertTrue(transitions.observe([working, s2Working]).isEmpty)
-        XCTAssertTrue(transitions.observe([exited, s2Working]).isEmpty)
+        // 5. Already-read completion (completionRead == true) NEVER fires a false notification
+        XCTAssertTrue(ingest([working, s2Working]).isEmpty)
+        XCTAssertTrue(ingest([completionReadDone, s2Working]).isEmpty)
 
-        // 6. Error transition (working -> error) fires once
-        XCTAssertEqual(transitions.observe([crashed]).map(\.id), ["claude:s2"])
-        XCTAssertTrue(transitions.observe([crashed]).isEmpty)
+        // 6. Normal terminal exit (working -> finished / exited) NEVER fires a false completion notification,
+        //    even when retained by a persistent Host entry!
+        XCTAssertTrue(ingest([working, s2Working]).isEmpty)
+        XCTAssertTrue(ingest([exited, s2Working], hosts: ResolvedSnapshotHosts(persistentHostSessionIDs: ["claude:s1"])).isEmpty)
+
+        // 7. Error transition (working -> error) fires once
+        XCTAssertEqual(ingest([crashed]).map(\.id), ["claude:s2"])
+        XCTAssertTrue(ingest([crashed]).isEmpty)
     }
 
     // MARK: - Seam 4: Node Resolution, Runtime Sync & Supervised Daemon Lifeline + Reconnect

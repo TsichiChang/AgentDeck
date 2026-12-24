@@ -13,33 +13,38 @@ public final class DeckStore: ObservableObject {
     @Published public private(set) var preferences: DeckPreferences
     @Published public private(set) var t3Availability: T3AvailabilitySnapshot
     @Published public private(set) var discoveredProjects: [DeckProject] = []
-    @Published private var board = SessionBoard()
+    @Published public private(set) var boardState: SessionBoardState = .empty
     @Published public private(set) var surfaceSnapshot: DeckSurfaceSnapshot = .empty
     public let dashboardSurface = DashboardSurfaceModel()
     public private(set) var keyIndicators: [Made90Key: DeckKeyIndicator] = [:]
 
     public var filter: UUID? {
-        get { board.filter }
-        set {
-            board.setFilter(newValue)
-            if dashboardSurface.selectedProjectID != newValue {
-                dashboardSurface.selectedProjectID = newValue
-            }
-            publishBoardUpdate()
-        }
+        get { boardState.projectFilter }
+        set { setProjectFilter(newValue) }
     }
     public var hostFilter: DeckHostKind? {
-        get { board.hostFilter }
-        set {
-            board.setHostFilter(newValue)
-            if dashboardSurface.selectedHostKind != newValue {
-                dashboardSurface.selectedHostKind = newValue
-            }
-            publishBoardUpdate()
-        }
+        get { boardState.hostFilter }
+        set { setHostFilter(newValue) }
     }
-    public var selectedID: String? { board.selectedID }
-    public var sessions: [DeckSession] { board.sessions }
+    public var harnessFilter: DeckHarness? {
+        get { boardState.harnessFilter }
+        set { setHarnessFilter(newValue) }
+    }
+
+    public func setProjectFilter(_ projectID: UUID?) {
+        applyBoardMutation(engine.setProjectFilter(projectID))
+    }
+
+    public func setHostFilter(_ hostKind: DeckHostKind?) {
+        applyBoardMutation(engine.setHostFilter(hostKind))
+    }
+
+    public func setHarnessFilter(_ harness: DeckHarness?) {
+        applyBoardMutation(engine.setHarnessFilter(harness))
+    }
+
+    public var selectedID: String? { boardState.selectedSessionID }
+    public var sessions: [DeckSession] { boardState.sessions }
     @Published public private(set) var isMonitorConnected = false
     @Published private var commands = CommandGate()
     public var isSending: Bool { commands.isSending }
@@ -52,20 +57,16 @@ public final class DeckStore: ObservableObject {
     public let ambientLive = AmbientLiveState()
 
     private let monitor: any AgentMonitorStreaming
-    private let hostActionService: any T3Serving
-    private let desktop: any T3DesktopControlling
+    private let t3Host: T3HostAdapter
     private let hostResolver: any SessionHostResolving
     private let hostRouter: any HostRouting
-    private let t3AvailabilityDetector: any T3AvailabilityDetecting
     private let persistence: PreferenceStore
+    private var engine: SessionStateEngine
     private var monitorTask: Task<Void, Never>?
     private var hostVisitTask: Task<Void, Never>?
     private var monitorTaskGeneration: UInt64 = 0
     private var monitoringRequested = false
     private var ambientHardwareCancellable: AnyCancellable?
-    private var latestSnapshot: MonitorSnapshot?
-    private var readState: SessionReadState
-    private var transitions = SessionTransitions()
     private var lastDesktopWarning: String?
     private var surfaces: [RegisteredDisplaySurface] = []
     private var attentionCycleSnapshotIDs: Set<String> = []
@@ -79,39 +80,36 @@ public final class DeckStore: ObservableObject {
 
     public init(
         monitor: any AgentMonitorStreaming = NoopAgentMonitorStream(),
-        client: any T3Serving = NoopT3HostActionService(),
+        t3Host: T3HostAdapter = .noop(),
         persistence: PreferenceStore,
         defaultProject: String?,
-        desktop: any T3DesktopControlling = NoopT3DesktopController(),
         hostResolver: any SessionHostResolving = PassthroughHostResolver(),
         hostRouter: any HostRouting = NoopHostRouter(),
-        t3AvailabilityDetector: any T3AvailabilityDetecting = StaticT3AvailabilityDetector(.available())
+        readStateStore: (any SessionReadStateStoring)? = nil,
+        harnessCatalog: HarnessCatalog = .bundledDefault
     ) {
         self.monitor = monitor
-        self.hostActionService = client
+        self.t3Host = t3Host
         self.persistence = persistence
-        self.readState = SessionReadState(preferencesURL: persistence.url)
-        self.desktop = desktop
         self.hostResolver = hostResolver
         self.hostRouter = hostRouter
-        self.t3AvailabilityDetector = t3AvailabilityDetector
-        self.t3Availability = t3AvailabilityDetector.detect()
+        self.t3Availability = t3Host.detectAvailability()
         let loaded = persistence.load(defaultProject: defaultProject)
         preferences = loaded.value
         message = loaded.warning
-        board.setFavorites(preferences.favorites)
+        self.engine = SessionStateEngine(
+            readStateStore: readStateStore ?? FileSessionReadStateStore(preferencesURL: persistence.url),
+            favorites: loaded.value.favorites,
+            harnessCatalog: harnessCatalog
+        )
+        self.boardState = engine.state
         surfaceSnapshot = buildSurfaceSnapshot(ambientHardwareActive: false)
-        dashboardSurface.onHarnessFilterChange = { [weak self] harness in
-            guard let self, board.harnessFilter != harness else { return }
-            board.setHarnessFilter(harness)
-            publishBoardUpdate()
-        }
+        dashboardSurface.render(board: boardState, snapshot: surfaceSnapshot)
         registerSurface(dashboardSurface)
 
         hostResolver.setWorkspaceProbeUpdatedHandler { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self, let snapshot = self.latestSnapshot else { return }
-                self.ingestSnapshot(snapshot)
+                self?.reapplyEngineContext(reResolveHosts: true)
             }
         }
 
@@ -194,8 +192,8 @@ public final class DeckStore: ObservableObject {
     }
 
     private func buildSurfaceSnapshot(ambientHardwareActive: Bool? = nil) -> DeckSurfaceSnapshot {
-        let currentSessions = board.sessions
-        let currentAttention = attentionQueue
+        let currentSessions = boardState.sessions
+        let currentAttention = boardState.attentionQueue
         var effectiveIndicators = computeBoundKeyIndicators(sessions: currentSessions, attentionQueue: currentAttention)
         for (key, indicator) in keyIndicators {
             effectiveIndicators[key] = indicator
@@ -203,10 +201,10 @@ public final class DeckStore: ObservableObject {
         return DeckSurfaceSnapshot(
             sessions: currentSessions,
             attentionQueue: currentAttention,
-            waitingInputCount: board.pendingCount,
-            unseenErrorCount: board.errorCount,
-            workingCount: board.runningCount,
-            unseenFinishedCount: board.finishedCount,
+            waitingInputCount: boardState.pendingCount,
+            unseenErrorCount: boardState.errorCount,
+            workingCount: boardState.runningCount,
+            unseenFinishedCount: boardState.finishedCount,
             isMonitorConnected: isMonitorConnected,
             monitorErrors: errors,
             menuBarStyle: preferences.menuBarStyle,
@@ -215,25 +213,34 @@ public final class DeckStore: ObservableObject {
             ambientHardwareActive: ambientHardwareActive ?? isAmbientHardwareActive,
             lighting: preferences.lighting,
             colorOverrides: preferences.colors,
-            keyIndicators: effectiveIndicators
+            keyIndicators: effectiveIndicators,
+            harnessCatalog: engine.harnessCatalog
         )
+    }
+
+    @discardableResult
+    private func updateSurfaceSnapshot(ambientHardwareActiveOverride: Bool? = nil) -> Bool {
+        let next = buildSurfaceSnapshot(ambientHardwareActive: ambientHardwareActiveOverride)
+        guard next != surfaceSnapshot else { return false }
+        surfaceSnapshot = next
+        return true
+    }
+
+    private func broadcastSurfaceSnapshot(excludingSurfaceID: String? = nil) {
+        surfaces.removeAll { $0.surface == nil }
+        let activeSurfaces = surfaces.compactMap(\.surface)
+        for surface in activeSurfaces where surface.surfaceID != excludingSurfaceID {
+            surface.render(snapshot: surfaceSnapshot)
+        }
     }
 
     private func refreshSurfaceSnapshot(
         broadcast: Bool,
         ambientHardwareActiveOverride: Bool? = nil
     ) {
-        let next = buildSurfaceSnapshot(ambientHardwareActive: ambientHardwareActiveOverride)
-        let changed = (next != surfaceSnapshot)
-        if changed {
-            surfaceSnapshot = next
-        }
+        let changed = updateSurfaceSnapshot(ambientHardwareActiveOverride: ambientHardwareActiveOverride)
         guard broadcast && changed else { return }
-        surfaces.removeAll { $0.surface == nil }
-        let activeSurfaces = surfaces.compactMap(\.surface)
-        for surface in activeSurfaces {
-            surface.render(snapshot: next)
-        }
+        broadcastSurfaceSnapshot()
     }
 
     public var isT3Enabled: Bool {
@@ -244,13 +251,17 @@ public final class DeckStore: ObservableObject {
         DeckTab.availableTabs(t3Enabled: isT3Enabled)
     }
 
+    public var enabledActionHosts: Set<DeckHostKind> {
+        isT3Enabled ? [.t3] : []
+    }
+
     public var canCreateNewT3Session: Bool {
-        isT3Enabled
+        enabledActionHosts.contains(.t3)
     }
 
     public func canSendHostAction(to session: DeckSession?) -> Bool {
-        guard isT3Enabled, let session, !session.isStale else { return false }
-        return session.host.canSendT3Prompt
+        guard let session, !session.isStale else { return false }
+        return enabledActionHosts.contains(session.host.kind) && session.host.supportsSessionHostAction
     }
 
     public var canUseQuickCommandsOnSelection: Bool {
@@ -259,20 +270,22 @@ public final class DeckStore: ObservableObject {
 
     public func refreshT3Availability() {
         let previousEnabled = isT3Enabled
-        let next = t3AvailabilityDetector.detect()
+        let next = t3Host.detectAvailability()
         guard t3Availability != next else { return }
         t3Availability = next
         let currentEnabled = isT3Enabled
         if !currentEnabled {
-            if board.hostFilter == .t3 {
-                board.setHostFilter(nil)
-                dashboardSurface.selectedHostKind = nil
-            }
             commands.cancel()
         }
-        if let latestSnapshot {
-            ingestSnapshot(latestSnapshot)
-        }
+        let resolvedHosts = engine.lastSnapshot.map { hostResolver.resolveHosts(for: $0, t3Enabled: currentEnabled) }
+        let update = engine.reapplyContext(
+            hosts: resolvedHosts,
+            projects: configuredProjects,
+            favorites: preferences.favorites,
+            t3Enabled: currentEnabled,
+            autoSort: true
+        )
+        applyEngineReadErrorAndTransitions(update, updateLastRefresh: engine.hasIngestedSnapshot)
         publishBoardUpdate()
         if previousEnabled != currentEnabled || (currentEnabled && preferences.watchAllT3Projects) {
             Task { await refreshDiscoveredProjects() }
@@ -282,7 +295,11 @@ public final class DeckStore: ObservableObject {
 
     private func publishBoardUpdate() {
         updateHostVisitMonitoring()
-        refreshSurfaceSnapshot(broadcast: true)
+        let snapshotChanged = updateSurfaceSnapshot()
+        dashboardSurface.render(board: boardState, snapshot: surfaceSnapshot)
+        if snapshotChanged {
+            broadcastSurfaceSnapshot(excludingSurfaceID: dashboardSurface.surfaceID)
+        }
         didUpdate?()
     }
 
@@ -306,25 +323,26 @@ public final class DeckStore: ObservableObject {
         return result
     }
 
-    public var visible: [DeckSession] { board.visible }
-    public var activeHostKinds: [DeckHostKind] {
-        let present = Set(sessions.map { $0.host.kind })
-        return DeckHostKind.allCases.filter { present.contains($0) }
-    }
-    public var selection: DeckSession? { board.selection }
+    public var visible: [DeckSession] { boardState.visibleSessions }
+    public var activeHostKinds: [DeckHostKind] { boardState.activeHostKinds }
+    public var activeHarnesses: [DeckHarness] { boardState.activeHarnesses }
+    public var workspaceCounts: [UUID: Int] { boardState.workspaceCounts }
+    public var hostCounts: [DeckHostKind: Int] { boardState.hostCounts }
+    public var harnessCounts: [DeckHarness: Int] { boardState.harnessCounts }
+    public var selection: DeckSession? { boardState.selection }
     public func previewAmbient(_ request: AmbientPreviewRequest) {
         ambientPreviewRequested?(request)
     }
-    public var pendingCount: Int { board.pendingCount }
-    public var runningCount: Int { board.runningCount }
-    public var finishedCount: Int { board.finishedCount }
-    public var errorCount: Int { board.errorCount }
+    public var pendingCount: Int { boardState.pendingCount }
+    public var runningCount: Int { boardState.runningCount }
+    public var finishedCount: Int { boardState.finishedCount }
+    public var errorCount: Int { boardState.errorCount }
     public var isAmbientHardwareActive: Bool {
         (preferences.nativeAmbient || preferences.lighting.keyMatrixEnabled) && ambientLive.snapshot.hardwareActive
     }
 
     /// Ordered Attention Queue (`waiting_input` > unseen `error` > unseen `finished`).
-    public var attentionQueue: [DeckSession] { board.attentionQueue }
+    public var attentionQueue: [DeckSession] { boardState.attentionQueue }
 
     public func startMonitoring() {
         monitoringRequested = true
@@ -372,19 +390,15 @@ public final class DeckStore: ObservableObject {
 
     public func refreshDiscoveredProjects() async {
         if isT3Enabled && preferences.watchAllT3Projects {
-            let found = await hostActionService.listProjects()
+            let found = await t3Host.listProjects()
             guard !Task.isCancelled else { return }
             if discoveredProjects != found {
                 discoveredProjects = found
-                if let latestSnapshot {
-                    ingestSnapshot(latestSnapshot)
-                }
+                reapplyEngineContext(reResolveHosts: false)
             }
         } else if !discoveredProjects.isEmpty {
             discoveredProjects = []
-            if let latestSnapshot {
-                ingestSnapshot(latestSnapshot)
-            }
+            reapplyEngineContext(reResolveHosts: false)
         }
     }
 
@@ -410,33 +424,72 @@ public final class DeckStore: ObservableObject {
     }
 
     public func ingestSnapshot(_ snapshot: MonitorSnapshot) {
-        let isFirstSnapshot = (latestSnapshot == nil)
-        latestSnapshot = snapshot
-
+        let isFirstSnapshot = !engine.hasIngestedSnapshot
         let hosts = hostResolver.resolveHosts(for: snapshot, t3Enabled: isT3Enabled)
-        var projected = MonitorSessionProjector.project(
-            snapshot,
+        let update = engine.ingest(
+            snapshot: snapshot,
             hosts: hosts,
             projects: configuredProjects,
-            acknowledged: readState.watermarks
+            favorites: preferences.favorites,
+            autoSort: true
         )
-        applyHostVisits(hosts.lastVisitedAtBySessionID, to: &projected)
-        var nextBoard = board
-        nextBoard.replace(projected, favorites: preferences.favorites, autoSort: true)
-        let boardChanged = (nextBoard != board)
-        if boardChanged {
-            board = nextBoard
+        handleIngestionUpdate(update, isFirstSnapshot: isFirstSnapshot)
+    }
+
+    private func reapplyEngineContext(reResolveHosts: Bool) {
+        guard engine.hasIngestedSnapshot else { return }
+        let hosts: ResolvedSnapshotHosts? = reResolveHosts
+            ? engine.lastSnapshot.map { hostResolver.resolveHosts(for: $0, t3Enabled: isT3Enabled) }
+            : nil
+        let update = engine.reapplyContext(
+            hosts: hosts,
+            projects: configuredProjects,
+            favorites: preferences.favorites,
+            t3Enabled: isT3Enabled,
+            autoSort: true
+        )
+        handleIngestionUpdate(update, isFirstSnapshot: false)
+    }
+
+    private func applyEngineReadErrorAndTransitions(
+        _ update: SessionStateUpdate,
+        updateLastRefresh: Bool,
+        forceRefreshTimestamp: Bool = false
+    ) {
+        if update.readStateSaveError != nil {
+            message = "已读记录保存失败，重启后可能再次提醒。"
         }
-        if boardChanged || isFirstSnapshot || isWindowVisible() {
+        if update.boardChanged {
+            boardState = update.state
+        }
+        if updateLastRefresh && (update.boardChanged || forceRefreshTimestamp || isWindowVisible()) {
             lastRefresh = Date()
         }
-        for transitioned in transitions.observe(board.sessions) {
+        for transitioned in update.transitionedSessions {
             didTransition?(transitioned)
         }
-        if boardChanged || isFirstSnapshot || surfaceSnapshot.isMonitorConnected != isMonitorConnected
+    }
+
+    private func handleIngestionUpdate(_ update: SessionStateUpdate, isFirstSnapshot: Bool) {
+        applyEngineReadErrorAndTransitions(
+            update,
+            updateLastRefresh: true,
+            forceRefreshTimestamp: isFirstSnapshot
+        )
+        if update.boardChanged || isFirstSnapshot
+            || surfaceSnapshot.isMonitorConnected != isMonitorConnected
             || surfaceSnapshot.monitorErrors != errors {
             publishBoardUpdate()
         }
+    }
+
+    private func applyBoardMutation(_ update: SessionStateUpdate) {
+        if update.readStateSaveError != nil {
+            message = "已读记录保存失败，重启后可能再次提醒。"
+        }
+        guard update.boardChanged else { return }
+        boardState = update.state
+        publishBoardUpdate()
     }
 
     // A persistent host may mark a result read while the monitor stream is quiet.
@@ -452,46 +505,15 @@ public final class DeckStore: ObservableObject {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
                 guard let self, !Task.isCancelled else { return }
-                if self.hostResolver.hasVisitChanges, let snapshot = self.latestSnapshot {
-                    self.ingestSnapshot(snapshot)
+                if self.hostResolver.hasVisitChanges, self.engine.hasIngestedSnapshot {
+                    self.reapplyEngineContext(reResolveHosts: true)
                 }
             }
         }
     }
 
-    private func applyHostVisits(_ visits: [String: Date], to sessions: inout [DeckSession]) {
-        var changes: [String: SessionStateWatermark] = [:]
-        for index in sessions.indices where sessions[index].hasUnseenFinished {
-            let session = sessions[index]
-            let confirmedByRoot = session.instances.contains {
-                $0.instanceId == (session.rootInstanceId ?? session.id) &&
-                    $0.primaryState == .finished && $0.metadata.completionRead == true
-            }
-            if !confirmedByRoot {
-                guard let visited = visits[session.id],
-                      let completed = DeckSession.parseISO8601(session.stateSince),
-                      visited >= completed else { continue }
-            }
-            sessions[index].hasUnseenFinished = false
-            changes[session.id] = session.watermark
-        }
-        if !changes.isEmpty { recordAcknowledgements(changes, sessions: sessions) }
-    }
-
-    private func recordAcknowledgements(_ changes: [String: SessionStateWatermark], sessions: [DeckSession]) {
-        do {
-            try readState.record(changes, sessions: sessions)
-        } catch {
-            message = "已读记录保存失败，重启后可能再次提醒。"
-        }
-    }
-
     public func acknowledgeSession(_ id: String) {
-        var next = board
-        guard let watermark = next.acknowledge(id) else { return }
-        recordAcknowledgements([id: watermark], sessions: next.sessions)
-        board = next
-        publishBoardUpdate()
+        applyBoardMutation(engine.acknowledge(sessionID: id))
     }
 
     @discardableResult
@@ -547,28 +569,11 @@ public final class DeckStore: ObservableObject {
     }
 
     public func prioritize() {
-        board.prioritize(favorites: preferences.favorites)
-        publishBoardUpdate()
+        applyBoardMutation(engine.prioritize(favorites: preferences.favorites))
     }
 
     public func selectSession(_ id: String, acknowledge: Bool = true) {
-        var next = board
-        next.selectSession(id)
-        guard let target = next.selection, target.id == id else { return }
-        if acknowledge, let watermark = next.acknowledge(id) {
-            recordAcknowledgements([id: watermark], sessions: next.sessions)
-        }
-        board = next
-        if dashboardSurface.selectedProjectID != next.filter {
-            dashboardSurface.selectedProjectID = next.filter
-        }
-        if dashboardSurface.selectedHostKind != next.hostFilter {
-            dashboardSurface.selectedHostKind = next.hostFilter
-        }
-        if dashboardSurface.selectedHarness != next.harnessFilter {
-            dashboardSurface.selectedHarness = next.harnessFilter
-        }
-        publishBoardUpdate()
+        applyBoardMutation(engine.select(sessionID: id, acknowledge: acknowledge))
     }
 
     @discardableResult
@@ -598,30 +603,35 @@ public final class DeckStore: ObservableObject {
         catch { message = "配置未保存：\(error.localizedDescription)"; return false }
         let activeIDs = Set(preferences.projects.map(\.id))
         let removed = Set(previous.projects.map(\.id)).subtracting(activeIDs)
-        for id in removed {
-            board.removeProject(id)
-            if dashboardSurface.selectedProjectID == id {
-                dashboardSurface.selectedProjectID = nil
-            }
-        }
-        if previous.favorites != preferences.favorites {
-            board.setFavorites(preferences.favorites, autoSort: true)
-        }
         let previousT3Enabled = previous.isT3Enabled(detectedAvailable: t3Availability.isAvailable)
         let currentT3Enabled = isT3Enabled
         if !currentT3Enabled {
-            if board.hostFilter == .t3 {
-                board.setHostFilter(nil)
-                dashboardSurface.selectedHostKind = nil
-            }
             commands.cancel()
         }
-        if previous.projects != preferences.projects
-            || previousT3Enabled != currentT3Enabled,
-           let latestSnapshot {
-            ingestSnapshot(latestSnapshot)
+
+        var engineChanged = false
+        let needsContextReapply = !removed.isEmpty
+            || previous.favorites != preferences.favorites
+            || previous.projects != preferences.projects
+            || previousT3Enabled != currentT3Enabled
+        if needsContextReapply {
+            let resolvedHosts: ResolvedSnapshotHosts? = (previousT3Enabled != currentT3Enabled)
+                ? engine.lastSnapshot.map { hostResolver.resolveHosts(for: $0, t3Enabled: currentT3Enabled) }
+                : nil
+            let update = engine.reapplyContext(
+                hosts: resolvedHosts,
+                projects: configuredProjects,
+                favorites: preferences.favorites,
+                removedProjectIDs: removed,
+                t3Enabled: currentT3Enabled,
+                autoSort: true
+            )
+            applyEngineReadErrorAndTransitions(update, updateLastRefresh: engine.hasIngestedSnapshot)
+            engineChanged = update.boardChanged
         }
-        if !removed.isEmpty
+
+        if engineChanged
+            || !removed.isEmpty
             || previousT3Enabled != currentT3Enabled
             || previous.t3IntegrationEnabled != preferences.t3IntegrationEnabled
             || previous.hotkeyBindings != preferences.hotkeyBindings
@@ -646,21 +656,21 @@ public final class DeckStore: ObservableObject {
             try commands.prepareSend(
                 selection: selection,
                 prompt: prompt,
-                t3Enabled: isT3Enabled,
-                requireT3Host: true
+                enabledActionHosts: enabledActionHosts
             )
         } catch {
             message = error.localizedDescription
         }
     }
 
-    public func prepareNew(project: DeckProject, prompt: String) {
+    public func prepareNew(project: DeckProject, prompt: String, hostKind: DeckHostKind = .t3) {
         do {
             try commands.prepareNew(
                 project: project,
                 prompt: prompt,
                 projects: allProjects,
-                t3Enabled: isT3Enabled
+                hostKind: hostKind,
+                enabledActionHosts: enabledActionHosts
             )
         } catch {
             message = error.localizedDescription
@@ -682,18 +692,18 @@ public final class DeckStore: ObservableObject {
     }
 
     public func confirm(_ pending: ActionIntent) {
-        guard isT3Enabled else {
-            commands.cancel()
-            message = "T3 集成未启用，已取消该操作。"
-            return
-        }
         do {
-            guard let confirmed = try commands.confirm(pending.id, sessions: sessions, projects: allProjects) else { return }
+            guard let confirmed = try commands.confirm(
+                pending.id,
+                sessions: sessions,
+                projects: allProjects,
+                enabledActionHosts: enabledActionHosts
+            ) else { return }
             let envId = activeT3EnvironmentId
             Task {
                 defer { commands.finish(confirmed.id) }
                 do {
-                    let receipt = try await hostActionService.perform(confirmed)
+                    let receipt = try await t3Host.perform(confirmed)
                     let targetThreadId: String?
                     let fallbackWorkspace: String
                     switch confirmed.target {
@@ -713,7 +723,7 @@ public final class DeckStore: ObservableObject {
                             t3Enabled: isT3Enabled
                         )
                     } else {
-                        _ = await openNewSessionInHost(workspacePath: fallbackWorkspace, preferredHost: .t3)
+                        _ = await openNewSessionInHost(workspacePath: fallbackWorkspace, preferredHost: confirmed.hostKind)
                     }
                 } catch {
                     message = "操作未确认成功：\(error.localizedDescription)"
@@ -805,7 +815,7 @@ public final class DeckStore: ObservableObject {
     public func triggerT3SidebarShortcut(_ digit: Int) {
         guard isT3Enabled, (1...9).contains(digit) else { return }
         Task {
-            if let warning = await desktop.activateAndSelectShortcut(digit) {
+            if let warning = await t3Host.activateAndSelectShortcut(digit) {
                 lastDesktopWarning = warning
                 message = warning
             } else if let lastDesktopWarning, message == lastDesktopWarning {

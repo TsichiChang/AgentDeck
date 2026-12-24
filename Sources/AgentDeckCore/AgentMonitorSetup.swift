@@ -143,11 +143,16 @@ public struct HarnessApplyOutcome: Codable, Equatable, Sendable {
 }
 
 public protocol AgentMonitorSetupServing: Sendable {
+    var harnessCatalog: HarnessCatalog { get }
     func inspect(harnesses: [DeckHarness]) async throws -> HarnessEnvironmentReport
     func planSetup(harnesses: [DeckHarness], sync: Bool) async throws -> HarnessOperationPlan
     func applySetup(harnesses: [DeckHarness], sync: Bool) async throws -> HarnessApplyOutcome
     func planUninstall(harnesses: [DeckHarness]) async throws -> HarnessOperationPlan
     func applyUninstall(harnesses: [DeckHarness]) async throws -> HarnessApplyOutcome
+}
+
+public extension AgentMonitorSetupServing {
+    var harnessCatalog: HarnessCatalog { .bundledDefault }
 }
 
 public struct AgentMonitorSetupService: AgentMonitorSetupServing, Sendable {
@@ -188,10 +193,31 @@ public struct AgentMonitorSetupService: AgentMonitorSetupServing, Sendable {
         let isolateEnv: Bool
     }
 
-    private let configuration: Configuration
+    private let runtime: AgentMonitorRuntime
+    private let options: AgentMonitorRuntime.SetupOptions
+
+    public init(runtime: AgentMonitorRuntime, options: AgentMonitorRuntime.SetupOptions = .init()) {
+        self.runtime = runtime
+        self.options = options
+    }
 
     public init(configuration: Configuration = .init()) {
-        self.configuration = configuration
+        self.runtime = AgentMonitorRuntime(
+            configuration: .init(
+                runtimeSync: configuration.runtimeSync,
+                homeDir: configuration.homeDir,
+                nodeOverride: configuration.nodeOverride,
+                probeLoginShellPath: configuration.probeLoginShellPath
+            )
+        )
+        self.options = AgentMonitorRuntime.SetupOptions(
+            isolateEnvironment: configuration.isolateEnvironment,
+            pathEnvOverride: configuration.pathEnvOverride
+        )
+    }
+
+    public var harnessCatalog: HarnessCatalog {
+        runtime.harnessCatalog
     }
 
     public func inspect(harnesses: [DeckHarness] = []) async throws -> HarnessEnvironmentReport {
@@ -219,45 +245,37 @@ public struct AgentMonitorSetupService: AgentMonitorSetupServing, Sendable {
         harnesses: [DeckHarness],
         sync: Bool
     ) async throws -> Response {
-        let cfg = configuration
+        let runtime = self.runtime
+        let options = self.options
         return try await Task.detached(priority: .userInitiated) {
-            try Self.runRPCSync(cfg: cfg, action: action, harnesses: harnesses, sync: sync)
+            try Self.runRPCSync(runtime: runtime, options: options, action: action, harnesses: harnesses, sync: sync)
         }.value
     }
 
     private static func runRPCSync<Response: Decodable>(
-        cfg: Configuration,
+        runtime: AgentMonitorRuntime,
+        options: AgentMonitorRuntime.SetupOptions,
         action: String,
         harnesses: [DeckHarness],
         sync: Bool
     ) throws -> Response {
-        let synced = try cfg.runtimeSync.syncIfNeeded()
-        let resolvedNode = cfg.nodeOverride ?? NodeRuntimeResolver.resolve(
-            runtimeDirectory: synced.runtimeDirectory,
-            bundledRuntimeDirectory: cfg.runtimeSync.sourceDirectory,
-            homeDir: cfg.homeDir,
-            probeLoginShellPath: cfg.probeLoginShellPath
-        )
-        guard let node = resolvedNode else {
-            throw AgentMonitorRuntimeError(
-                message: "无法检查接入配置，请确认 Node.js 版本为 22.5 或更高。"
-            )
-        }
-
-        let effectivePath = cfg.pathEnvOverride ?? node.mergedPathEnv
+        let prepared = try runtime.prepare()
+        let node = prepared.node
+        let homeDir = runtime.configuration.homeDir
+        let effectivePath = options.pathEnvOverride ?? node.mergedPathEnv
         let payload = RPCRequest(
             action: action,
-            homeDir: cfg.homeDir,
-            repoDir: synced.runtimeDirectory.path,
+            homeDir: homeDir,
+            repoDir: prepared.runtimeDirectory.path,
             nodePath: node.executablePath,
             pathEnv: effectivePath,
             harnesses: harnesses.map(\.rawValue),
             runtime: "node",
             sync: sync,
-            isolateEnv: cfg.isolateEnvironment
+            isolateEnv: options.isolateEnvironment
         )
         let requestData = try JSONEncoder().encode(payload)
-        let hostScript = synced.runtimeDirectory.appendingPathComponent("agentdeck-monitor-host.mjs").path
+        let hostScript = prepared.runtimeDirectory.appendingPathComponent("agentdeck-monitor-host.mjs").path
 
         var args: [String] = []
         if node.requiresNoWarningsFlag {
@@ -265,9 +283,9 @@ public struct AgentMonitorSetupService: AgentMonitorSetupServing, Sendable {
         }
         args.append(contentsOf: [hostScript, "setup-rpc"])
 
-        let baseEnv: [String: String]? = cfg.isolateEnvironment ? nil : ProcessInfo.processInfo.environment
+        let baseEnv: [String: String]? = options.isolateEnvironment ? nil : ProcessInfo.processInfo.environment
         let envOverrides: [String: String] = [
-            "HOME": cfg.homeDir,
+            "HOME": homeDir,
             "PATH": effectivePath,
             "NO_COLOR": "1"
         ]
@@ -275,10 +293,10 @@ public struct AgentMonitorSetupService: AgentMonitorSetupServing, Sendable {
             executable: node.executablePath,
             arguments: args,
             stdinData: requestData,
-            currentDirectoryURL: synced.runtimeDirectory,
+            currentDirectoryURL: prepared.runtimeDirectory,
             baseEnvironment: baseEnv,
             environmentOverrides: envOverrides,
-            homeDirectory: cfg.homeDir,
+            homeDirectory: homeDir,
             timeout: 10.0
         )
         if output.timedOut {
@@ -308,6 +326,10 @@ public final class HarnessOnboardingController: ObservableObject {
 
     public init(service: any AgentMonitorSetupServing = AgentMonitorSetupService()) {
         self.service = service
+    }
+
+    public var harnessCatalog: HarnessCatalog {
+        service.harnessCatalog
     }
 
     public var installedCount: Int {

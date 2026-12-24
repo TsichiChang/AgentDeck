@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 
+import { isMonitorDisabled } from '../src/adapters/shared.js'
+
 const usage = [
   'agent-monitor setup [options]               一键探测并接入本机 Harness',
   'agent-monitor uninstall [options]           精准卸载受管配置并保留自定义项',
@@ -58,22 +60,25 @@ const PROCESS_CAPABLE_TYPES = new Set([
 
 async function forward() {
   // Allow for process startup and exit outside Node's performance clock.
-  const budget = (harness === 'agy' || mode === '--sync' ? 120 : 220) - 16
   try {
-    const input = await readInput(Math.min(50, Math.floor(budget / 3)))
-    if (!input) return
     const adapter = await import(`../src/adapters/${harness}.js`)
     const isStatusLine = command === 'statusline'
-    if (!isStatusLine && harness === 'agy') {
+    const isSync = isStatusLine || mode === '--sync' || adapter.syncHook === true
+    const budget = (isSync ? 50 : 200) - 16
+    const input = await readInput(Math.min(50, Math.floor(budget / 3)))
+    if (!input) return
+    if (!isStatusLine && typeof adapter.neutralResult === 'function') {
       const reply = adapter.neutralResult(input)
       if (reply) console.log(JSON.stringify(reply))
     }
     const messages = isStatusLine ? adapter.statusLine(input) : adapter.hook(input)
     if (!messages.length) return
-    const { callerFingerprint } = await import('../src/process.js')
-    const callerProcess = !isStatusLine && process.ppid > 1
-      ? callerFingerprint(process.ppid, true)
-      : undefined
+    // Only async hooks can afford ps inspection; sync hooks stay strictly within the 50ms ADR-0004 budget.
+    let callerProcess
+    if (!isStatusLine && !isSync && process.ppid > 1) {
+      const { callerFingerprint } = await import('../src/process.js')
+      callerProcess = callerFingerprint(process.ppid, true)
+    }
     // Async hooks can finish loading out of order. Anchor them at process start.
     const startedAt = new Date(performance.timeOrigin).toISOString()
     for (const message of messages) {
@@ -91,8 +96,8 @@ async function forward() {
       adapter_id: `${harness}-${command}`,
       source_kind: isStatusLine ? 'poller' : 'hook',
     }
-    const timeoutMs = Math.max(25, Math.ceil(budget - performance.now()))
-    await sendOnce(source, messages, { timeoutMs })
+    const timeoutMs = Math.ceil(budget - performance.now())
+    if (timeoutMs > 0) await sendOnce(source, messages, { timeoutMs })
   } catch {
     // Hook failures must stay invisible to the harness.
   }
@@ -100,24 +105,21 @@ async function forward() {
 
 async function main() {
   if (!command || command === '--help' || command === '-h') return console.log(usage)
-  if (command === 'setup' || command === 'uninstall') {
-    const { runSetup, runUninstall } = await import('../src/setup/cli.js')
+  if (command === 'setup' || command === 'uninstall' || command === 'status') {
+    const { runSetup, runStatus, runUninstall } = await import('../src/setup/index.js')
+    if (command === 'status') return runStatus(process.argv.slice(3))
     const result = command === 'setup'
       ? await runSetup(process.argv.slice(3))
       : await runUninstall(process.argv.slice(3))
     if (result?.hasBlockingErrors) process.exitCode = 1
     return
   }
-  if (command === 'status') {
-    const { runStatus } = await import('../src/setup/status.js')
-    return runStatus(process.argv.slice(3))
-  }
   if (!isValidInvocation()) throw new Error(usage)
   if (command === 'serve') {
     const { serve } = await import('../src/serve.js')
     return serve()
   }
-  if (['1', 'true'].includes(process.env.AGENT_MONITOR_DISABLED)) return
+  if (isMonitorDisabled()) return
   if (command === 'hook' || command === 'statusline') return forward()
   const { observe } = await import('../src/observe.js')
   return observe(command, harness)

@@ -86,6 +86,46 @@ public enum HotkeyRecordingDecision: Equatable, Sendable {
     case rejected(String)
 }
 
+/// Platform-neutral keyDown value delivered from `HotkeyPlatformBackend` into `HotkeyCenter` during recording,
+/// keeping the recording state machine completely decoupled from AppKit `NSEvent` construction.
+public struct HotkeyRecordedKeyEvent: Equatable, Hashable, Sendable {
+    public let keyCode: UInt16
+    public let modifierFlags: HotkeyModifiers
+    public let charactersIgnoringModifiers: String?
+    public let specialFunctionNumber: Int?
+
+    public init(
+        keyCode: UInt16,
+        modifierFlags: HotkeyModifiers = [],
+        charactersIgnoringModifiers: String? = nil,
+        specialFunctionNumber: Int? = nil
+    ) {
+        self.keyCode = keyCode
+        self.modifierFlags = modifierFlags
+        self.charactersIgnoringModifiers = charactersIgnoringModifiers
+        self.specialFunctionNumber = specialFunctionNumber
+            ?? Self.extractSpecialFunctionNumber(from: charactersIgnoringModifiers)
+    }
+
+    public init(event: NSEvent) {
+        self.init(
+            keyCode: event.keyCode,
+            modifierFlags: HotkeyModifiers(eventFlags: event.modifierFlags),
+            charactersIgnoringModifiers: event.charactersIgnoringModifiers,
+            specialFunctionNumber: HotkeyShortcut.extractSpecialFunctionNumber(from: event)
+        )
+    }
+
+    public static func extractSpecialFunctionNumber(from charactersIgnoringModifiers: String?) -> Int? {
+        guard let scalar = charactersIgnoringModifiers?.unicodeScalars.first else { return nil }
+        let raw = Int(scalar.value)
+        let f1Raw = NSEvent.SpecialKey.f1.rawValue
+        let f35Raw = NSEvent.SpecialKey.f35.rawValue
+        guard raw >= f1Raw && raw <= f35Raw else { return nil }
+        return (raw - f1Raw) + 1
+    }
+}
+
 /// User-recorded global shortcut supporting both modifier combos and bare function/numpad single keys (`F13–F20`, etc.).
 public struct HotkeyShortcut: Codable, Equatable, Hashable, Sendable {
     public static let maxSupportedCarbonKeyCode: UInt16 = 0x7E
@@ -222,12 +262,16 @@ public struct HotkeyShortcut: Codable, Equatable, Hashable, Sendable {
         return (raw - f1Raw) + 1
     }
 
-    public static func evaluateRecording(event: NSEvent) -> HotkeyRecordingDecision {
+    public static func evaluateRecording(_ event: HotkeyRecordedKeyEvent) -> HotkeyRecordingDecision {
         evaluateRecording(
             keyCode: event.keyCode,
-            modifiers: HotkeyModifiers(eventFlags: event.modifierFlags),
-            specialFunctionNumber: extractSpecialFunctionNumber(from: event)
+            modifiers: event.modifierFlags,
+            specialFunctionNumber: event.specialFunctionNumber
         )
+    }
+
+    public static func evaluateRecording(event: NSEvent) -> HotkeyRecordingDecision {
+        evaluateRecording(HotkeyRecordedKeyEvent(event: event))
     }
 
     public static func evaluateRecording(
@@ -585,10 +629,7 @@ final class DeckAnchorMatcher {
             if contains(session.workspaceRoot) || contains(session.cwd) || contains(session.project.path) {
                 return true
             }
-            if case .t3(let identity) = session.host {
-                return contains(identity.workspaceRoot) || contains(identity.worktreePath)
-            }
-            return false
+            return session.host.workspacePaths.contains(where: contains)
         case .session(let sessionId, _):
             return session.id == sessionId || session.nativeSessionId == sessionId
         }
