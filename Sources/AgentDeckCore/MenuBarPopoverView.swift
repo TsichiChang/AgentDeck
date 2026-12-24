@@ -883,7 +883,8 @@ struct MenuBarPopoverView: View {
                         }
                     }
                     Divider()
-                    Button("灯光设置…") { onOpenLighting() }
+                    Button("Mac 顶部灯带设置…") { onOpenSettings(.menuBarLight) }
+                    Button("MADE90 灯光设置…") { onOpenLighting() }
                 } label: {
                     controlCenterModule(
                         icon: "sparkles",

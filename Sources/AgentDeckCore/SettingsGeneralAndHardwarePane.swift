@@ -11,7 +11,6 @@ struct SettingsGeneralPane: View {
     @ObservedObject var loginManager: LaunchAtLoginManager
     @ObservedObject var updater: AppUpdater
     @Binding var appearanceRaw: String
-    let openLighting: () -> Void
 
     private var appearance: DeckAppearance {
         DeckAppearance(rawValue: appearanceRaw) ?? .system
@@ -49,8 +48,10 @@ struct SettingsGeneralPane: View {
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(DeckPalette.textSecondary)
                             Spacer(minLength: 4)
-                            Button("调整灯效…", action: openLighting)
-                                .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                            Button("配置 Mac 顶部灯带…") {
+                                navigation.navigate(to: .menuBarLight, highlight: "menubar-light")
+                            }
+                            .buttonStyle(DeckSecondaryButtonStyle(compact: true))
                         }
                     }
                 }
@@ -427,17 +428,17 @@ struct SettingsGeneralPane: View {
 
     private func lightBarHint(_ status: MenuBarStatusSignature) -> String {
         if reduceTransparency { return "系统已开启“降低透明度”，改用光点和计数。" }
-        if !store.preferences.ambientEnabled || (status.indicator.count > 0 && status.lightBar == nil) {
-            return "当前灯效已关闭，改用光点和计数。"
+        if status.indicator.count > 0 && status.lightBar == nil {
+            return "当前状态的顶部灯带已关闭，改用光点和计数。"
         }
-        return "灯带随会话状态变色，空闲时熄灭。"
+        return "灯带随会话状态变色，空闲时熄灭，配置独立于 MADE90 键盘。"
     }
 
     private func menuBarStyleCard(_ style: MenuBarDisplayStyle, status: MenuBarStatusSignature) -> some View {
         let selected = store.preferences.menuBarStyle == style
         let (tone, count) = status.indicator
         let previewTone: MenuBarSemanticTone = count > 0 ? tone : .running
-        let previewLight = MenuBarLight(tone: previewTone, lighting: store.preferences.lighting)
+        let previewLight = MenuBarLight(tone: previewTone, lighting: store.preferences.menuBarLighting)
         let tint = Color(deckHex: previewLight?.rule.color ?? "2484FF")
 
         return Button {
@@ -552,7 +553,7 @@ struct SettingsGeneralPane: View {
     }
 }
 
-// MARK: - Pane 4: MADE90 Hardware
+// MARK: - Pane 3: MADE90 Hardware Lighting
 
 struct SettingsHardwarePane: View {
     @ObservedObject var store: DeckStore
@@ -562,17 +563,30 @@ struct SettingsHardwarePane: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             StudioSectionCard(
-                "MADE90 顶部灯带",
-                subtitle: store.surfaceSnapshot.keyboardLightStatus == .waiting ? store.ambientMessage : nil,
+                "MADE90 顶部 201 颗灯带",
+                subtitle: store.surfaceSnapshot.keyboardLightStatus == .waiting
+                    ? store.ambientMessage
+                    : "仅作用于 MelGeek MADE90 键盘，独立于 Mac 屏幕顶部灯带。",
                 icon: "sparkles"
             ) {
                 VStack(alignment: .leading, spacing: 11) {
                     StudioToggleRow(
-                        title: "同步会话灯效",
+                        title: "同步到 MADE90 键盘",
                         subtitle: store.preferences.lighting.lightBarSyncHint,
                         isOn: Binding(
                             get: { store.preferences.nativeAmbient },
                             set: { value in store.edit(.nativeAmbient(value)) }
+                        )
+                    )
+
+                    StudioDivider()
+
+                    StudioToggleRow(
+                        title: "跟随会话状态",
+                        subtitle: "关闭后 MADE90 顶部灯带不响应会话状态（不影响 Mac 顶部灯带）。",
+                        isOn: Binding(
+                            get: { store.preferences.ambientEnabled },
+                            set: { value in store.edit(.ambientEnabled(value)) }
                         )
                     )
 
@@ -588,7 +602,7 @@ struct SettingsHardwarePane: View {
                     StudioDivider()
 
                     HStack(spacing: 8) {
-                        Text("调整颜色、优先级和过渡效果")
+                        Text("调整 MADE90 灯带颜色、优先级与过渡动效")
                             .font(.system(size: 11.5))
                             .foregroundStyle(DeckPalette.textSecondary)
                         Spacer(minLength: 6)
@@ -596,7 +610,7 @@ struct SettingsHardwarePane: View {
                             openLighting()
                         } label: {
                             HStack(spacing: 4) {
-                                Text("打开灯光页")
+                                Text("打开 MADE90 灯光台")
                                 Image(systemName: "arrow.right")
                                     .font(.system(size: 10, weight: .bold))
                             }

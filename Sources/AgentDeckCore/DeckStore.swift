@@ -212,6 +212,7 @@ public final class DeckStore: ObservableObject {
             nativeAmbientEnabled: preferences.nativeAmbient,
             ambientHardwareActive: ambientHardwareActive ?? isAmbientHardwareActive,
             lighting: preferences.lighting,
+            menuBarLighting: preferences.menuBarLighting,
             colorOverrides: preferences.colors,
             keyIndicators: effectiveIndicators,
             harnessCatalog: engine.harnessCatalog
@@ -644,6 +645,7 @@ public final class DeckStore: ObservableObject {
             || previous.nativeAmbient != preferences.nativeAmbient
             || previous.menuBarStyle != preferences.menuBarStyle
             || previous.lighting != preferences.lighting
+            || previous.menuBarLighting != preferences.menuBarLighting
             || previous.colors != preferences.colors {
             publishBoardUpdate()
         }

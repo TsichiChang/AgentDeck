@@ -242,8 +242,10 @@ struct LightingView: View {
 
     private var masterSection: some View {
         StudioSectionCard(
-            "顶部灯带",
-            subtitle: store.surfaceSnapshot.keyboardLightStatus == .waiting ? store.ambientMessage : nil,
+            "MADE90 顶部 201 颗灯带",
+            subtitle: store.surfaceSnapshot.keyboardLightStatus == .waiting
+                ? store.ambientMessage
+                : "仅控制 MelGeek MADE90 键盘灯光，独立于 Mac 屏幕顶部灯带。",
             icon: "dial.medium.fill"
         ) {
             VStack(alignment: .leading, spacing: 12) {

@@ -108,6 +108,7 @@ public struct DeckSurfaceSnapshot: Equatable, Sendable {
     public let nativeAmbientEnabled: Bool
     public let ambientHardwareActive: Bool
     public let lighting: AmbientLightingConfig
+    public let menuBarLighting: AmbientLightingConfig
     public var keyMatrixEnabled: Bool { lighting.keyMatrixEnabled }
     var keyboardLightStatus: KeyboardLightStatus {
         guard nativeAmbientEnabled || keyMatrixEnabled else { return .disabled }
@@ -135,11 +136,13 @@ public struct DeckSurfaceSnapshot: Equatable, Sendable {
         nativeAmbientEnabled: Bool = false,
         ambientHardwareActive: Bool = false,
         lighting: AmbientLightingConfig = .standard,
+        menuBarLighting: AmbientLightingConfig? = nil,
         colorOverrides: [String: String] = [:],
         keyIndicators: [Made90Key: DeckKeyIndicator] = [:],
         harnessCatalog: HarnessCatalog = .bundledDefault
     ) {
         let normalizedLighting = lighting.normalized()
+        let normalizedMenuBarLighting = (menuBarLighting ?? lighting).normalized()
         let resolvedStateColors = normalizedLighting.effectiveKeyColors(overrides: colorOverrides)
         let activity = AmbientActivity(sessions)
         let distilledMacro = activity.highestPriority(in: normalizedLighting)
@@ -173,6 +176,7 @@ public struct DeckSurfaceSnapshot: Equatable, Sendable {
         self.nativeAmbientEnabled = nativeAmbientEnabled
         self.ambientHardwareActive = ambientHardwareActive
         self.lighting = normalizedLighting
+        self.menuBarLighting = normalizedMenuBarLighting
         self.stateColors = resolvedStateColors
         self.keyIndicators = keyIndicators
         self.keyColors = resolvedKeys

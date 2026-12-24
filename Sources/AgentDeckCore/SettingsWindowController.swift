@@ -4,9 +4,10 @@ import SwiftUI
 
 public enum SettingsPane: String, CaseIterable, Identifiable, Hashable, Sendable {
     case general
+    case menuBarLight
+    case hardware
     case harnesses
     case workspaces
-    case hardware
     case automation
     case profiles
     case permissions
@@ -16,9 +17,10 @@ public enum SettingsPane: String, CaseIterable, Identifiable, Hashable, Sendable
     public var title: String {
         switch self {
         case .general: "通用与菜单栏"
+        case .menuBarLight: "Mac 顶部灯带"
+        case .hardware: "MADE90 灯光"
         case .harnesses: "接入 Agent"
         case .workspaces: "工作区与快捷入口"
-        case .hardware: "键盘灯光"
         case .automation: "快捷键与通知"
         case .profiles: "配置方案"
         case .permissions: "权限与安全"
@@ -27,10 +29,11 @@ public enum SettingsPane: String, CaseIterable, Identifiable, Hashable, Sendable
 
     public var subtitle: String {
         switch self {
-        case .general: "外观、菜单栏样式与启动方式"
+        case .general: "外观、菜单栏样式、启动与软件更新"
+        case .menuBarLight: "设置 Mac 屏幕顶部灯带的颜色、亮度与优先级"
+        case .hardware: "设置 MADE90 顶部 201 颗灯带和 97 键按键背光"
         case .harnesses: "配置会话监控、只读插件和 T3 集成"
         case .workspaces: "管理工作区和常用会话的快捷入口"
-        case .hardware: "设置 MADE90 顶部灯带和按键背光"
         case .automation: "设置全局快捷键和会话提醒"
         case .profiles: "保存或切换命令和灯光设置"
         case .permissions: "管理辅助功能和通知权限"
@@ -40,9 +43,10 @@ public enum SettingsPane: String, CaseIterable, Identifiable, Hashable, Sendable
     public var icon: String {
         switch self {
         case .general: "gearshape.fill"
+        case .menuBarLight: "rectangle.topthird.inset.filled"
+        case .hardware: "keyboard.fill"
         case .harnesses: "point.3.connected.trianglepath.dotted"
         case .workspaces: "folder.fill"
-        case .hardware: "keyboard.fill"
         case .automation: "bolt.fill"
         case .profiles: "tray.full.fill"
         case .permissions: "checkmark.shield.fill"
@@ -90,10 +94,19 @@ public enum SettingsSearchIndex {
         [
             // General
             SettingsSearchEntry(id: "appearance", pane: .general, title: "外观", subtitle: "跟随系统、浅色或深色", keywords: ["theme", "dark", "light", "appearance", "暗黑", "深色", "浅色", "主题"]),
-            SettingsSearchEntry(id: "menubar-style", pane: .general, title: "菜单栏样式", subtitle: "选择图标、计数或屏幕顶部灯带", keywords: ["menubar", "menu bar", "light", "status", "icon", "badge", "notch", "菜单栏灯带", "灯箱", "背光", "光点", "灯光"]),
+            SettingsSearchEntry(id: "menubar-style", pane: .general, title: "菜单栏样式", subtitle: "选择图标、计数、光点或屏幕顶部灯带", keywords: ["menubar", "menu bar", "light", "status", "icon", "badge", "notch", "菜单栏灯带", "灯箱", "背光", "光点", "灯光"]),
             SettingsSearchEntry(id: "launch-window", pane: .general, title: "启动时打开控制台", subtitle: "关闭后只显示菜单栏图标", keywords: ["startup", "launch", "window", "silent", "静默", "启动", "窗口", "主控制台"]),
             SettingsSearchEntry(id: "login-item", pane: .general, title: "登录时自动启动", subtitle: "登录 Mac 后启动 AgentDeck", keywords: ["login", "autostart", "boot", "smappservice", "开机", "自启", "登录"]),
             SettingsSearchEntry(id: "software-updates", pane: .general, title: "软件更新", subtitle: "通过 GitHub Releases 自动检查并安装新版本", keywords: ["update", "upgrade", "release", "github", "version", "auto", "更新", "升级", "版本", "自动更新", "检查更新"]),
+
+            // Mac Menu Bar Light Strip
+            SettingsSearchEntry(id: "menubar-light", pane: .menuBarLight, title: "Mac 顶部灯带", subtitle: "独立控制屏幕菜单栏后方的状态灯带、亮度与预设", keywords: ["mac", "menubar", "menu bar", "light", "lightbar", "notch", "顶部灯带", "菜单栏灯带", "屏幕顶部", "灯箱", "背光", "灯光", "亮度", "预设"]),
+            SettingsSearchEntry(id: "menubar-light-rules", pane: .menuBarLight, title: "Mac 顶部灯带状态优先级", subtitle: "自定义异常、等待输入、待验收与工作中的颜色和动效", keywords: ["mac", "menubar", "priority", "color", "rule", "顶部灯带", "优先级", "颜色", "动效", "闪烁", "呼吸"]),
+            SettingsSearchEntry(id: "menubar-light-transition", pane: .menuBarLight, title: "Mac 顶部灯带颜色过渡", subtitle: "调整屏幕顶部灯带切换颜色时的渐变时长", keywords: ["mac", "menubar", "transition", "fade", "过渡", "渐变", "时长"]),
+
+            // MADE90 Hardware Lighting
+            SettingsSearchEntry(id: "made90-ambient", pane: .hardware, title: "MADE90 顶部 201 颗灯带", subtitle: "同步会话灯效到 MelGeek MADE90 键盘", keywords: ["made90", "201", "led", "ambient", "0xff60", "light", "rgb", "氛围灯", "光幕", "灯光", "灯箱", "灯控", "硬件", "灯效", "同步", "颜色", "键盘灯光"]),
+            SettingsSearchEntry(id: "made90-key-matrix", pane: .hardware, title: "MADE90 97 键按键背光", subtitle: "设置状态指示键和其他按键的静默底色", keywords: ["made90", "97", "key", "matrix", "backlight", "background", "0xff60", "按键灯", "矩阵", "底色", "背光", "指示灯", "灯控", "硬件", "状态灯", "97 键", "键盘灯光"]),
 
             // Harnesses (Integration Health & Onboarding + T3 Host Integration)
             SettingsSearchEntry(id: "harness-onboarding", pane: .harnesses, title: "接入 Agent", subtitle: "检查接入状态，配置或移除只读插件", keywords: ["harness", "hook", "extension", "setup", "uninstall", "backup", "agent-monitor", "接入", "健康", "备份", "卸载", "预览", "插件"] + catalog.definitions.flatMap { [$0.id.rawValue, $0.displayName, catalog.shortLabel(for: $0.id)] }),
@@ -103,10 +116,6 @@ public enum SettingsSearchIndex {
             SettingsSearchEntry(id: "watch-all-t3", pane: .workspaces, title: "自动发现 T3 工作区", subtitle: "显示本机 T3 的所有工作区", keywords: ["t3", "project", "auto", "discover", "workspace", "自动发现", "项目", "目录", "工程", "监听"], requiresT3: true),
             SettingsSearchEntry(id: "manual-projects", pane: .workspaces, title: "本地工作区", subtitle: "添加或移除文件夹", keywords: ["folder", "path", "add", "remove", "文件夹", "路径", "添加", "项目", "目录", "手动"]),
             SettingsSearchEntry(id: "anchors", pane: .workspaces, title: "快捷入口", subtitle: "用快捷键打开工作区或常用会话", keywords: ["anchor", "workspace", "session", "pin", "f13", "f20", "t3 app", "codex app", "锚点", "工作区", "钉住", "新建", "空间锚点", "固定", "按键灯", "97"]),
-
-            // Hardware
-            SettingsSearchEntry(id: "made90-ambient", pane: .hardware, title: "MADE90 顶部灯带", subtitle: "让灯带跟随会话状态变化", keywords: ["made90", "201", "led", "ambient", "0xff60", "light", "rgb", "氛围灯", "光幕", "灯光", "灯箱", "灯控", "硬件", "灯效", "同步", "颜色"]),
-            SettingsSearchEntry(id: "made90-key-matrix", pane: .hardware, title: "MADE90 按键背光", subtitle: "设置状态指示键和其他按键的底色", keywords: ["made90", "97", "key", "matrix", "backlight", "background", "0xff60", "按键灯", "矩阵", "底色", "背光", "指示灯", "灯控", "硬件", "状态灯", "97 键"]),
 
             // Automation
             SettingsSearchEntry(id: "global-hotkeys", pane: .automation, title: "全局快捷键", subtitle: "打开控制台或下一条待处理会话", keywords: ["hotkey", "shortcut", "global", "f13", "f14", "f15", "f16", "f17", "f18", "f19", "f20", "f21", "f22", "f23", "f24", "attention", "quick switcher", "快捷键", "热键", "录制", "待处理", "速切", "attention queue", "anchor", "组合键", "单键"]),

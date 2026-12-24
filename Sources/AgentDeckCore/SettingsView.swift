@@ -209,7 +209,7 @@ struct SettingsWindowView: View {
 
     private var sidebarNavigationGroups: some View {
         VStack(alignment: .leading, spacing: 14) {
-            sidebarGroup(title: "应用与设备", panes: [.general, .harnesses, .workspaces, .hardware])
+            sidebarGroup(title: "应用与设备", panes: [.general, .menuBarLight, .hardware, .harnesses, .workspaces])
             sidebarGroup(title: "快捷操作与权限", panes: [.automation, .profiles, .permissions])
         }
         .padding(.horizontal, 10)
@@ -301,6 +301,12 @@ struct SettingsWindowView: View {
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(DeckPalette.signalGreen)
                 }
+            }
+        case .menuBarLight:
+            if store.preferences.menuBarStyle == .lightBar {
+                Circle()
+                    .fill(DeckPalette.signalGreen)
+                    .frame(width: 5.5, height: 5.5)
             }
         case .harnesses:
             if let report = harnessOnboarding.report {
@@ -519,6 +525,18 @@ struct SettingsWindowView: View {
                 .disabled(harnessOnboarding.isBusy)
             }
 
+        case .menuBarLight:
+            let enabled = store.preferences.menuBarStyle == .lightBar
+            QuietStatusLabel(
+                title: enabled ? "已开启" : "未开启",
+                dotColor: enabled ? DeckPalette.signalGreen : DeckPalette.textTertiary.opacity(0.5),
+                textColor: enabled ? DeckPalette.textSecondary : DeckPalette.textTertiary
+            )
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(DeckPalette.surfaceRecessed, in: Capsule())
+            .overlay(Capsule().strokeBorder(DeckPalette.border, lineWidth: 0.75))
+
         case .hardware:
             let status = store.surfaceSnapshot.keyboardLightStatus
             SettingsHardwareStatusBadge(
@@ -565,8 +583,12 @@ struct SettingsWindowView: View {
                 navigation: navigation,
                 loginManager: loginManager,
                 updater: updater,
-                appearanceRaw: $appearanceRaw,
-                openLighting: openLighting
+                appearanceRaw: $appearanceRaw
+            )
+        case .menuBarLight:
+            SettingsMenuBarLightPane(
+                store: store,
+                navigation: navigation
             )
         case .harnesses:
             SettingsHarnessesPane(

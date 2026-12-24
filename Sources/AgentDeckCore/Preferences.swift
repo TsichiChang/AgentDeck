@@ -30,9 +30,10 @@ public struct DeckProfile: Codable, Identifiable, Sendable {
     public var colors: [String: String]
     public var ambientEnabled: Bool = true
     public var lighting: AmbientLightingConfig?
+    public var menuBarLighting: AmbientLightingConfig?
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, commands, colors, ambientEnabled, lighting
+        case id, name, commands, colors, ambientEnabled, lighting, menuBarLighting
     }
 
     private enum LegacyCodingKeys: String, CodingKey {
@@ -45,7 +46,8 @@ public struct DeckProfile: Codable, Identifiable, Sendable {
         commands: [DeckCommand],
         colors: [String: String],
         ambientEnabled: Bool = true,
-        lighting: AmbientLightingConfig?
+        lighting: AmbientLightingConfig?,
+        menuBarLighting: AmbientLightingConfig? = nil
     ) {
         self.id = id
         self.name = name
@@ -53,6 +55,7 @@ public struct DeckProfile: Codable, Identifiable, Sendable {
         self.colors = colors
         self.ambientEnabled = ambientEnabled
         self.lighting = lighting
+        self.menuBarLighting = menuBarLighting
     }
 
     public init(from decoder: Decoder) throws {
@@ -72,6 +75,7 @@ public struct DeckProfile: Codable, Identifiable, Sendable {
             }
         }
         lighting = try values.decodeIfPresent(AmbientLightingConfig.self, forKey: .lighting)
+        menuBarLighting = try values.decodeIfPresent(AmbientLightingConfig.self, forKey: .menuBarLighting)
     }
 
     public func matches(_ preferences: DeckPreferences) -> Bool {
@@ -81,7 +85,11 @@ public struct DeckProfile: Codable, Identifiable, Sendable {
         for (lhs, rhs) in zip(commands, preferences.commands) {
             if lhs.title != rhs.title || lhs.prompt != rhs.prompt { return false }
         }
-        return (lighting ?? .standard).normalized() == preferences.lighting.normalized()
+        guard (lighting ?? .standard).normalized() == preferences.lighting.normalized() else { return false }
+        if let savedMenuBar = menuBarLighting {
+            return savedMenuBar.normalized() == preferences.menuBarLighting.normalized()
+        }
+        return true
     }
 }
 
@@ -132,6 +140,7 @@ public struct DeckPreferences: Codable, Sendable {
     public var autoCheckUpdates: Bool = true
     public var colors: [String: String] = [:]
     public var lighting: AmbientLightingConfig = .standard
+    public var menuBarLighting: AmbientLightingConfig = .standard
     public var profiles: [DeckProfile] = []
     public static func initial(project: String?) -> Self { .init(projects: project.map { [DeckProject(path: $0)] } ?? []) }
 
@@ -200,6 +209,7 @@ extension DeckPreferences {
         case autoCheckUpdates
         case colors
         case lighting
+        case menuBarLighting
         case profiles
     }
 
@@ -233,7 +243,9 @@ extension DeckPreferences {
         openWindowOnLaunch = try values.decodeIfPresent(Bool.self, forKey: .openWindowOnLaunch) ?? true
         autoCheckUpdates = try values.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
         colors = try values.decodeIfPresent([String: String].self, forKey: .colors) ?? [:]
-        lighting = try values.decodeIfPresent(AmbientLightingConfig.self, forKey: .lighting) ?? .standard
+        let decodedLighting = try values.decodeIfPresent(AmbientLightingConfig.self, forKey: .lighting) ?? .standard
+        lighting = decodedLighting
+        menuBarLighting = try values.decodeIfPresent(AmbientLightingConfig.self, forKey: .menuBarLighting) ?? decodedLighting
         profiles = try values.decodeIfPresent([DeckProfile].self, forKey: .profiles) ?? []
     }
 
@@ -255,6 +267,7 @@ extension DeckPreferences {
         try container.encode(autoCheckUpdates, forKey: .autoCheckUpdates)
         try container.encode(colors, forKey: .colors)
         try container.encode(lighting, forKey: .lighting)
+        try container.encode(menuBarLighting, forKey: .menuBarLighting)
         try container.encode(profiles, forKey: .profiles)
     }
 }
@@ -273,6 +286,7 @@ public enum PreferenceEdit {
     case ambientEnabled(Bool), color(DeckState, String), resetColors
     case keyMatrixEnabled(Bool), keyMatrixBackgroundColor(String)
     case updateLighting(AmbientLightingConfig), applyLightingPreset(AmbientLightingConfig), resetLighting
+    case updateMenuBarLighting(AmbientLightingConfig), applyMenuBarLightingPreset(AmbientLightingConfig), resetMenuBarLighting
     case saveProfile(String), updateProfile(UUID), applyProfile(UUID), removeProfile(UUID)
 }
 
@@ -408,20 +422,33 @@ public struct PreferenceStore {
             next.ambientEnabled = true
             next.lighting = next.lighting.applyingPreset(config.normalized())
         case .resetLighting: next.lighting = .standard
+        case .updateMenuBarLighting(let config): next.menuBarLighting = config.normalized()
+        case .applyMenuBarLightingPreset(let config):
+            next.menuBarLighting = next.menuBarLighting.applyingMenuBarPreset(config.normalized())
+        case .resetMenuBarLighting: next.menuBarLighting = .standard
         case .saveProfile(let raw):
             let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty else { throw Rejection(message: "请输入配置方案名称。") }
-            next.profiles.append(DeckProfile(name: name, commands: Self.freshCommands(next.commands), colors: next.colors, ambientEnabled: next.ambientEnabled, lighting: next.lighting.normalized()))
+            next.profiles.append(DeckProfile(
+                name: name,
+                commands: Self.freshCommands(next.commands),
+                colors: next.colors,
+                ambientEnabled: next.ambientEnabled,
+                lighting: next.lighting.normalized(),
+                menuBarLighting: next.menuBarLighting.normalized()
+            ))
         case .updateProfile(let id):
             guard let i = next.profiles.firstIndex(where: { $0.id == id }) else { throw Rejection(message: "该配置方案不存在。") }
             next.profiles[i].commands = Self.freshCommands(next.commands)
             next.profiles[i].colors = next.colors
             next.profiles[i].ambientEnabled = next.ambientEnabled
             next.profiles[i].lighting = next.lighting.normalized()
+            next.profiles[i].menuBarLighting = next.menuBarLighting.normalized()
         case .applyProfile(let id):
             guard let profile = next.profiles.first(where: { $0.id == id }) else { throw Rejection(message: "该配置方案不存在。") }
             next.commands = Self.freshCommands(profile.commands); next.colors = profile.colors; next.ambientEnabled = profile.ambientEnabled
             if let savedLighting = profile.lighting { next.lighting = savedLighting.normalized() }
+            if let savedMenuBar = profile.menuBarLighting { next.menuBarLighting = savedMenuBar.normalized() }
         case .removeProfile(let id): next.profiles.removeAll { $0.id == id }
         }
         next = Self.normalize(next)
@@ -483,6 +510,7 @@ public struct PreferenceStore {
         next.commands = normalizedCommands(value.commands)
         next.colors = normalizedColors(value.colors)
         next.lighting = value.lighting.normalized()
+        next.menuBarLighting = value.menuBarLighting.normalized()
         let validCommandIDs = Set(next.commands.map(\.id))
         next.hotkeyBindings.t3Commands = next.hotkeyBindings.t3Commands.filter { validCommandIDs.contains($0.key) }
         next.hotkeyBindings.t3Sidebar = next.hotkeyBindings.t3Sidebar.filter { (1...9).contains($0.key) }

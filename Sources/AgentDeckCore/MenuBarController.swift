@@ -66,8 +66,8 @@ public struct MenuBarStatusSignature: Equatable, Sendable {
             hasSyncError: snapshot.hasMonitorError,
             style: snapshot.menuBarStyle,
             ambientActive: snapshot.ambientHardwareActive,
-            lighting: snapshot.ambientEnabled ? snapshot.lighting : nil,
-            priorityOrder: snapshot.lighting.priorityOrder
+            lighting: snapshot.menuBarLighting,
+            priorityOrder: snapshot.menuBarLighting.priorityOrder
         )
     }
 }

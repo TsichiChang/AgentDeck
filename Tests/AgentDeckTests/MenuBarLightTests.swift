@@ -16,8 +16,60 @@ final class MenuBarLightTests: XCTestCase {
         )
         XCTAssertEqual(StatusBarIconSurface.badgeTitle(for: status), " 2")
         for query in ["菜单栏灯带", "灯箱", "屏幕顶部", "menu bar light"] {
-            XCTAssertTrue(SettingsSearchIndex.search(query).contains { $0.id == "menubar-style" }, query)
+            XCTAssertTrue(SettingsSearchIndex.search(query).contains { $0.id == "menubar-light" && $0.pane == .menuBarLight }, query)
         }
+        XCTAssertTrue(SettingsSearchIndex.search("MADE90").contains { $0.id == "made90-ambient" && $0.pane == .hardware })
+        XCTAssertNotEqual(SettingsPane.menuBarLight, SettingsPane.hardware)
+    }
+
+    func testMenuBarLightingIsIndependentFromMade90LightingAndMigratesLegacyPreferences() throws {
+        // Legacy JSON without `menuBarLighting` migrates seamlessly from `lighting`.
+        var legacy = DeckPreferences.initial(project: nil)
+        legacy.lighting.brightness = 0.65
+        var workingRule = legacy.lighting.rule(for: .working)
+        workingRule.color = "11AAFF"
+        legacy.lighting.setRule(workingRule, for: .working)
+        let encoded = try JSONEncoder().encode(legacy)
+        var rawObj = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        rawObj.removeValue(forKey: "menuBarLighting")
+        let legacyData = try JSONSerialization.data(withJSONObject: rawObj)
+        let decoded = try JSONDecoder().decode(DeckPreferences.self, from: legacyData)
+        XCTAssertEqual(decoded.menuBarLighting.brightness, 0.65, accuracy: 0.001)
+        XCTAssertEqual(decoded.menuBarLighting.rule(for: .working).color, "11AAFF")
+
+        // Editing menuBarLighting leaves MADE90 lighting untouched, and vice versa.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("agentdeck-menubar-light-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let prefStore = PreferenceStore(url: dir.appendingPathComponent("preferences.json"))
+        var prefs = DeckPreferences.initial(project: nil)
+        prefs = try prefStore.apply(.applyMenuBarLightingPreset(.menuBarSoft), to: prefs)
+        XCTAssertEqual(prefs.menuBarLighting.brightness, 0.72, accuracy: 0.001)
+        XCTAssertEqual(prefs.lighting.brightness, 1.0, accuracy: 0.001)
+
+        var made90Only = prefs.lighting
+        made90Only.brightness = 0.40
+        var errRule = made90Only.rule(for: .error)
+        errRule.color = "AA00FF"
+        made90Only.setRule(errRule, for: .error)
+        prefs = try prefStore.apply(.updateLighting(made90Only), to: prefs)
+        XCTAssertEqual(prefs.lighting.rule(for: .error).color, "AA00FF")
+        XCTAssertEqual(prefs.menuBarLighting.rule(for: .error).color, "FF1E28")
+        XCTAssertEqual(prefs.menuBarLighting.brightness, 0.72, accuracy: 0.001)
+
+        // Snapshot routes menuBarLighting to MenuBarLight even when MADE90 ambientEnabled is false.
+        let snap = DeckSurfaceSnapshot(
+            sessions: [],
+            attentionQueue: [],
+            unseenErrorCount: 1,
+            menuBarStyle: .lightBar,
+            ambientEnabled: false,
+            lighting: prefs.lighting,
+            menuBarLighting: prefs.menuBarLighting
+        )
+        let sig = MenuBarStatusSignature(snapshot: snap)
+        XCTAssertEqual(sig.lightBar?.rule.color, "FF1E28")
+        XCTAssertEqual(sig.lightBar?.brightness ?? 0, 0.72, accuracy: 0.001)
     }
 
     func testLightAndMenuCountFollowConfiguredLightingPriorityOrder() {
@@ -70,14 +122,16 @@ final class MenuBarLightTests: XCTestCase {
                     enabled: Bool = true, config: AmbientLightingConfig = .standard) -> MenuBarStatusSignature {
             MenuBarStatusSignature(snapshot: DeckSurfaceSnapshot(
                 sessions: [.init(sessionId: "old", state: .stale)], attentionQueue: [],
-                workingCount: running, menuBarStyle: style, ambientEnabled: enabled, lighting: config
+                workingCount: running, menuBarStyle: style, ambientEnabled: enabled,
+                lighting: .standard, menuBarLighting: config
             ))
         }
         for style in [MenuBarDisplayStyle.smartCount, .statusDot, .iconOnly] {
             XCTAssertNil(status(style: style).lightBar)
         }
         XCTAssertNil(status(running: 0).lightBar)
-        XCTAssertNil(status(enabled: false).lightBar)
+        // Disabling MADE90 ambientEnabled does NOT turn off the independent Mac menu bar light bar.
+        XCTAssertNotNil(status(enabled: false).lightBar)
         var config = AmbientLightingConfig.standard
         config.rules[AmbientStateKey.working.rawValue]?.enabled = false
         XCTAssertNil(status(config: config).lightBar)

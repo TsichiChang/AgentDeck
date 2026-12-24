@@ -284,6 +284,43 @@ public struct AmbientLightingConfig: Codable, Equatable, Sendable {
         return config
     }()
 
+    public static let menuBarSoft: AmbientLightingConfig = {
+        var config = AmbientLightingConfig.standard
+        config.brightness = 0.72
+        config.transitionSeconds = 1.15
+        config.transitionCurve = .smootherstep
+        for key in [AmbientStateKey.waitingInput, .working, .finished] {
+            var r = config.rule(for: key)
+            r.style = .breath
+            config.setRule(r, for: key)
+        }
+        return config
+    }()
+
+    public static let menuBarActiveStates: [AmbientStateKey] = [.error, .waitingInput, .finished, .working]
+
+    public func applyingMenuBarPreset(_ preset: Self) -> Self {
+        var result = self
+        result.brightness = preset.brightness
+        result.transitionSeconds = preset.transitionSeconds
+        result.urgentTransitionSeconds = preset.urgentTransitionSeconds
+        result.transitionCurve = preset.transitionCurve
+        for key in Self.menuBarActiveStates {
+            result.setRule(preset.rule(for: key), for: key)
+        }
+        return result.normalized()
+    }
+
+    public func matchesMenuBarPreset(_ preset: Self) -> Bool {
+        let lhs = normalized()
+        let rhs = preset.normalized()
+        guard abs(lhs.brightness - rhs.brightness) < 0.001,
+              abs(lhs.transitionSeconds - rhs.transitionSeconds) < 0.001,
+              abs(lhs.urgentTransitionSeconds - rhs.urgentTransitionSeconds) < 0.001,
+              lhs.transitionCurve == rhs.transitionCurve else { return false }
+        return Self.menuBarActiveStates.allSatisfy { lhs.rule(for: $0) == rhs.rule(for: $0) }
+    }
+
     public init(
         brightness: Double = 1.0,
         priorityOrder: [AmbientStateKey] = AmbientLightingConfig.defaultPriorityOrder,
