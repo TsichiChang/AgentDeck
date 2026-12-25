@@ -346,6 +346,27 @@ public struct MonitorSessionAggregate: Codable, Equatable, Hashable, Sendable {
         } ?? instances.first
     }
 
+    var effectiveStateSince: String {
+        let state = aggregatedState
+        let matchingStateInstances = instances.filter { $0.primaryState == state }
+        return matchingStateInstances.lazy.map(\.stateSince).min { lhs, rhs in
+            let order = DeckSession.compareTimestampsDescending(lhs, rhs)
+            return order == .orderedSame ? lhs < rhs : order == .orderedAscending
+        } ?? rootInstance?.stateSince ?? updatedAt
+    }
+
+    var effectiveReason: String {
+        let state = aggregatedState
+        let root = rootInstance
+        if let root, root.primaryState == state {
+            return rootReason ?? root.reason
+        }
+        if let representative = instances.first(where: { $0.primaryState == state }) ?? root {
+            return representative.reason
+        }
+        return rootReason ?? "unknown"
+    }
+
     public var preferredWorkspacePath: String? {
         let root = rootInstance
         let raw = root?.metadata.workspaceRoot?.nonEmptyTrimmed

@@ -193,19 +193,58 @@ public struct SysctlProcessInspector: ProcessInspecting {
 }
 
 /// Strictly read-only (`SQLITE_OPEN_READONLY`) WAL-cached reader for `~/.codex/state_5.sqlite`
-/// `threads.originator` to disambiguate Codex Desktop (`Codex Desktop` / `codex_work_desktop`),
-/// T3 Code (`T3 Code`), and terminal `codex-tui`.
+/// `threads.originator` (to disambiguate Codex Desktop, T3 Code, and terminal `codex-tui`) and
+/// Codex Desktop's local read-state stores (`~/.codex/sqlite/codex.db` `automation_runs.read_at` /
+/// `inbox_items.read_at` and `~/.codex/.codex-global-state.sqlite` `electron-thread-read-state-v1`).
 ///
 /// Concrete and local-substitutable: pass a temporary `databaseURL` / `databasePath` / `codexHome`
 /// in tests for real SQLite correlation, or `.disabled` (`databaseURL: nil`) for zero disk I/O.
 public final class CodexSQLiteOriginatorReader: @unchecked Sendable {
+    struct DesktopDatabaseReadState: Equatable, Sendable {
+        var readAtByThreadID: [String: Date] = [:]
+        var unreadAutomationThreadIDs: Set<String> = []
+
+        static let empty = Self()
+    }
+
+    struct GlobalReadState: Equatable, Sendable {
+        var hasValidReadState: Bool = false
+        var localUnreadThreadIDs: Set<String> = []
+
+        static let unavailable = Self()
+    }
+
+    struct ReadStateGeneration: Equatable, Sendable {
+        var desktopDB: UInt64 = 0
+        var globalStateDB: UInt64 = 0
+    }
+
+    private struct RawElectronThreadReadState: Decodable {
+        let version: Int?
+        let unreadByIdentity: [String: [String: [String]]]?
+    }
+
     public let databaseURL: URL?
     private let cache = ReadOnlySQLiteSnapshotCache<[String: String]>(initialValue: [:])
+    private let desktopReadCache = ReadOnlySQLiteSnapshotCache<DesktopDatabaseReadState>(initialValue: .empty)
+    private let globalReadStateCache = ReadOnlySQLiteSnapshotCache<GlobalReadState>(initialValue: .unavailable)
     private let statsLock = NSLock()
     private var _databaseOpenCount = 0
 
     public var databasePath: String? {
         databaseURL?.path
+    }
+
+    var codexHomeURL: URL? {
+        databaseURL?.deletingLastPathComponent()
+    }
+
+    var codexDesktopDatabasePath: String? {
+        codexHomeURL?.appendingPathComponent("sqlite/codex.db").path
+    }
+
+    var codexGlobalStateDatabasePath: String? {
+        codexHomeURL?.appendingPathComponent(".codex-global-state.sqlite").path
     }
 
     var databaseOpenCount: Int {
@@ -244,6 +283,151 @@ public final class CodexSQLiteOriginatorReader: @unchecked Sendable {
             self.readOriginators(databasePath: dbPath)
         }
         return table[key]
+    }
+
+    func hasReadStateChanges(since generation: ReadStateGeneration) -> Bool {
+        guard let desktopPath = codexDesktopDatabasePath,
+              let globalPath = codexGlobalStateDatabasePath else {
+            return false
+        }
+        let desktopChanged = desktopReadCache.generation != generation.desktopDB
+            || desktopReadCache.needsRefresh(watchedPaths: [desktopPath, desktopPath + "-wal"])
+        if desktopChanged {
+            return true
+        }
+        return globalReadStateCache.generation != generation.globalStateDB
+            || globalReadStateCache.needsRefresh(watchedPaths: [globalPath, globalPath + "-wal"])
+    }
+
+    func readDesktopReadStateWithGeneration() -> (
+        desktop: DesktopDatabaseReadState,
+        global: GlobalReadState,
+        generation: ReadStateGeneration
+    ) {
+        guard let desktopPath = codexDesktopDatabasePath,
+              let globalPath = codexGlobalStateDatabasePath else {
+            return (.empty, .unavailable, ReadStateGeneration())
+        }
+        let desktopLoaded = desktopReadCache.valueWithGeneration(
+            watchedPaths: [desktopPath, desktopPath + "-wal"]
+        ) {
+            self.readCodexDesktopDatabase(at: desktopPath)
+        }
+        let globalLoaded = globalReadStateCache.valueWithGeneration(
+            watchedPaths: [globalPath, globalPath + "-wal"]
+        ) {
+            self.readCodexGlobalState(at: globalPath)
+        }
+        return (
+            desktop: desktopLoaded.value,
+            global: globalLoaded.value,
+            generation: ReadStateGeneration(
+                desktopDB: desktopLoaded.generation,
+                globalStateDB: globalLoaded.generation
+            )
+        )
+    }
+
+    private static func epochTimestampToDate(_ raw: Double) -> Date? {
+        guard raw.isFinite, raw > 0 else { return nil }
+        // Codex Desktop stores `read_at` in epoch milliseconds (13 digits); tolerate epoch seconds too.
+        let seconds = raw >= 10_000_000_000 ? raw / 1000.0 : raw
+        return Date(timeIntervalSince1970: seconds)
+    }
+
+    private func readCodexDesktopDatabase(at databasePath: String) -> DesktopDatabaseReadState {
+        ReadOnlySQLiteSnapshotCache<DesktopDatabaseReadState>.withReadOnlyDatabase(
+            at: databasePath,
+            busyTimeoutMs: 150
+        ) { db in
+            var result = DesktopDatabaseReadState()
+
+            let automationSQL = "SELECT thread_id, status, read_at FROM automation_runs WHERE thread_id IS NOT NULL;"
+            var automationStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, automationSQL, -1, &automationStmt, nil) == SQLITE_OK,
+               let automationStmt {
+                defer { sqlite3_finalize(automationStmt) }
+                while sqlite3_step(automationStmt) == SQLITE_ROW {
+                    guard let idPtr = sqlite3_column_text(automationStmt, 0) else { continue }
+                    guard let threadId = String(cString: idPtr).nonEmptyTrimmed else { continue }
+                    let status = sqlite3_column_text(automationStmt, 1)
+                        .map { String(cString: $0).trimmingCharacters(in: .whitespacesAndNewlines).uppercased() }
+                        ?? ""
+                    let readType = sqlite3_column_type(automationStmt, 2)
+                    if readType == SQLITE_INTEGER || readType == SQLITE_FLOAT {
+                        if status != "IN_PROGRESS",
+                           let readAt = Self.epochTimestampToDate(sqlite3_column_double(automationStmt, 2)) {
+                            if let existing = result.readAtByThreadID[threadId] {
+                                result.readAtByThreadID[threadId] = max(existing, readAt)
+                            } else {
+                                result.readAtByThreadID[threadId] = readAt
+                            }
+                        }
+                    } else if status == "PENDING_REVIEW" || status == "ACCEPTED" {
+                        result.unreadAutomationThreadIDs.insert(threadId)
+                    }
+                }
+            }
+
+            let inboxSQL = "SELECT thread_id, MAX(read_at) FROM inbox_items WHERE thread_id IS NOT NULL AND read_at IS NOT NULL GROUP BY thread_id;"
+            var inboxStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, inboxSQL, -1, &inboxStmt, nil) == SQLITE_OK,
+               let inboxStmt {
+                defer { sqlite3_finalize(inboxStmt) }
+                while sqlite3_step(inboxStmt) == SQLITE_ROW {
+                    guard let idPtr = sqlite3_column_text(inboxStmt, 0),
+                          let threadId = String(cString: idPtr).nonEmptyTrimmed else { continue }
+                    let readType = sqlite3_column_type(inboxStmt, 1)
+                    guard readType == SQLITE_INTEGER || readType == SQLITE_FLOAT,
+                          let readAt = Self.epochTimestampToDate(sqlite3_column_double(inboxStmt, 1)) else {
+                        continue
+                    }
+                    if let existing = result.readAtByThreadID[threadId] {
+                        result.readAtByThreadID[threadId] = max(existing, readAt)
+                    } else {
+                        result.readAtByThreadID[threadId] = readAt
+                    }
+                }
+            }
+
+            return result
+        } ?? .empty
+    }
+
+    private func readCodexGlobalState(at databasePath: String) -> GlobalReadState {
+        ReadOnlySQLiteSnapshotCache<GlobalReadState>.withReadOnlyDatabase(
+            at: databasePath,
+            busyTimeoutMs: 150
+        ) { db in
+            let sql = "SELECT value FROM settings WHERE scope = 'global' AND key = 'electron-thread-read-state-v1' LIMIT 1;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+                return .unavailable
+            }
+            defer { sqlite3_finalize(stmt) }
+            guard sqlite3_step(stmt) == SQLITE_ROW,
+                  let valPtr = sqlite3_column_text(stmt, 0) else {
+                return .unavailable
+            }
+            let rawJSON = String(cString: valPtr)
+            guard let data = rawJSON.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode(RawElectronThreadReadState.self, from: data),
+                  decoded.version == 1,
+                  let unreadByIdentity = decoded.unreadByIdentity else {
+                return .unavailable
+            }
+            var localUnread = Set<String>()
+            for byHost in unreadByIdentity.values {
+                for (hostKey, threadIDs) in byHost where hostKey == "local" || hostKey.hasPrefix("local:") {
+                    for rawID in threadIDs {
+                        if let trimmed = rawID.nonEmptyTrimmed {
+                            localUnread.insert(trimmed)
+                        }
+                    }
+                }
+            }
+            return GlobalReadState(hasValidReadState: true, localUnreadThreadIDs: localUnread)
+        } ?? .unavailable
     }
 
     private func readOriginators(databasePath: String) -> [String: String] {
@@ -597,6 +781,11 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
         let startedAt: String
     }
 
+    private struct ObservedCodexUnreadKey: Hashable {
+        let sessionID: String
+        let stateSince: String
+    }
+
     struct ResolvedProcessChain {
         var routingEnv: [String: String]
         var ancestorBundleIDs: [String]
@@ -605,30 +794,59 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
 
     private static let maxAncestryDepth = DarwinProcessAncestry.defaultMaxDepth
     private static let maxCachedProcesses = 512
+    public static let defaultCodexReadStateGraceInterval: TimeInterval = 3.0
 
     private let t3Host: T3HostAdapter
     private let codexOriginatorReader: CodexSQLiteOriginatorReader
     private let processInspector: any ProcessInspecting
     private let workspaceHostProbe: any WorkspaceHostProbing
+    private let nowProvider: @Sendable () -> Date
+    private let codexReadStateGraceInterval: TimeInterval
     private let lock = NSLock()
     private var processCache: [ProcessCacheKey: ResolvedProcessChain] = [:]
     private var lastConsumedT3Generation: UInt64 = 0
+    private var hasActiveCodexDesktopSessions = false
+    private var lastConsumedCodexReadStateGeneration = CodexSQLiteOriginatorReader.ReadStateGeneration()
+    private var observedCodexUnreadKeys: Set<ObservedCodexUnreadKey> = []
+    private var earliestPendingCodexGraceDeadline: Date?
 
     public init(
         t3Host: T3HostAdapter = .noop(),
         codexOriginatorReader: CodexSQLiteOriginatorReader = .disabled,
         processInspector: any ProcessInspecting = NoopProcessInspector(),
-        workspaceHostProbe: any WorkspaceHostProbing = NoopWorkspaceHostProbe()
+        workspaceHostProbe: any WorkspaceHostProbing = NoopWorkspaceHostProbe(),
+        nowProvider: @escaping @Sendable () -> Date = Date.init,
+        codexReadStateGraceInterval: TimeInterval = HostResolver.defaultCodexReadStateGraceInterval
     ) {
         self.t3Host = t3Host
         self.codexOriginatorReader = codexOriginatorReader
         self.processInspector = processInspector
         self.workspaceHostProbe = workspaceHostProbe
+        self.nowProvider = nowProvider
+        self.codexReadStateGraceInterval = max(0, codexReadStateGraceInterval)
     }
 
     public var hasVisitChanges: Bool {
-        let seenGeneration = lock.withLock { lastConsumedT3Generation }
-        return t3Host.hasChanges(since: seenGeneration)
+        let (seenT3Generation, watchCodexDesktop, seenCodexGeneration, pendingGraceDeadline) = lock.withLock {
+            (
+                lastConsumedT3Generation,
+                hasActiveCodexDesktopSessions,
+                lastConsumedCodexReadStateGeneration,
+                earliestPendingCodexGraceDeadline
+            )
+        }
+        if t3Host.hasChanges(since: seenT3Generation) {
+            return true
+        }
+        if watchCodexDesktop {
+            if codexOriginatorReader.hasReadStateChanges(since: seenCodexGeneration) {
+                return true
+            }
+            if let pendingGraceDeadline, nowProvider() >= pendingGraceDeadline {
+                return true
+            }
+        }
+        return false
     }
 
     public func setWorkspaceProbeUpdatedHandler(_ handler: (@Sendable () -> Void)?) {
@@ -663,11 +881,23 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
         } else {
             t3Catalog = .empty
         }
+        let previousObservedCodexUnread = lock.withLock { observedCodexUnreadKeys }
+        let now = nowProvider()
+
         var hostsBySessionID: [String: DeckHost] = [:]
         var persistentIDs: Set<String> = []
         var externalLinks: [String: String] = [:]
         var visits: [String: Date] = [:]
         var activeCacheKeys = Set<ProcessCacheKey>()
+
+        var sawCodexDesktop = false
+        var loadedCodexReadState: (
+            desktop: CodexSQLiteOriginatorReader.DesktopDatabaseReadState,
+            global: CodexSQLiteOriginatorReader.GlobalReadState,
+            generation: CodexSQLiteOriginatorReader.ReadStateGeneration
+        )?
+        var nextObservedCodexUnread = Set<ObservedCodexUnreadKey>()
+        var nextGraceDeadline: Date?
 
         for aggregate in snapshot.sessions where !aggregate.archived {
             guard aggregate.harness.usesProcessHost else {
@@ -737,6 +967,62 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
             if let link = resolvedHost.deepLink {
                 externalLinks[aggregate.sessionId] = link
             }
+
+            if case .codexDesktop(let desktopNativeID, _) = resolvedHost,
+               aggregate.isAlive,
+               let threadID = desktopNativeID.nonEmptyTrimmed {
+                sawCodexDesktop = true
+                let readState = loadedCodexReadState ?? {
+                    let loaded = reader.readDesktopReadStateWithGeneration()
+                    loadedCodexReadState = loaded
+                    return loaded
+                }()
+
+                let stateSince = aggregate.effectiveStateSince
+                let completed = DeckSession.parseISO8601(stateSince)
+
+                // A. Explicit positive read timestamp from Codex Desktop (`codex.db` `automation_runs.read_at` / `inbox_items.read_at`).
+                if let explicitReadAt = readState.desktop.readAtByThreadID[threadID] {
+                    visits[aggregate.sessionId] = explicitReadAt
+                    if let completed, explicitReadAt >= completed {
+                        continue
+                    }
+                }
+
+                // B. Explicitly unread automation run (`read_at IS NULL`, `PENDING_REVIEW`/`ACCEPTED`) stays unread.
+                if readState.desktop.unreadAutomationThreadIDs.contains(threadID) {
+                    continue
+                }
+
+                // C. Regular Codex Desktop thread read state (`electron-thread-read-state-v1` in `.codex-global-state.sqlite`).
+                if aggregate.aggregatedState == .finished,
+                   !DeckSession.isTerminalExitReason(aggregate.effectiveReason),
+                   let completed,
+                   readState.global.hasValidReadState {
+                    let unreadKey = ObservedCodexUnreadKey(sessionID: aggregate.sessionId, stateSince: stateSince)
+                    if readState.global.localUnreadThreadIDs.contains(threadID) {
+                        nextObservedCodexUnread.insert(unreadKey)
+                    } else if previousObservedCodexUnread.contains(unreadKey) {
+                        visits[aggregate.sessionId] = max(now, completed)
+                    } else {
+                        let deadline = completed.addingTimeInterval(codexReadStateGraceInterval)
+                        if now >= deadline {
+                            visits[aggregate.sessionId] = max(now, completed)
+                        } else {
+                            nextGraceDeadline = nextGraceDeadline.map { min($0, deadline) } ?? deadline
+                        }
+                    }
+                }
+            }
+        }
+
+        lock.withLock {
+            hasActiveCodexDesktopSessions = sawCodexDesktop
+            if let loadedCodexReadState {
+                lastConsumedCodexReadStateGeneration = loadedCodexReadState.generation
+            }
+            observedCodexUnreadKeys = nextObservedCodexUnread
+            earliestPendingCodexGraceDeadline = nextGraceDeadline
         }
 
         pruneCacheIfNeeded(keeping: activeCacheKeys)

@@ -555,4 +555,334 @@ final class SessionReadStateTests: XCTestCase {
         XCTAssertEqual(store.sessions.first?.host.t3ThreadId, "t3-late-codex")
         XCTAssertTrue(store.sessions.first?.hasPersistentHostEntry == true)
     }
+
+    // MARK: - Codex Desktop Read-State Synchronization
+
+    private func createCodexDesktopFixture(
+        in codexHome: URL,
+        originators: [(id: String, originator: String)] = [],
+        automationRuns: [(threadId: String, status: String, readAtMs: Int64?)] = [],
+        inboxItems: [(id: String, threadId: String, readAtMs: Int64?)] = [],
+        globalReadStateJSON: String? = nil
+    ) throws -> (stateDBPath: String, desktopDBPath: String, globalStateDBPath: String) {
+        let fm = FileManager.default
+        let sqliteDir = codexHome.appendingPathComponent("sqlite", isDirectory: true)
+        try fm.createDirectory(at: sqliteDir, withIntermediateDirectories: true)
+
+        let stateDBPath = codexHome.appendingPathComponent("state_5.sqlite").path
+        var stateDB: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(stateDBPath, &stateDB), SQLITE_OK)
+        defer { sqlite3_close(stateDB) }
+        XCTAssertEqual(sqlite3_exec(stateDB, """
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE threads (id TEXT PRIMARY KEY, originator TEXT);
+            """, nil, nil, nil), SQLITE_OK)
+        for entry in originators {
+            XCTAssertEqual(
+                sqlite3_exec(
+                    stateDB,
+                    "INSERT INTO threads (id, originator) VALUES ('\(entry.id)', '\(entry.originator)');",
+                    nil, nil, nil
+                ),
+                SQLITE_OK
+            )
+        }
+
+        let desktopDBPath = sqliteDir.appendingPathComponent("codex.db").path
+        if !automationRuns.isEmpty || !inboxItems.isEmpty {
+            var desktopDB: OpaquePointer?
+            XCTAssertEqual(sqlite3_open(desktopDBPath, &desktopDB), SQLITE_OK)
+            defer { sqlite3_close(desktopDB) }
+            XCTAssertEqual(sqlite3_exec(desktopDB, """
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE automation_runs (
+                    thread_id TEXT PRIMARY KEY,
+                    automation_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    read_at INTEGER,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE inbox_items (
+                    id TEXT PRIMARY KEY,
+                    thread_id TEXT,
+                    read_at INTEGER
+                );
+                """, nil, nil, nil), SQLITE_OK)
+            for run in automationRuns {
+                let readLiteral = run.readAtMs.map(String.init) ?? "NULL"
+                XCTAssertEqual(
+                    sqlite3_exec(
+                        desktopDB,
+                        "INSERT INTO automation_runs (thread_id, automation_id, status, read_at, updated_at) VALUES ('\(run.threadId)', 'auto-1', '\(run.status)', \(readLiteral), 1798168403879);",
+                        nil, nil, nil
+                    ),
+                    SQLITE_OK
+                )
+            }
+            for item in inboxItems {
+                let readLiteral = item.readAtMs.map(String.init) ?? "NULL"
+                XCTAssertEqual(
+                    sqlite3_exec(
+                        desktopDB,
+                        "INSERT INTO inbox_items (id, thread_id, read_at) VALUES ('\(item.id)', '\(item.threadId)', \(readLiteral));",
+                        nil, nil, nil
+                    ),
+                    SQLITE_OK
+                )
+            }
+        }
+
+        let globalStateDBPath = codexHome.appendingPathComponent(".codex-global-state.sqlite").path
+        if let globalReadStateJSON {
+            var globalDB: OpaquePointer?
+            XCTAssertEqual(sqlite3_open(globalStateDBPath, &globalDB), SQLITE_OK)
+            defer { sqlite3_close(globalDB) }
+            XCTAssertEqual(sqlite3_exec(globalDB, """
+                CREATE TABLE settings (
+                    scope TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    PRIMARY KEY (scope, key)
+                ) WITHOUT ROWID;
+                """, nil, nil, nil), SQLITE_OK)
+            var stmt: OpaquePointer?
+            XCTAssertEqual(
+                sqlite3_prepare_v2(
+                    globalDB,
+                    "INSERT INTO settings (scope, key, value) VALUES ('global', 'electron-thread-read-state-v1', ?);",
+                    -1, &stmt, nil
+                ),
+                SQLITE_OK
+            )
+            defer { sqlite3_finalize(stmt) }
+            XCTAssertEqual(
+                sqlite3_bind_text(stmt, 1, globalReadStateJSON, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)),
+                SQLITE_OK
+            )
+            XCTAssertEqual(sqlite3_step(stmt), SQLITE_DONE)
+        }
+
+        return (stateDBPath, desktopDBPath, globalStateDBPath)
+    }
+
+    func testCodexDesktopAutomationReadAtAndInboxReadAtSyncAndWatchWALChanges() async throws {
+        let root = try fixture()
+        let codexHome = root.appendingPathComponent("codex-home", isDirectory: true)
+        let completedDate = try XCTUnwrap(DeckSession.parseISO8601("2026-12-25T03:13:23.000Z"))
+        let readAfterMs = Int64((completedDate.timeIntervalSince1970 + 3.0) * 1000)
+
+        // Include `auto-read` in stale `electron-thread-read-state-v1` to verify `automation_runs.read_at` takes precedence.
+        let globalJSON = """
+        {"version":1,"unreadByIdentity":{"acct-1":{"local:host-a":["auto-read"]}}}
+        """
+        let paths = try createCodexDesktopFixture(
+            in: codexHome,
+            originators: [
+                ("auto-read", "Codex Desktop"),
+                ("auto-unread", "Codex Desktop"),
+                ("auto-accepted", "Codex Desktop"),
+                ("inbox-read", "Codex Desktop"),
+                ("tui-thread", "codex-tui")
+            ],
+            automationRuns: [
+                ("auto-read", "PENDING_REVIEW", readAfterMs),
+                ("auto-unread", "PENDING_REVIEW", nil),
+                ("auto-accepted", "ACCEPTED", readAfterMs)
+            ],
+            inboxItems: [
+                ("inbox-1", "inbox-read", readAfterMs)
+            ],
+            globalReadStateJSON: globalJSON
+        )
+
+        let reader = CodexSQLiteOriginatorReader(codexHome: codexHome)
+        let resolver = HostResolver(t3Host: .unavailable(), codexOriginatorReader: reader)
+        let store = DeckStore(
+            t3Host: .unavailable(),
+            persistence: PreferenceStore(url: root.appendingPathComponent("preferences.json")),
+            defaultProject: nil,
+            hostResolver: resolver
+        )
+        var transitions: [String] = []
+        store.didTransition = { transitions.append($0.id) }
+        store.startMonitoring()
+        defer { store.stopMonitoring() }
+
+        func finishedCodex(_ nativeId: String, stateSince: String = "2026-12-25T03:13:23.000Z") -> MonitorSessionAggregate {
+            var agg = session("codex:\(nativeId)", .codex, state: .finished)
+            agg.updatedAt = stateSince
+            agg.instances[0].stateSince = stateSince
+            return agg
+        }
+
+        let initial = MonitorSnapshot(
+            capturedAt: "2026-12-25T03:13:30.000Z",
+            sessions: [
+                finishedCodex("auto-read"),
+                finishedCodex("auto-unread"),
+                finishedCodex("auto-accepted"),
+                finishedCodex("inbox-read"),
+                finishedCodex("tui-thread")
+            ]
+        )
+        store.ingestSnapshot(initial)
+
+        // `auto-read`, `auto-accepted`, and `inbox-read` reconcile immediately via `codex.db`.
+        // `auto-unread` stays unread (`read_at IS NULL` even though absent from `electron-thread-read-state-v1`).
+        // `tui-thread` is not Codex Desktop and stays unread.
+        XCTAssertEqual(Set(store.attentionQueue.map(\.id)), ["codex:auto-unread", "codex:tui-thread"])
+        XCTAssertEqual(store.finishedCount, 2)
+        XCTAssertTrue(transitions.isEmpty)
+
+        // User reads `auto-unread` in Codex Desktop -> writes `read_at` into `codex.db-wal`.
+        // Without a new monitor snapshot, `hostVisitTask` detects the WAL update and clears it.
+        var desktopDB: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(paths.desktopDBPath, &desktopDB), SQLITE_OK)
+        defer { sqlite3_close(desktopDB) }
+        XCTAssertEqual(
+            sqlite3_exec(
+                desktopDB,
+                "UPDATE automation_runs SET read_at = \(readAfterMs + 5000) WHERE thread_id = 'auto-unread';",
+                nil, nil, nil
+            ),
+            SQLITE_OK
+        )
+        await Ticket3SeamsTests.waitUntil(timeout: .seconds(3)) { store.finishedCount == 1 }
+        XCTAssertEqual(store.attentionQueue.map(\.id), ["codex:tui-thread"])
+
+        // A follow-up turn on `auto-read` AFTER its original `read_at` must NOT be falsely acknowledged by the old `read_at`.
+        var followUp = initial
+        followUp.sessions[0] = finishedCodex("auto-read", stateSince: "2026-12-25T03:20:00.000Z")
+        store.ingestSnapshot(followUp)
+        XCTAssertTrue(store.attentionQueue.contains { $0.id == "codex:auto-read" })
+    }
+
+    func testCodexDesktopGlobalReadStateClearsUnreadAndProtectsCompletionRaceWindow() async throws {
+        let root = try fixture()
+        let codexHome = root.appendingPathComponent("codex-home", isDirectory: true)
+        let t0 = try XCTUnwrap(DeckSession.parseISO8601("2026-12-25T04:00:00.000Z"))
+
+        final class ClockBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: Date
+            init(_ initial: Date) { self.value = initial }
+            var now: Date { lock.withLock { value } }
+            func set(_ next: Date) { lock.withLock { value = next } }
+        }
+        let clock = ClockBox(t0.addingTimeInterval(0.2)) // 200ms after turn completion (inside 3s grace window)
+
+        let paths = try createCodexDesktopFixture(
+            in: codexHome,
+            originators: [
+                ("chat-unread", "Codex Desktop"),
+                ("chat-race", "Codex Desktop"),
+                ("chat-foreground", "Codex Desktop")
+            ],
+            globalReadStateJSON: """
+            {"version":1,"unreadByIdentity":{"acct-1":{"local:host-1":["chat-unread"],"durable:cloud-1":["chat-foreground"]}}}
+            """
+        )
+
+        func setGlobalReadState(_ json: String) {
+            var db: OpaquePointer?
+            XCTAssertEqual(sqlite3_open(paths.globalStateDBPath, &db), SQLITE_OK)
+            defer { sqlite3_close(db) }
+            var stmt: OpaquePointer?
+            XCTAssertEqual(
+                sqlite3_prepare_v2(
+                    db,
+                    "UPDATE settings SET value = ? WHERE scope = 'global' AND key = 'electron-thread-read-state-v1';",
+                    -1, &stmt, nil
+                ),
+                SQLITE_OK
+            )
+            defer { sqlite3_finalize(stmt) }
+            XCTAssertEqual(
+                sqlite3_bind_text(stmt, 1, json, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)),
+                SQLITE_OK
+            )
+            XCTAssertEqual(sqlite3_step(stmt), SQLITE_DONE)
+        }
+
+        let reader = CodexSQLiteOriginatorReader(codexHome: codexHome)
+        let resolver = HostResolver(
+            t3Host: .unavailable(),
+            codexOriginatorReader: reader,
+            nowProvider: { clock.now },
+            codexReadStateGraceInterval: 3.0
+        )
+        let store = DeckStore(
+            t3Host: .unavailable(),
+            persistence: PreferenceStore(url: root.appendingPathComponent("preferences.json")),
+            defaultProject: nil,
+            hostResolver: resolver
+        )
+        store.startMonitoring()
+        defer { store.stopMonitoring() }
+
+        func finished(_ nativeId: String) -> MonitorSessionAggregate {
+            var agg = session("codex:\(nativeId)", .codex, state: .finished)
+            agg.updatedAt = "2026-12-25T04:00:00.000Z"
+            agg.instances[0].stateSince = "2026-12-25T04:00:00.000Z"
+            return agg
+        }
+
+        let snapshot = MonitorSnapshot(
+            capturedAt: "2026-12-25T04:00:00.200Z",
+            sessions: [finished("chat-unread"), finished("chat-race"), finished("chat-foreground")]
+        )
+        store.ingestSnapshot(snapshot)
+
+        // Within the 3s grace window: `chat-unread` is explicitly unread; `chat-race` and `chat-foreground`
+        // are held back so we never prematurely clear a background completion before Codex Desktop flushes.
+        XCTAssertEqual(store.finishedCount, 3)
+
+        // 1. Codex Desktop flushes `chat-race` into `unreadByIdentity` and marks `chat-unread` read (user clicked it).
+        // Even while still inside the 3s grace window (t0 + 0.5s), `chat-unread` clears immediately because
+        // we observed the unread -> read transition, while `chat-race` stays unread!
+        clock.set(t0.addingTimeInterval(0.5))
+        setGlobalReadState("""
+        {"version":1,"unreadByIdentity":{"acct-1":{"local:host-1":["chat-race"],"durable:cloud-1":["chat-foreground"]}}}
+        """)
+        await Ticket3SeamsTests.waitUntil(timeout: .seconds(3)) {
+            !store.attentionQueue.contains { $0.id == "codex:chat-unread" }
+        }
+        XCTAssertEqual(Set(store.attentionQueue.map(\.id)), ["codex:chat-race", "codex:chat-foreground"])
+
+        // 2. Grace window elapses (t0 + 3.5s): `chat-foreground` was never marked unread in local host
+        // (even though `durable:cloud-1` has an unrelated entry), so `hasVisitChanges` wakes up and clears it,
+        // while `chat-race` remains unread!
+        clock.set(t0.addingTimeInterval(3.5))
+        await Ticket3SeamsTests.waitUntil(timeout: .seconds(3)) { store.finishedCount == 1 }
+        XCTAssertEqual(store.attentionQueue.map(\.id), ["codex:chat-race"])
+
+        // 3. Finally the user reads `chat-race` in Codex Desktop -> cleared automatically within ~1s.
+        setGlobalReadState("""
+        {"version":1,"unreadByIdentity":{"acct-1":{"local:host-1":[]}}}
+        """)
+        await Ticket3SeamsTests.waitUntil(timeout: .seconds(3)) { store.finishedCount == 0 }
+        XCTAssertTrue(store.attentionQueue.isEmpty)
+        XCTAssertEqual(MenuBarStatusSignature(snapshot: store.surfaceSnapshot).finished, 0)
+    }
+
+    func testCodexDesktopMissingOrInvalidGlobalReadStateNeverFalselyAcknowledges() throws {
+        let root = try fixture()
+        let codexHome = root.appendingPathComponent("codex-home", isDirectory: true)
+        _ = try createCodexDesktopFixture(
+            in: codexHome,
+            originators: [("chat-1", "Codex Desktop")],
+            globalReadStateJSON: "{\"version\":99,\"unreadByIdentity\":{}}"
+        )
+
+        let reader = CodexSQLiteOriginatorReader(codexHome: codexHome)
+        let resolver = HostResolver(t3Host: .unavailable(), codexOriginatorReader: reader)
+        let store = DeckStore(
+            t3Host: .unavailable(),
+            persistence: PreferenceStore(url: root.appendingPathComponent("preferences.json")),
+            defaultProject: nil,
+            hostResolver: resolver
+        )
+        store.ingestSnapshot(MonitorSnapshot(capturedAt: finishedAt, sessions: [session("codex:chat-1", .codex)]))
+        XCTAssertEqual(store.finishedCount, 1)
+    }
 }

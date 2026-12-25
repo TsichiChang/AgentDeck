@@ -715,15 +715,7 @@ public struct SessionStateEngine: Sendable {
             ?? matchingStateInstances.first
             ?? rootInstance
 
-        let reason: String = {
-            if let rootInstance, rootInstance.primaryState == state {
-                return aggregate.rootReason ?? rootInstance.reason
-            }
-            if let representative {
-                return representative.reason
-            }
-            return aggregate.rootReason ?? "unknown"
-        }()
+        let reason = aggregate.effectiveReason
 
         let cwd = rootInstance?.metadata.cwd?.nonEmptyTrimmed
             ?? aggregate.instances.lazy.compactMap { $0.metadata.cwd?.nonEmptyTrimmed }.first
@@ -757,10 +749,7 @@ public struct SessionStateEngine: Sendable {
             }
         }()
 
-        let stateSince = matchingStateInstances.lazy.map(\.stateSince).min { lhs, rhs in
-            let order = DeckSession.compareTimestampsDescending(lhs, rhs)
-            return order == .orderedSame ? lhs < rhs : order == .orderedAscending
-        } ?? rootInstance?.stateSince ?? aggregate.updatedAt
+        let stateSince = aggregate.effectiveStateSince
         let turnGeneration = rootInstance?.turnGeneration
             ?? matchingStateInstances.map(\.turnGeneration).max()
             ?? 0

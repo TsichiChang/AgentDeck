@@ -493,11 +493,16 @@ public final class DeckStore: ObservableObject {
         publishBoardUpdate()
     }
 
-    // A persistent host may mark a result read while the monitor stream is quiet.
-    // Also watch T3 fallback-classified sessions (`host.kind == .t3` before `provider_threads` lands).
+    // A host with local read-state (T3 Code or Codex Desktop) may mark a result read
+    // while the monitor stream is quiet. Also watch T3 fallback-classified sessions
+    // (`host.kind == .t3` before `provider_threads` lands).
     private func updateHostVisitMonitoring() {
         let shouldMonitorVisits = attentionQueue.contains {
-            $0.hasUnseenFinished && ($0.hasPersistentHostEntry || (isT3Enabled && $0.host.kind == .t3))
+            $0.hasUnseenFinished && (
+                $0.hasPersistentHostEntry
+                || (isT3Enabled && $0.host.kind == .t3)
+                || $0.host.kind == .codexDesktop
+            )
         }
         guard monitoringRequested, shouldMonitorVisits else {
             hostVisitTask?.cancel()
