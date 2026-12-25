@@ -65,9 +65,8 @@ public final class DeckStore: ObservableObject {
     public var selectedID: String? { boardState.selectedSessionID }
     public var sessions: [DeckSession] { boardState.sessions }
     @Published public private(set) var isMonitorConnected = false
-    @Published private var commands = CommandGate()
-    public var isSending: Bool { commands.isSending }
-    public var intent: ActionIntent? { commands.intent }
+    public var isSending: Bool { hostActionCoordinator.isSending }
+    public var intent: ActionIntent? { hostActionCoordinator.intent }
     @Published public private(set) var errors: [String] = []
     @Published public private(set) var lastRefresh: Date?
     @Published public var message: String? {
@@ -83,13 +82,15 @@ public final class DeckStore: ObservableObject {
 
     private let monitor: any AgentMonitorStreaming
     private let t3Host: T3HostAdapter
-    private let actionPerformers: [DeckHostKind: any HostActionPerforming]
     private let hostResolver: any SessionHostResolving
     private let hostRouter: any HostRouting
     private let persistence: any PreferenceStoring
     private let readStateWriter: SerializedReadStateWriter
     private let preferenceWriteErrors = AsyncPreferenceErrorBox()
     private let harnessCatalogProvider: (@Sendable () -> HarnessCatalog)?
+    private let anchorCoordinator = AnchorCoordinator()
+    private let hostActionCoordinator: HostActionCoordinator
+    private var attentionNavigator = AttentionQueueNavigator()
     private var engine: SessionStateEngine
     private var monitorTask: Task<Void, Never>?
     private var hostResolutionTask: Task<Void, Never>?
@@ -105,8 +106,6 @@ public final class DeckStore: ObservableObject {
     private var ambientHardwareCancellable: AnyCancellable?
     private var lastDesktopWarning: String?
     private var surfaces: [RegisteredDisplaySurface] = []
-    private var attentionCycleSnapshotIDs: Set<String> = []
-    private var nextAttentionSuccessorIDs: [String] = []
 
     public var isWindowVisible: () -> Bool = { true }
     public var didUpdate: (() -> Void)?
@@ -130,9 +129,10 @@ public final class DeckStore: ObservableObject {
         self.monitor = monitor
         self.t3Host = t3Host
         let performers = actionPerformers ?? [t3Host]
-        self.actionPerformers = Dictionary(
-            performers.map { ($0.hostKind, $0) },
-            uniquingKeysWith: { _, latest in latest }
+        self.hostActionCoordinator = HostActionCoordinator(
+            actionPerformers: performers,
+            hostRouter: hostRouter,
+            t3Host: t3Host
         )
         self.persistence = persistence
         self.hostResolver = hostResolver
@@ -171,6 +171,12 @@ public final class DeckStore: ObservableObject {
             harnessCatalog: harnessCatalog
         )
         self.boardState = engine.state
+        hostActionCoordinator.onWillChange = { [weak self] in
+            self?.objectWillChange.send()
+        }
+        hostActionCoordinator.onDidChange = { [weak self] in
+            self?.syncCommandGateSlice()
+        }
         syncCommandGateSlice()
         surfaceSnapshot = buildSurfaceSnapshot(ambientHardwareActive: false)
         dashboardSurface.render(board: boardState, snapshot: surfaceSnapshot)
@@ -224,11 +230,11 @@ public final class DeckStore: ObservableObject {
 
     private func syncCommandGateSlice() {
         commandGateSlice.update(
-            intent: commands.intent,
-            isSending: commands.isSending,
+            intent: hostActionCoordinator.intent,
+            isSending: hostActionCoordinator.isSending,
             enabledActionHosts: enabledActionHosts,
             canUseQuickCommandsOnSelection: canUseQuickCommandsOnSelection,
-            recentActions: commands.recentActions
+            recentActions: hostActionCoordinator.recentActions
         )
     }
 
@@ -319,61 +325,23 @@ public final class DeckStore: ObservableObject {
         sessions: [DeckSession],
         attentionQueue: [DeckSession]
     ) -> [Made90Key: DeckKeyIndicator] {
-        computeAnchorMetadata(sessions: sessions, attentionQueue: attentionQueue).indicators
-    }
-
-    private func computeAnchorMetadata(
-        sessions: [DeckSession],
-        attentionQueue: [DeckSession]
-    ) -> (indicators: [Made90Key: DeckKeyIndicator], labelsBySessionID: [String: [String]]) {
-        var indicators: [Made90Key: DeckKeyIndicator] = [:]
-        var labelsBySessionID: [String: [String]] = [:]
-
-        func mergeState(_ candidate: DeckState, for key: Made90Key) {
-            if case .state(let existing)? = indicators[key],
-               existing.priority <= candidate.priority {
-                return
-            }
-            indicators[key] = .state(candidate)
-        }
-
-        if !preferences.anchors.isEmpty && !sessions.isEmpty {
-            let matcher = DeckAnchorMatcher()
-            labelsBySessionID.reserveCapacity(sessions.count)
-            for anchor in preferences.anchors {
-                let physicalKey = anchor.resolvedMade90Key
-                var bestForAnchor: DeckSession?
-                for session in sessions {
-                    guard matcher.matches(anchor, session) else { continue }
-                    labelsBySessionID[session.id, default: []].append(anchor.label)
-                    if physicalKey != nil, !session.isStale {
-                        if let existingBest = bestForAnchor {
-                            if Self.anchorEarlier(session, existingBest) {
-                                bestForAnchor = session
-                            }
-                        } else {
-                            bestForAnchor = session
-                        }
-                    }
-                }
-                if let physicalKey, let top = bestForAnchor {
-                    mergeState(top.effectiveAttentionState, for: physicalKey)
-                }
-            }
-        }
-
-        if let attentionKey = preferences.hotkeyBindings.resolvedAttentionIndicatorKey,
-           let topPending = attentionQueue.first {
-            mergeState(topPending.effectiveAttentionState, for: attentionKey)
-        }
-
-        return (indicators, labelsBySessionID)
+        anchorCoordinator.surfaceMetadata(
+            anchors: preferences.anchors,
+            attentionIndicatorKey: preferences.hotkeyBindings.resolvedAttentionIndicatorKey,
+            sessions: sessions,
+            attentionQueue: attentionQueue
+        ).indicators
     }
 
     private func buildSurfaceSnapshot(ambientHardwareActive: Bool? = nil) -> DeckSurfaceSnapshot {
         let currentSessions = boardState.sessions
         let currentAttention = boardState.attentionQueue
-        let anchorMetadata = computeAnchorMetadata(sessions: currentSessions, attentionQueue: currentAttention)
+        let anchorMetadata = anchorCoordinator.surfaceMetadata(
+            anchors: preferences.anchors,
+            attentionIndicatorKey: preferences.hotkeyBindings.resolvedAttentionIndicatorKey,
+            sessions: currentSessions,
+            attentionQueue: currentAttention
+        )
         var effectiveIndicators = anchorMetadata.indicators
         for (key, indicator) in keyIndicators {
             effectiveIndicators[key] = indicator
@@ -436,21 +404,7 @@ public final class DeckStore: ObservableObject {
     }
 
     public var enabledActionHosts: Set<DeckHostKind> {
-        var enabled = Set<DeckHostKind>()
-        for (kind, performer) in actionPerformers {
-            if let adapter = performer as? T3HostAdapter, adapter === t3Host {
-                if isT3Enabled {
-                    enabled.insert(kind)
-                }
-            } else if kind == .t3 {
-                if preferences.isT3Enabled(detectedAvailable: performer.isActionAvailable) {
-                    enabled.insert(kind)
-                }
-            } else if performer.isActionAvailable {
-                enabled.insert(kind)
-            }
-        }
-        return enabled
+        hostActionCoordinator.enabledActionHosts(preferences: preferences, isT3Enabled: isT3Enabled)
     }
 
     public var canCreateNewT3Session: Bool {
@@ -458,8 +412,11 @@ public final class DeckStore: ObservableObject {
     }
 
     public func canSendHostAction(to session: DeckSession?) -> Bool {
-        guard let session, !session.isStale else { return false }
-        return enabledActionHosts.contains(session.host.kind) && session.host.supportsSessionHostAction
+        hostActionCoordinator.canSendHostAction(
+            to: session,
+            preferences: preferences,
+            isT3Enabled: isT3Enabled
+        )
     }
 
     public var canUseQuickCommandsOnSelection: Bool {
@@ -505,7 +462,7 @@ public final class DeckStore: ObservableObject {
         t3Availability = next
         let currentEnabled = isT3Enabled
         if !currentEnabled {
-            commands.cancel()
+            hostActionCoordinator.cancel()
         }
         syncPreferencesSlice()
         syncCommandGateSlice()
@@ -940,34 +897,9 @@ public final class DeckStore: ObservableObject {
 
     @discardableResult
     public func activateNextAttentionSession() -> DeckSession? {
-        let queue = attentionQueue
-        guard !queue.isEmpty else {
-            attentionCycleSnapshotIDs.removeAll()
-            nextAttentionSuccessorIDs.removeAll()
+        guard let chosen = attentionNavigator.nextSession(from: attentionQueue) else {
             return nil
         }
-        let routable = queue.filter { $0.host.supportsJump }
-        let candidates = routable.isEmpty ? queue : routable
-
-        let chosenIndex: Int
-        if !attentionCycleSnapshotIDs.contains(candidates[0].id) {
-            chosenIndex = 0
-        } else if let nextMatch = nextAttentionSuccessorIDs.lazy.compactMap({ succID in
-            candidates.firstIndex(where: { $0.id == succID })
-        }).first {
-            chosenIndex = nextMatch
-        } else {
-            chosenIndex = 0
-        }
-
-        let chosen = candidates[chosenIndex]
-        attentionCycleSnapshotIDs = Set(candidates.map(\.id))
-        if chosenIndex + 1 < candidates.count {
-            nextAttentionSuccessorIDs = Array(candidates[(chosenIndex + 1)...].map(\.id))
-        } else {
-            nextAttentionSuccessorIDs = []
-        }
-
         selectSession(chosen.id)
         Task { await openInHost(session: chosen) }
         return chosen
@@ -1000,14 +932,12 @@ public final class DeckStore: ObservableObject {
 
     @discardableResult
     public func selectNextSession(matching predicate: (DeckSession) -> Bool) -> DeckSession? {
-        let matches = sessions.filter(predicate)
-        guard !matches.isEmpty else { return nil }
-        let next: DeckSession
-        if let currentID = selectedID,
-           let idx = matches.firstIndex(where: { $0.id == currentID }) {
-            next = matches[(idx + 1) % matches.count]
-        } else {
-            next = matches[0]
+        guard let next = AttentionQueueNavigator.nextMatchingSession(
+            in: sessions,
+            currentSelectedID: selectedID,
+            matching: predicate
+        ) else {
+            return nil
         }
         selectSession(next.id, acknowledge: false)
         return next
@@ -1028,7 +958,7 @@ public final class DeckStore: ObservableObject {
         let previousT3Enabled = previous.isT3Enabled(detectedAvailable: t3Availability.isAvailable)
         let currentT3Enabled = isT3Enabled
         if !currentT3Enabled {
-            commands.cancel()
+            hostActionCoordinator.cancel()
         }
         syncPreferencesSlice()
         syncCommandGateSlice()
@@ -1085,12 +1015,11 @@ public final class DeckStore: ObservableObject {
 
     public func prepareSend(_ prompt: String) {
         do {
-            try commands.prepareSend(
+            try hostActionCoordinator.prepareSend(
                 selection: selection,
                 prompt: prompt,
                 enabledActionHosts: enabledActionHosts
             )
-            syncCommandGateSlice()
         } catch {
             message = error.localizedDescription
         }
@@ -1098,189 +1027,81 @@ public final class DeckStore: ObservableObject {
 
     public func prepareNew(project: DeckProject, prompt: String, hostKind: DeckHostKind = .t3) {
         do {
-            try commands.prepareNew(
+            try hostActionCoordinator.prepareNew(
                 project: project,
                 prompt: prompt,
                 projects: allProjects,
                 hostKind: hostKind,
                 enabledActionHosts: enabledActionHosts
             )
-            syncCommandGateSlice()
         } catch {
             message = error.localizedDescription
         }
     }
 
     public func cancelIntent() {
-        commands.cancel()
-        syncCommandGateSlice()
-    }
-
-    private var activeT3EnvironmentId: String? {
-        if let env = t3Availability.environmentId {
-            return env
-        }
-        for session in sessions {
-            if case .t3(let identity) = session.host, let env = identity.environmentId {
-                return env
-            }
-        }
-        return nil
+        hostActionCoordinator.cancel()
     }
 
     public func confirm(_ pending: ActionIntent) {
-        do {
-            guard let confirmed = try commands.confirm(
-                pending.id,
-                sessions: sessions,
-                projects: allProjects,
-                enabledActionHosts: enabledActionHosts
-            ) else { return }
-            syncCommandGateSlice()
-            guard let performer = actionPerformers[confirmed.hostKind] else {
-                commands.finish(confirmed.id)
-                commands.recordAction(CommandActionRecord(
-                    hostKind: confirmed.hostKind,
-                    targetTitle: confirmed.title,
-                    prompt: confirmed.prompt,
-                    succeeded: false,
-                    detail: "未注册 \(confirmed.hostKind.displayName) 动作执行器。"
-                ))
-                syncCommandGateSlice()
-                message = "操作未确认成功：未注册 \(confirmed.hostKind.displayName) 动作执行器。"
-                return
-            }
-            let envId = activeT3EnvironmentId
-            Task {
-                defer {
-                    commands.finish(confirmed.id)
-                    syncCommandGateSlice()
+        hostActionCoordinator.confirm(
+            pending,
+            contextProvider: { [weak self] in
+                guard let self else {
+                    return HostActionCoordinator.ExecutionContext(
+                        sessions: [],
+                        allProjects: [],
+                        preferences: DeckPreferences(projects: []),
+                        t3Availability: .unavailable,
+                        isT3Enabled: false
+                    )
                 }
-                do {
-                    let receipt = try await performer.performAction(confirmed)
-                    let targetSessionId: String?
-                    let fallbackWorkspace: String
-                    switch confirmed.target {
-                    case .existing(let sessionID, _, let project):
-                        targetSessionId = receipt.targetSessionId ?? sessionID
-                        fallbackWorkspace = project.path
-                    case .new(let project):
-                        targetSessionId = receipt.targetSessionId
-                        fallbackWorkspace = project.path
-                    }
-                    commands.recordAction(CommandActionRecord(
-                        hostKind: confirmed.hostKind,
-                        targetTitle: confirmed.title,
-                        prompt: confirmed.prompt,
-                        succeeded: true,
-                        detail: receipt.delivery ?? targetSessionId
-                    ))
-                    message = "操作已发送。"
-                    if confirmed.hostKind == .t3 {
-                        if let targetSessionId {
-                            _ = await hostRouter.jumpToT3Thread(
-                                threadId: targetSessionId,
-                                environmentId: envId,
-                                fallbackWorkspacePath: fallbackWorkspace,
-                                t3Enabled: isT3Enabled
-                            )
-                        } else {
-                            _ = await openNewSessionInHost(workspacePath: fallbackWorkspace, preferredHost: confirmed.hostKind)
-                        }
-                    } else if let targetSessionId,
-                              let matchingSession = sessions.first(where: {
-                                  $0.host.kind == confirmed.hostKind && $0.host.hostActionTargetID == targetSessionId
-                              }) {
-                        _ = await hostRouter.jump(to: matchingSession, t3Enabled: isT3Enabled)
-                    } else {
-                        _ = await openNewSessionInHost(workspacePath: fallbackWorkspace, preferredHost: confirmed.hostKind)
-                    }
-                } catch {
-                    commands.recordAction(CommandActionRecord(
-                        hostKind: confirmed.hostKind,
-                        targetTitle: confirmed.title,
-                        prompt: confirmed.prompt,
-                        succeeded: false,
-                        detail: error.localizedDescription
-                    ))
-                    message = "操作未确认成功：\(error.localizedDescription)"
-                }
+                return HostActionCoordinator.ExecutionContext(
+                    sessions: self.sessions,
+                    allProjects: self.allProjects,
+                    preferences: self.preferences,
+                    t3Availability: self.t3Availability,
+                    isT3Enabled: self.isT3Enabled
+                )
+            },
+            onMessage: { [weak self] nextMessage in
+                self?.message = nextMessage
             }
-        } catch {
-            syncCommandGateSlice()
-            message = error.localizedDescription
-        }
+        )
     }
 
     // MARK: - Variable 0…N Spatial Anchors & T3 Shortcuts
 
     public func anchors(matching session: DeckSession) -> [DeckAnchor] {
-        let matcher = DeckAnchorMatcher()
-        return preferences.anchors.filter { matcher.matches($0, session) }
+        anchorCoordinator.anchors(matching: session, in: preferences.anchors)
     }
 
     public static func anchorUrgencyTier(for session: DeckSession) -> Int {
-        switch session.effectiveAttentionState {
-        case .waitingInput:
-            return 0
-        case .error:
-            return 1
-        case .finished:
-            return 2
-        case .working:
-            return 3
-        case .idle:
-            return 4
-        case .stale:
-            return 5
-        }
-    }
-
-    private static func anchorEarlier(_ lhs: DeckSession, _ rhs: DeckSession) -> Bool {
-        let lTier = anchorUrgencyTier(for: lhs)
-        let rTier = anchorUrgencyTier(for: rhs)
-        if lTier != rTier { return lTier < rTier }
-        if lhs.host.supportsJump != rhs.host.supportsJump { return lhs.host.supportsJump }
-        if lhs.pendingBlockers.count != rhs.pendingBlockers.count {
-            return lhs.pendingBlockers.count > rhs.pendingBlockers.count
-        }
-        let cmp = DeckSession.compareUpdatedAtDescending(lhs, rhs)
-        return cmp == .orderedSame ? lhs.id < rhs.id : cmp == .orderedAscending
+        AnchorCoordinator.urgencyTier(for: session)
     }
 
     public static func sortForAnchorPriority(_ sessions: [DeckSession]) -> [DeckSession] {
-        sessions.sorted { anchorEarlier($0, $1) }
+        AnchorCoordinator.sortForPriority(sessions)
     }
 
     public func matchingSessions(for anchor: DeckAnchor) -> [DeckSession] {
-        let matcher = DeckAnchorMatcher()
-        return Self.sortForAnchorPriority(sessions.filter { !$0.isStale && matcher.matches(anchor, $0) })
-    }
-
-    private static func primarySession(for anchor: DeckAnchor, in sessions: [DeckSession], matcher: DeckAnchorMatcher) -> DeckSession? {
-        sessions.lazy.filter { !$0.isStale && matcher.matches(anchor, $0) }
-            .min { anchorEarlier($0, $1) }
+        anchorCoordinator.matchingSessions(for: anchor, in: sessions)
     }
 
     public func primarySession(for anchor: DeckAnchor) -> DeckSession? {
-        Self.primarySession(for: anchor, in: sessions, matcher: DeckAnchorMatcher())
+        anchorCoordinator.primarySession(for: anchor, in: sessions)
     }
 
     @discardableResult
     public func activateAnchor(_ anchor: DeckAnchor) async -> HostJumpOutcome? {
-        let matches = matchingSessions(for: anchor)
-        if !matches.isEmpty {
-            let chosen = matches.first(where: { $0.host.supportsJump }) ?? matches[0]
+        switch anchorCoordinator.activationPlan(for: anchor, in: sessions) {
+        case .jumpToSession(let chosen):
             selectSession(chosen.id, acknowledge: true)
             return await openInHost(session: chosen)
-        }
-
-        switch anchor.target {
-        case .workspace(let path, let preferredHost):
+        case .openWorkspace(let path, let preferredHost):
             return await openNewSessionInHost(workspacePath: path, preferredHost: preferredHost)
-        case .session(let sessionId, let titleHint):
-            let display = titleHint?.nonEmptyTrimmed ?? sessionId
-            message = "快捷入口「\(anchor.label)」对应的会话「\(display)」已离线。"
+        case .offlineSession(let offlineMessage):
+            message = offlineMessage
             return nil
         }
     }
@@ -1315,14 +1136,13 @@ public final class DeckStore: ObservableObject {
             message = "请先完成或取消当前指令。"
             return false
         }
-        let targetSession: DeckSession?
-        if let current = selection, canSendHostAction(to: current) {
-            targetSession = current
-        } else {
-            targetSession = attentionQueue.first(where: { canSendHostAction(to: $0) })
-                ?? sessions.first(where: { canSendHostAction(to: $0) })
-        }
-        guard let targetSession else {
+        guard let targetSession = hostActionCoordinator.resolveShortcutTarget(
+            selection: selection,
+            attentionQueue: attentionQueue,
+            sessions: sessions,
+            preferences: preferences,
+            isT3Enabled: isT3Enabled
+        ) else {
             message = "没有可接收命令的 T3 会话。"
             return false
         }

@@ -156,7 +156,57 @@ public struct HarnessCatalog: Equatable, Sendable {
         })
     }
 
-    public static let bundledDefault: HarnessCatalog = load(
-        fromRuntimeDirectory: AgentMonitorRuntimeSync.defaultBundledRuntimeDirectory()
-    )
+    /// Locates a bundled `agent-monitor` directory containing `src/harnesses.json` using pure
+    /// `Foundation` lookup (`AGENTDECK_MONITOR_BUNDLE_DIR` -> `Bundle.main` resources -> upward
+    /// walk from `sourceFilePath`), keeping `DeckHarness` decoupled from `AgentMonitorRuntime`.
+    public static func locateBundledRuntimeDirectory(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        bundleResourceURL: URL? = Bundle.main.resourceURL,
+        startingFrom sourceFilePath: String = #filePath,
+        fileManager: FileManager = .default
+    ) -> URL? {
+        if let override = environment["AGENTDECK_MONITOR_BUNDLE_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty {
+            return URL(fileURLWithPath: override, isDirectory: true)
+        }
+        if let bundled = bundleResourceURL?.appendingPathComponent("agent-monitor", isDirectory: true),
+           fileManager.fileExists(atPath: bundled.appendingPathComponent("src/harnesses.json").path) {
+            return bundled
+        }
+        var current = URL(fileURLWithPath: sourceFilePath).standardizedFileURL
+        var isDirectory: ObjCBool = false
+        if !fileManager.fileExists(atPath: current.path, isDirectory: &isDirectory) || !isDirectory.boolValue {
+            current = current.deletingLastPathComponent()
+        }
+        while true {
+            let candidate = current.appendingPathComponent("Vendor/agent-monitor", isDirectory: true)
+            if fileManager.fileExists(atPath: candidate.appendingPathComponent("src/harnesses.json").path) {
+                return candidate
+            }
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path {
+                return nil
+            }
+            current = parent
+        }
+    }
+
+    public static func loadBundledDefault(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        bundleResourceURL: URL? = Bundle.main.resourceURL,
+        startingFrom sourceFilePath: String = #filePath,
+        fileManager: FileManager = .default
+    ) -> HarnessCatalog {
+        guard let directory = locateBundledRuntimeDirectory(
+            environment: environment,
+            bundleResourceURL: bundleResourceURL,
+            startingFrom: sourceFilePath,
+            fileManager: fileManager
+        ) else {
+            return HarnessCatalog(definitions: [])
+        }
+        return load(fromRuntimeDirectory: directory)
+    }
+
+    public static let bundledDefault: HarnessCatalog = loadBundledDefault()
 }

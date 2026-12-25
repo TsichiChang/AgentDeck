@@ -3,7 +3,7 @@ import Foundation
 
 public struct DeckProject: Codable, Identifiable, Hashable, Sendable {
     static func normalizePath(_ raw: String) -> String {
-        URL(fileURLWithPath: (raw as NSString).expandingTildeInPath).standardizedFileURL.path
+        PathNormalizer.normalize(raw)
     }
 
     /// Stable RFC 4122-shaped deterministic UUID for non-UUID SQLite `project_id` or workspace paths.
@@ -223,13 +223,7 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
 
     /// Compares two RFC 3339 / ISO-8601 timestamps newest-first using parsed `Date` instants so mixed timezone offsets sort chronologically.
     public static func compareTimestampsDescending(_ lhsRaw: String, _ rhsRaw: String) -> ComparisonResult {
-        if lhsRaw == rhsRaw { return .orderedSame }
-        if let lhsDate = parseISO8601(lhsRaw), let rhsDate = parseISO8601(rhsRaw) {
-            if lhsDate > rhsDate { return .orderedAscending }
-            if lhsDate < rhsDate { return .orderedDescending }
-            return .orderedSame
-        }
-        return lhsRaw > rhsRaw ? .orderedAscending : .orderedDescending
+        RFC3339DateParser.compareDescending(lhsRaw, rhsRaw)
     }
 
     public static func compareUpdatedAtDescending(_ lhs: DeckSession, _ rhs: DeckSession) -> ComparisonResult {
@@ -305,25 +299,6 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
         self.externalLink = externalLink ?? host.deepLink
     }
 
-    public init(
-        aggregate: MonitorSessionAggregate,
-        projects: [DeckProject],
-        acknowledged: SessionStateWatermark? = nil,
-        host: DeckHost = .statusOnly(kind: .unknownTerminal),
-        hasPersistentHostEntry: Bool = false,
-        externalLink: String? = nil
-    ) {
-        self = SessionStateEngine.projectAndReconcile(
-            aggregate: aggregate,
-            projectIndex: DeckProjectIndex(projects),
-            persistedWatermark: acknowledged,
-            hostVisitedAt: nil,
-            host: host,
-            hasPersistentHostEntry: hasPersistentHostEntry,
-            externalLink: externalLink
-        ).session
-    }
-
     init(
         projectedSessionId: String,
         nativeSessionId: String,
@@ -397,133 +372,8 @@ public struct DeckSession: Identifiable, Hashable, Sendable {
         DeckProjectIndex(projects).resolve(workspacePath)
     }
 
-    private enum FastISO8601Result {
-        case matched(Date)
-        case invalid
-        case fallback
-    }
-
     public static func parseISO8601(_ raw: String?) -> Date? {
-        guard let raw, !raw.isEmpty else { return nil }
-        switch parseRFC3339Fast(raw) {
-        case .matched(let date):
-            return date
-        case .invalid:
-            return nil
-        case .fallback:
-            if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(raw) {
-                return date
-            }
-            return try? Date.ISO8601FormatStyle(includingFractionalSeconds: false).parse(raw)
-        }
-    }
-
-    /// Zero-allocation, thread-safe parser for standard RFC 3339 / ISO-8601 timestamps
-    /// (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|±HH:MM)`), avoiding repeated `FormatStyle` overhead in hot paths.
-    private static func parseRFC3339Fast(_ raw: String) -> FastISO8601Result {
-        let utf8 = raw.utf8
-        guard utf8.count >= 20 else { return .fallback }
-        var cursor = utf8.startIndex
-        let end = utf8.endIndex
-
-        @inline(__always)
-        func nextByte() -> UInt8? {
-            guard cursor < end else { return nil }
-            let byte = utf8[cursor]
-            cursor = utf8.index(after: cursor)
-            return byte
-        }
-
-        @inline(__always)
-        func readDigit() -> Int? {
-            guard let byte = nextByte(), byte >= 48, byte <= 57 else { return nil }
-            return Int(byte - 48)
-        }
-
-        @inline(__always)
-        func read2() -> Int? {
-            guard let d1 = readDigit(), let d2 = readDigit() else { return nil }
-            return d1 * 10 + d2
-        }
-
-        @inline(__always)
-        func read4() -> Int? {
-            guard let a = read2(), let b = read2() else { return nil }
-            return a * 100 + b
-        }
-
-        guard let year = read4(),
-              nextByte() == 0x2D,
-              let month = read2(),
-              nextByte() == 0x2D,
-              let day = read2(),
-              let sep = nextByte(), (sep == 0x54 || sep == 0x74),
-              let hour = read2(),
-              nextByte() == 0x3A,
-              let minute = read2(),
-              nextByte() == 0x3A,
-              let second = read2() else { return .fallback }
-
-        guard (1...12).contains(month) else { return .invalid }
-        let maxDay: Int
-        switch month {
-        case 2:
-            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
-            maxDay = leap ? 29 : 28
-        case 4, 6, 9, 11:
-            maxDay = 30
-        default:
-            maxDay = 31
-        }
-        guard (1...maxDay).contains(day),
-              (0...23).contains(hour),
-              (0...59).contains(minute),
-              (0...59).contains(second) else { return .invalid }
-
-        var fraction = 0.0
-        if cursor < end, utf8[cursor] == 0x2E {
-            cursor = utf8.index(after: cursor)
-            var digits = 0
-            var place = 0.1
-            while cursor < end {
-                let byte = utf8[cursor]
-                guard byte >= 48, byte <= 57 else { break }
-                if digits < 9 {
-                    fraction += Double(byte - 48) * place
-                    place *= 0.1
-                }
-                digits += 1
-                cursor = utf8.index(after: cursor)
-            }
-            guard digits > 0 else { return .invalid }
-        }
-
-        guard let tzMarker = nextByte() else { return .invalid }
-        let tzOffsetSeconds: Int
-        if tzMarker == 0x5A || tzMarker == 0x7A {
-            tzOffsetSeconds = 0
-        } else if tzMarker == 0x2B || tzMarker == 0x2D {
-            let sign = tzMarker == 0x2B ? 1 : -1
-            guard let tzHour = read2(), (0...23).contains(tzHour) else { return .invalid }
-            if cursor < end, utf8[cursor] == 0x3A {
-                cursor = utf8.index(after: cursor)
-            }
-            guard let tzMinute = read2(), (0...59).contains(tzMinute) else { return .invalid }
-            tzOffsetSeconds = sign * (tzHour * 3600 + tzMinute * 60)
-        } else {
-            return .invalid
-        }
-
-        guard cursor == end else { return .invalid }
-
-        let adjYear = year - (month <= 2 ? 1 : 0)
-        let era = (adjYear >= 0 ? adjYear : adjYear - 399) / 400
-        let yoe = adjYear - era * 400
-        let doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
-        let days = era * 146_097 + doe - 719_468
-        let seconds = Double(days) * 86_400.0 + Double(hour * 3600 + minute * 60 + second - tzOffsetSeconds) + fraction
-        return .matched(Date(timeIntervalSince1970: seconds))
+        RFC3339DateParser.parse(raw)
     }
 }
 
@@ -552,12 +402,5 @@ public struct ActionIntent: Identifiable, Sendable {
         case let .existing(_, title, _): "发送给：\(title)"
         case let .new(project): "新建会话：\(project.name)"
         }
-    }
-}
-
-extension String {
-    var nonEmptyTrimmed: String? {
-        let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
     }
 }

@@ -1,36 +1,39 @@
 import AppKit
 import Made90Lighting
 import SwiftUI
-@preconcurrency import UserNotifications
 
 @MainActor final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    @MainActor
+    private struct AppSession {
+        let monitorService: SupervisedAgentMonitorService
+        let store: DeckStore
+        let window: NSWindow
+        let menuBar: MenuBarController
+        let settingsWindow: SettingsWindowController
+        let updater: AppUpdater
+        let hotkeyCenter: HotkeyCenter
+        let quickSwitcher: QuickSwitcherPanelController
+        let commandConfirmationPanel: CommandConfirmationPanelController
+        let notifications: DeckNotificationService
+        var lastT3AcpScanEnabled: Bool
+    }
+
     private let monitorRuntime = AgentMonitorRuntime()
-    private var monitorService: SupervisedAgentMonitorService!
-    private var lastT3AcpScanEnabled = true
-    private var store: DeckStore!
-    private var window: NSWindow!
-    private var menuBar: MenuBarController!
-    private var settingsWindow: SettingsWindowController!
-    private var updater: AppUpdater!
-    private var hotkeyCenter: HotkeyCenter!
-    private var quickSwitcher: QuickSwitcherPanelController!
-    private var commandConfirmationPanel: CommandConfirmationPanelController!
     private let deckUI = DeckViewState()
     private let permissions = DeckPermissionsMonitor()
     private let windowVisibility = DeckWindowVisibility(isVisible: false)
     private let ambient = Made90LightingAdapter()
-    private var notificationsEnabled = false
-    private var notificationAllowed = false
-    private var notificationGeneration = 0
+    private var session: AppSession?
     private var catalogSyncTask: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         setupMainMenu()
+
         let defaultProject = defaultProjectPath()
-        monitorService = monitorRuntime.makeMonitorService()
+        let monitorService = monitorRuntime.makeMonitorService()
         let t3Host = T3HostAdapter.live()
-        store = DeckStore(
+        let store = DeckStore(
             monitor: monitorService,
             t3Host: t3Host,
             persistence: PreferenceStore.standard(),
@@ -40,8 +43,9 @@ import SwiftUI
             harnessCatalog: monitorRuntime.harnessCatalog,
             harnessCatalogProvider: { [monitorRuntime] in monitorRuntime.harnessCatalog }
         )
-        lastT3AcpScanEnabled = store.isT3Enabled
-        monitorService.setT3AcpScanEnabled(store.isT3Enabled)
+        let initialT3AcpScanEnabled = store.isT3Enabled
+        monitorService.setT3AcpScanEnabled(initialT3AcpScanEnabled)
+
         let hosting = NSHostingController(rootView: DeckView(
             store: store,
             ui: deckUI,
@@ -49,7 +53,7 @@ import SwiftUI
             permissions: permissions,
             onOpenSettings: { [weak self] pane in self?.openSettings(pane: pane) }
         ))
-        window = NSWindow(contentViewController: hosting)
+        let window = NSWindow(contentViewController: hosting)
         window.delegate = self
         window.title = "AgentDeck"
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
@@ -63,43 +67,47 @@ import SwiftUI
         window.isReleasedWhenClosed = false
         window.center()
 
-        hotkeyCenter = HotkeyCenter(
+        let hotkeyCenter = HotkeyCenter(
             store: store,
             backend: MacHotkeyPlatformBackend()
         )
-        quickSwitcher = QuickSwitcherPanelController(store: store)
-        commandConfirmationPanel = CommandConfirmationPanelController(store: store)
+        let quickSwitcher = QuickSwitcherPanelController(store: store)
+        let commandConfirmationPanel = CommandConfirmationPanelController(store: store)
+        let updater = AppUpdater.live(onTerminateForInstall: { NSApp.terminate(nil) })
+        let notifications = DeckNotificationService(
+            currentPermissionGranted: { [permissions] in permissions.snapshot.notifications.isGranted },
+            refreshPermissionsForced: { [permissions] in permissions.refresh(force: true) },
+            onErrorMessage: { [weak store] message in store?.message = message }
+        )
 
-        updater = AppUpdater.live(onTerminateForInstall: { NSApp.terminate(nil) })
-
-        settingsWindow = SettingsWindowController(
+        let settingsWindow = SettingsWindowController(
             store: store,
             permissions: permissions,
             hotkeyCenter: hotkeyCenter,
             harnessOnboarding: HarnessOnboardingController(service: monitorRuntime.makeSetupService()),
             updater: updater,
-            onOpenQuickSwitcher: { [weak self] in self?.quickSwitcher.show() },
+            onOpenQuickSwitcher: { [weak self] in self?.session?.quickSwitcher.show() },
             onOpenLighting: { [weak self] in self?.showDashboard(tab: .lighting) }
         )
 
-        menuBar = MenuBarController(
+        let menuBar = MenuBarController(
             store: store,
             permissions: permissions,
             updater: updater,
             actions: .init(
                 openDashboard: { [weak self] in self?.showDashboard(tab: .dashboard) },
-                openQuickSwitcher: { [weak self] in self?.quickSwitcher.show() },
-                inspectSession: { [weak self] session in
-                    guard let self else { return }
-                    self.store.selectSession(session.id)
+                openQuickSwitcher: { [weak self] in self?.session?.quickSwitcher.show() },
+                inspectSession: { [weak self] targetSession in
+                    guard let self, let appSession = self.session else { return }
+                    appSession.store.selectSession(targetSession.id)
                     self.deckUI.newMode = false
                     self.showDashboard(tab: .dashboard)
                 },
-                prepareCommand: { [weak self] session, prompt in
-                    guard let self else { return }
-                    self.store.selectSession(session.id)
+                prepareCommand: { [weak self] targetSession, prompt in
+                    guard let self, let appSession = self.session else { return }
+                    appSession.store.selectSession(targetSession.id)
                     self.deckUI.newMode = false
-                    self.store.prepareSend(prompt)
+                    appSession.store.prepareSend(prompt)
                     self.showDashboard(tab: .dashboard)
                 },
                 openSettings: { [weak self] pane in self?.openSettings(pane: pane) },
@@ -118,8 +126,7 @@ import SwiftUI
         quickSwitcher.onVisibilityChanged = handleAnyVisibilityChange
 
         permissions.onSnapshotChanged = { [weak self] snapshot in
-            guard let self else { return }
-            self.notificationAllowed = snapshot.notifications.isGranted
+            self?.session?.notifications.syncPermissionSnapshot(snapshot)
         }
 
         store.isWindowVisible = { [weak self] in
@@ -131,25 +138,42 @@ import SwiftUI
         store.preferencesChanged = { [weak self] in
             self?.updatePreferences()
         }
-        store.didTransition = { [weak self] session in self?.notify(session) }
+        store.didTransition = { [weak self] transitionedSession in
+            self?.session?.notifications.notify(transitionedSession)
+        }
         store.ambientPreviewRequested = { [weak self] request in
-            guard let self else { return }
-            self.ambient.triggerPreview(request, config: self.store.preferences.lighting)
+            guard let self, let appSession = self.session else { return }
+            self.ambient.triggerPreview(request, config: appSession.store.preferences.lighting)
         }
         hotkeyCenter.onSummonQuickSwitcher = { [weak self] in
-            self?.quickSwitcher.toggle()
+            self?.session?.quickSwitcher.toggle()
         }
         hotkeyCenter.onToggleDashboard = { [weak self] in
             self?.toggleDashboard()
         }
         hotkeyCenter.onPresentCommandConfirmation = { [weak self] intent in
-            guard let self else { return }
+            guard let self, let appSession = self.session else { return }
             if self.windowVisibility.isVisible {
                 self.showDashboard(tab: .dashboard)
             } else {
-                self.commandConfirmationPanel.present(intent: intent)
+                appSession.commandConfirmationPanel.present(intent: intent)
             }
         }
+
+        self.session = AppSession(
+            monitorService: monitorService,
+            store: store,
+            window: window,
+            menuBar: menuBar,
+            settingsWindow: settingsWindow,
+            updater: updater,
+            hotkeyCenter: hotkeyCenter,
+            quickSwitcher: quickSwitcher,
+            commandConfirmationPanel: commandConfirmationPanel,
+            notifications: notifications,
+            lastT3AcpScanEnabled: initialT3AcpScanEnabled
+        )
+
         permissions.refresh()
         updatePreferences(requestPermission: false)
         menuBar.updateStatusItem(force: true)
@@ -160,8 +184,8 @@ import SwiftUI
         store.startMonitoring()
         catalogSyncTask = Task { [weak self, monitorRuntime] in
             guard let prepared = try? await monitorRuntime.prepareAsync() else { return }
-            guard !Task.isCancelled, let self else { return }
-            self.store.updateHarnessCatalog(prepared.harnessCatalog)
+            guard !Task.isCancelled, let self, let appSession = self.session else { return }
+            appSession.store.updateHarnessCatalog(prepared.harnessCatalog)
         }
     }
 
@@ -230,14 +254,15 @@ import SwiftUI
     }
 
     private func isAnyUIVisible() -> Bool {
-        windowVisibility.isVisible
-            || menuBar.isPanelVisible
-            || settingsWindow.isVisible
-            || (quickSwitcher?.isVisible ?? false)
+        guard let session else { return windowVisibility.isVisible }
+        return windowVisibility.isVisible
+            || session.menuBar.isPanelVisible
+            || session.settingsWindow.isVisible
+            || session.quickSwitcher.isVisible
     }
 
     private func syncWindowVisibility() {
-        guard let window else { return }
+        guard let window = session?.window else { return }
         let visible = window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible) && !NSApp.isHidden
         let wasVisible = windowVisibility.isVisible
         windowVisibility.update(visible)
@@ -259,12 +284,13 @@ import SwiftUI
     }
 
     @objc private func openQuickSwitcherMenuAction() {
-        quickSwitcher?.toggle()
+        session?.quickSwitcher.toggle()
     }
 
     private func toggleDashboard() {
-        if window.isVisible && window.isKeyWindow && !NSApp.isHidden {
-            window.orderOut(nil)
+        guard let session else { return }
+        if session.window.isVisible && session.window.isKeyWindow && !NSApp.isHidden {
+            session.window.orderOut(nil)
             windowVisibility.update(false)
         } else {
             showDashboard(tab: .dashboard)
@@ -272,14 +298,15 @@ import SwiftUI
     }
 
     private func showDashboard(tab: DeckTab? = nil) {
+        guard let session else { return }
         if let tab { deckUI.tab = tab.rawValue }
-        let wasVisible = window.isVisible
+        let wasVisible = session.window.isVisible
         NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
+        session.window.makeKeyAndOrderFront(nil)
         // AppKit focuses the first tab on open when keyboard navigation is enabled.
         // Keep explicit focus when raising an existing window or resuming an edit.
-        if !wasVisible, !(window.firstResponder is NSTextView) {
-            window.makeFirstResponder(nil)
+        if !wasVisible, !(session.window.firstResponder is NSTextView) {
+            session.window.makeFirstResponder(nil)
         }
         syncWindowVisibility()
     }
@@ -293,64 +320,33 @@ import SwiftUI
     }
 
     private func openSettings(pane: SettingsPane?) {
-        settingsWindow.open(pane: pane)
+        session?.settingsWindow.open(pane: pane)
     }
 
     private func openUpdates(triggerCheck: Bool) {
-        settingsWindow.open(pane: .general, highlight: "software-updates")
-        if triggerCheck, let updater, !updater.isBusy, updater.availableUpdate == nil {
-            Task { await updater.checkForUpdates(manual: true) }
+        guard let session else { return }
+        session.settingsWindow.open(pane: .general, highlight: "software-updates")
+        if triggerCheck, !session.updater.isBusy, session.updater.availableUpdate == nil {
+            Task { await session.updater.checkForUpdates(manual: true) }
         }
     }
 
-    @objc private func refresh() { store.input(.refresh) }
+    @objc private func refresh() { session?.store.input(.refresh) }
     @objc private func quit() { NSApp.terminate(nil) }
 
     private func updatePreferences(requestPermission: Bool = true) {
-        hotkeyCenter?.sync()
-        updater?.setAutomaticChecksEnabled(store.preferences.autoCheckUpdates)
-        if store.isT3Enabled != lastT3AcpScanEnabled {
-            lastT3AcpScanEnabled = store.isT3Enabled
-            monitorService?.setT3AcpScanEnabled(store.isT3Enabled)
-            store.restartMonitoring()
+        guard let session else { return }
+        session.hotkeyCenter.sync()
+        session.updater.setAutomaticChecksEnabled(session.store.preferences.autoCheckUpdates)
+        let currentT3Enabled = session.store.isT3Enabled
+        if currentT3Enabled != session.lastT3AcpScanEnabled {
+            self.session?.lastT3AcpScanEnabled = currentT3Enabled
+            session.monitorService.setT3AcpScanEnabled(currentT3Enabled)
+            session.store.restartMonitoring()
         }
-        if store.preferences.notifications != notificationsEnabled {
-            notificationsEnabled = store.preferences.notifications
-            notificationAllowed = permissions.snapshot.notifications.isGranted
-            notificationGeneration += 1
-            let generation = notificationGeneration
-            if notificationsEnabled {
-                let center = UNUserNotificationCenter.current()
-                if requestPermission {
-                    center.requestAuthorization(options: [.alert, .sound]) { [weak self] allowed, error in
-                        let errorMessage = error?.localizedDescription
-                        Task { @MainActor [weak self] in
-                            guard let self, self.notificationGeneration == generation else { return }
-                            self.notificationAllowed = allowed
-                            self.permissions.refresh()
-                            if !allowed { self.store.message = errorMessage ?? "请允许 AgentDeck 发送通知。" }
-                        }
-                    }
-                } else {
-                    center.getNotificationSettings { [weak self] settings in
-                        let allowed = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
-                        Task { @MainActor [weak self] in
-                            guard let self, self.notificationGeneration == generation else { return }
-                            self.notificationAllowed = allowed
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private func notify(_ session: DeckSession) {
-        guard notificationsEnabled, notificationAllowed else { return }
-        let content = UNMutableNotificationContent()
-        content.title = "AgentDeck · \(session.state.title)"
-        content.body = "打开 AgentDeck 查看会话。"
-        UNUserNotificationCenter.current().add(
-            UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+        session.notifications.updateEnabled(
+            session.store.preferences.notifications,
+            requestPermission: requestPermission
         )
     }
 
@@ -359,14 +355,19 @@ import SwiftUI
     func applicationWillTerminate(_ notification: Notification) {
         catalogSyncTask?.cancel()
         catalogSyncTask = nil
-        updater?.stop()
-        quickSwitcher?.close()
-        commandConfirmationPanel?.close()
-        menuBar?.shutdown()
-        ambient.stopSynchronously()
-        store.stopMonitoring(synchronously: true)
-        hotkeyCenter?.endRecording()
-        hotkeyCenter?.unregisterAll()
+        if let session {
+            session.updater.stop()
+            session.quickSwitcher.close()
+            session.commandConfirmationPanel.close()
+            session.menuBar.shutdown()
+            ambient.stopSynchronously()
+            session.store.stopMonitoring(synchronously: true)
+            session.hotkeyCenter.endRecording()
+            session.hotkeyCenter.unregisterAll()
+            self.session = nil
+        } else {
+            ambient.stopSynchronously()
+        }
     }
 }
 

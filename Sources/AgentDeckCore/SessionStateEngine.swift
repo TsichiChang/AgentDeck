@@ -929,7 +929,7 @@ public struct SessionStateEngine: Sendable {
             if confirmedByRoot {
                 confirmedByHostVisit = false
             } else if let hostVisitedAt,
-                      let completed = DeckSession.parseISO8601(stateSince),
+                      let completed = RFC3339DateParser.parse(stateSince),
                       hostVisitedAt >= completed {
                 confirmedByHostVisit = true
             } else {
@@ -1127,12 +1127,7 @@ public struct SessionStateEngine: Sendable {
 
     // The Attention Queue is global. Sidebar filters and favorites never reorder it.
     private static func attentionEarlier(_ lhs: DeckSession, _ rhs: DeckSession) -> Bool {
-        if lhs.state != rhs.state { return lhs.state.priority < rhs.state.priority }
-        if lhs.state == .waitingInput && lhs.pendingBlockers.count != rhs.pendingBlockers.count {
-            return lhs.pendingBlockers.count > rhs.pendingBlockers.count
-        }
-        let order = DeckSession.compareUpdatedAtDescending(lhs, rhs)
-        return order == .orderedSame ? lhs.id < rhs.id : order == .orderedAscending
+        AttentionQueueNavigator.isEarlier(lhs, rhs)
     }
 
     private static func sidebarEarlier(_ lhs: DeckSession, _ rhs: DeckSession, favorites: Set<String>) -> Bool {
@@ -1157,5 +1152,26 @@ public struct SessionStateEngine: Sendable {
         let cmp = DeckSession.compareUpdatedAtDescending(lhs, rhs)
         if cmp != .orderedSame { return cmp == .orderedAscending }
         return lhs.id < rhs.id
+    }
+}
+
+extension DeckSession {
+    public init(
+        aggregate: MonitorSessionAggregate,
+        projects: [DeckProject],
+        acknowledged: SessionStateWatermark? = nil,
+        host: DeckHost = .statusOnly(kind: .unknownTerminal),
+        hasPersistentHostEntry: Bool = false,
+        externalLink: String? = nil
+    ) {
+        self = SessionStateEngine.projectAndReconcile(
+            aggregate: aggregate,
+            projectIndex: DeckProjectIndex(projects),
+            persistedWatermark: acknowledged,
+            hostVisitedAt: nil,
+            host: host,
+            hasPersistentHostEntry: hasPersistentHostEntry,
+            externalLink: externalLink
+        ).session
     }
 }

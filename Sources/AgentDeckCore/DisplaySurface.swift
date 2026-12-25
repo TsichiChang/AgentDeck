@@ -1,48 +1,17 @@
 import Foundation
 import Made90Lighting
 
-public enum DeckColorHex {
-    public static let emptyStateColor = "51565F"
-
-    public static func normalizedHex(_ raw: String) -> String? {
-        let utf8 = raw.utf8
-        var start = utf8.startIndex
-        var end = utf8.endIndex
-        while start < end && utf8[start] == 0x20 {
-            start = utf8.index(after: start)
-        }
-        while end > start {
-            let prev = utf8.index(before: end)
-            if utf8[prev] == 0x20 { end = prev } else { break }
-        }
-        if start < end && utf8[start] == 0x23 {
-            start = utf8.index(after: start)
-        }
-        guard utf8.distance(from: start, to: end) == 6 else { return nil }
-        var storage: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0, 0, 0)
-        return withUnsafeMutableBytes(of: &storage) { buffer in
-            var cursor = start
-            for i in 0..<6 {
-                var byte = utf8[cursor]
-                if byte >= 97 && byte <= 102 { byte -= 32 }
-                guard (48...57).contains(byte) || (65...70).contains(byte) else { return nil }
-                buffer[i] = byte
-                cursor = utf8.index(after: cursor)
-            }
-            return String(decoding: buffer, as: UTF8.self)
-        }
+extension DeckColor {
+    public var made90Color: Made90Color {
+        Made90Color(r: r, g: g, b: b)
     }
 
-    public static func rgbValue(_ hex: String) -> UInt32? {
-        guard let normalized = normalizedHex(hex) else { return nil }
-        return UInt32(normalized, radix: 16)
+    public init(_ color: Made90Color) {
+        self.init(r: color.r, g: color.g, b: color.b)
     }
+}
 
-    public static func rgbBytes(_ hex: String) -> (UInt8, UInt8, UInt8)? {
-        guard let value = rgbValue(hex) else { return nil }
-        return (UInt8((value >> 16) & 0xFF), UInt8((value >> 8) & 0xFF), UInt8(value & 0xFF))
-    }
-
+extension DeckColorHex {
     public static func made90Color(_ hex: String, fallback: Made90Color = .black) -> Made90Color {
         guard let (r, g, b) = rgbBytes(hex) else { return fallback }
         return Made90Color(r: r, g: g, b: b)
@@ -470,80 +439,4 @@ public struct DeckSurfaceSessionItem: Equatable, Identifiable, Sendable {
         self.anchorLabels = anchorLabels
         self.isFavorite = isFavorite
     }
-}
-
-/// Built-in graphical Display Surface backing the Main Dashboard's unbounded concurrent active Session stage.
-/// Purely read-only snapshot view model: all filtering, selection, Attention Queue ordering, and counts
-/// are computed authoritatively by `SessionStateEngine` and pushed one-way from `DeckStore`.
-@MainActor
-public final class DashboardSurfaceModel: ObservableObject, DisplaySurface {
-    public let surfaceID: String = "main-dashboard"
-    @Published public private(set) var snapshot: DeckSurfaceSnapshot = .empty
-    @Published public private(set) var board: SessionBoardState = .empty
-    public private(set) var items: [DeckSurfaceSessionItem] = []
-    public private(set) var attentionItems: [DeckSurfaceSessionItem] = []
-    private var hasBoardProjection = false
-
-    public init() {}
-
-    public func render(snapshot: DeckSurfaceSnapshot) {
-        guard self.snapshot != snapshot else { return }
-        self.snapshot = snapshot
-        if !hasBoardProjection {
-            self.board = SessionStateEngine.boardState(from: snapshot)
-            self.items = snapshot.projectedItems
-            self.attentionItems = snapshot.projectedAttentionItems
-        } else {
-            recomputeProjectedItems()
-        }
-    }
-
-    public func render(board: SessionBoardState, snapshot: DeckSurfaceSnapshot? = nil) {
-        hasBoardProjection = true
-        var changed = false
-        if self.board != board {
-            self.board = board
-            changed = true
-        }
-        if let snapshot, self.snapshot != snapshot {
-            self.snapshot = snapshot
-            changed = true
-        }
-        if changed {
-            recomputeProjectedItems()
-        }
-    }
-
-    private func recomputeProjectedItems() {
-        let sameSessions = board.sessionsRevision != 0 && snapshot.sourceSessionsRevision == board.sessionsRevision
-        let unfiltered = board.projectFilter == nil && board.hostFilter == nil && board.harnessFilter == nil
-        if sameSessions && unfiltered {
-            items = snapshot.projectedItems
-            attentionItems = snapshot.projectedAttentionItems
-            return
-        }
-        if sameSessions {
-            items = board.visibleSessions.map { snapshot.projectedItemForMatchingRevision(session: $0) }
-            attentionItems = board.visibleAttentionQueue.map { snapshot.projectedItemForMatchingRevision(session: $0) }
-            return
-        }
-        items = board.visibleSessions.map { snapshot.projectedItem(for: $0) }
-        attentionItems = board.visibleAttentionQueue.map { snapshot.projectedItem(for: $0) }
-    }
-
-    public var visibleSessions: [DeckSession] { board.visibleSessions }
-    public var visibleAttentionQueue: [DeckSession] { board.visibleAttentionQueue }
-    public var selectedSessionID: String? { board.selectedSessionID }
-    public var projectFilter: UUID? { board.projectFilter }
-    public var hostFilter: DeckHostKind? { board.hostFilter }
-    public var harnessFilter: DeckHarness? { board.harnessFilter }
-    public var activeHarnesses: [DeckHarness] { board.activeHarnesses }
-    public var activeHostKinds: [DeckHostKind] { board.activeHostKinds }
-    public var workspaceCounts: [UUID: Int] { board.workspaceCounts }
-    public var hostCounts: [DeckHostKind: Int] { board.hostCounts }
-    public var harnessCounts: [DeckHarness: Int] { board.harnessCounts }
-    public var pendingCount: Int { board.pendingCount }
-    public var runningCount: Int { board.runningCount }
-    public var finishedCount: Int { board.finishedCount }
-    public var errorCount: Int { board.errorCount }
 }
