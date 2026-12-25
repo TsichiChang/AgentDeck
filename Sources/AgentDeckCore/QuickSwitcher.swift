@@ -41,7 +41,9 @@ public final class QuickSwitcherModel: ObservableObject, DisplaySurface {
         case shouldDismiss
     }
 
-    public unowned let store: DeckStore
+    // DeckStore holds only weak DisplaySurface references and our Combine sink captures [weak self],
+    // so a strong reference here avoids retain cycles while eliminating unowned teardown traps.
+    public let store: DeckStore
     @Published public private(set) var snapshot: DeckSurfaceSnapshot = .empty
     @Published public var query: String = "" {
         didSet {
@@ -169,7 +171,7 @@ public final class QuickSwitcherModel: ObservableObject, DisplaySurface {
 
         for projected in snapshot.projectedItems {
             let session = projected.session
-            let matchingAnchors = anchors.filter { matcher.matches($0, session) }
+            let matchingAnchors = anchors.isEmpty ? [] : anchors.filter { matcher.matches($0, session) }
             if scope == .unboundOnly && !matchingAnchors.isEmpty {
                 continue
             }
@@ -288,61 +290,38 @@ public final class QuickSwitcherModel: ObservableObject, DisplaySurface {
     }
 }
 
-// MARK: - Non-Activating Spotlight-Style Floating NSPanel
-
-final class QuickSwitcherPanel: NSPanel {
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { false }
-
-    init(contentRect: NSRect) {
-        super.init(
-            contentRect: contentRect,
-            styleMask: [.nonactivatingPanel, .fullSizeContentView, .borderless],
-            backing: .buffered,
-            defer: true
-        )
-        isFloatingPanel = true
-        level = .floating
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
-        isOpaque = false
-        backgroundColor = .clear
-        hasShadow = true
-        hidesOnDeactivate = false
-        isMovableByWindowBackground = false
-        animationBehavior = .utilityWindow
-    }
-}
+// MARK: - Non-Activating Spotlight-Style Floating Panel Controller
 
 @MainActor
 final class QuickSwitcherPanelController: NSObject {
     let model: QuickSwitcherModel
-    private let visibility = DeckWindowVisibility(isVisible: false)
-    private var panel: QuickSwitcherPanel?
-    private var hostingController: NSHostingController<QuickSwitcherView>?
-    nonisolated(unsafe) private var globalMouseMonitor: Any?
-    nonisolated(unsafe) private var localKeyMonitor: Any?
-    nonisolated(unsafe) private var workspaceObserver: NSObjectProtocol?
-    var onVisibilityChanged: ((Bool) -> Void)?
+    private let panelHost: FloatingPanelHost<NSHostingController<QuickSwitcherView>>
 
-    init(store: DeckStore) {
+    var onVisibilityChanged: ((Bool) -> Void)? {
+        get { panelHost.onVisibilityChanged }
+        set { panelHost.onVisibilityChanged = newValue }
+    }
+
+    var visibility: DeckWindowVisibility {
+        panelHost.visibility
+    }
+
+    init(
+        store: DeckStore,
+        monitorBackend: any DismissMonitorBackend = LiveDismissMonitorBackend.shared,
+        currentProcessIdentifier: @escaping @Sendable () -> pid_t = { ProcessInfo.processInfo.processIdentifier }
+    ) {
         self.model = QuickSwitcherModel(store: store)
+        self.panelHost = FloatingPanelHost(
+            configuration: .spotlightUtility,
+            monitorBackend: monitorBackend,
+            currentProcessIdentifier: currentProcessIdentifier
+        )
         super.init()
     }
 
-    deinit {
-        if let globalMouseMonitor {
-            NSEvent.removeMonitor(globalMouseMonitor)
-        }
-        if let localKeyMonitor {
-            NSEvent.removeMonitor(localKeyMonitor)
-        }
-        if let workspaceObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
-        }
-    }
-
     var isVisible: Bool {
-        panel?.isVisible ?? false
+        panelHost.isVisible
     }
 
     func toggle() {
@@ -355,42 +334,28 @@ final class QuickSwitcherPanelController: NSObject {
 
     func show() {
         ensurePanel()
-        guard let panel else { return }
-
         model.resetForPresentation()
 
         let size = NSSize(width: 596, height: 428)
-        panel.setFrame(centeredTopThirdFrame(size: size), display: true)
-        visibility.update(true)
-        onVisibilityChanged?(true)
-
         // Show without calling NSApp.activate so the active Host app stays active underneath!
-        panel.orderFrontRegardless()
-        panel.makeKey()
+        panelHost.show(frame: centeredTopThirdFrame(size: size))
         installMonitors()
     }
 
     func close() {
-        removeMonitors()
-        visibility.update(false)
-        guard let panel, panel.isVisible else { return }
-        panel.orderOut(nil)
-        onVisibilityChanged?(false)
+        panelHost.close()
     }
 
     private func ensurePanel() {
-        guard panel == nil else { return }
-        let controller = NSHostingController(rootView: makeView())
-        let created = QuickSwitcherPanel(contentRect: NSRect(x: 0, y: 0, width: 596, height: 428))
-        created.contentViewController = controller
-        self.hostingController = controller
-        self.panel = created
+        panelHost.ensurePanel(initialRect: NSRect(x: 0, y: 0, width: 596, height: 428)) {
+            NSHostingController(rootView: makeView())
+        }
     }
 
     private func makeView() -> QuickSwitcherView {
         QuickSwitcherView(
             model: model,
-            visibility: visibility,
+            visibility: panelHost.visibility,
             onActivateItem: { [weak self] item in
                 self?.activateItem(item)
             },
@@ -421,11 +386,7 @@ final class QuickSwitcherPanelController: NSObject {
     }
 
     private func centeredTopThirdFrame(size: NSSize) -> NSRect {
-        let mouse = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) })
-            ?? NSScreen.main
-            ?? NSScreen.screens.first
-        guard let screen else {
+        guard let screen = FloatingPanelHost<NSHostingController<QuickSwitcherView>>.activeScreen() else {
             return NSRect(origin: .zero, size: size)
         }
         let visible = screen.visibleFrame
@@ -436,87 +397,68 @@ final class QuickSwitcherPanelController: NSObject {
     }
 
     private func installMonitors() {
-        removeMonitors()
-
-        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.isVisible, let panel = self.panel else { return }
-                if !panel.frame.contains(NSEvent.mouseLocation) {
+        panelHost.dismissMonitors.install(
+            globalMask: DismissMonitorToken.defaultMouseMask,
+            onGlobalEvent: { [weak self] in
+                guard let self, self.isVisible || self.panelHost.visibility.isVisible else { return }
+                if self.panelHost.isPointOutsidePanel(NSEvent.mouseLocation) {
                     self.close()
                 }
-            }
-        }
-
-        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
-            guard let self, self.isVisible, let panel = self.panel, event.window === panel else {
-                return event
-            }
-            let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-
-            switch event.keyCode {
-            case 53: // Escape
-                if self.model.handleEscape() == .shouldDismiss {
-                    self.close()
+            },
+            localMask: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown],
+            onLocalEvent: { [weak self] event in
+                guard let self, self.isVisible, let panel = self.panelHost.panel else {
+                    return event
                 }
-                return nil
-            case 125: // Down Arrow
-                self.model.moveSelection(by: 1)
-                return nil
-            case 126: // Up Arrow
-                self.model.moveSelection(by: -1)
-                return nil
-            case 48: // Tab -> toggle All / Unbound scope
-                if !mods.contains(.command) && !mods.contains(.option) && !mods.contains(.control) {
-                    self.model.toggleScope()
+                if event.type != .keyDown {
+                    if event.window !== panel {
+                        self.close()
+                    }
+                    return event
+                }
+                guard event.window === panel else {
+                    return event
+                }
+                let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+
+                switch event.keyCode {
+                case 53: // Escape
+                    if self.model.handleEscape() == .shouldDismiss {
+                        self.close()
+                    }
                     return nil
-                }
-            case 36, 76: // Return / Keypad Enter
-                self.submitCurrentSelection()
-                return nil
-            default:
-                if mods == [.control], let ch = event.charactersIgnoringModifiers?.lowercased() {
-                    if ch == "n" {
-                        self.model.moveSelection(by: 1)
-                        return nil
-                    } else if ch == "p" {
-                        self.model.moveSelection(by: -1)
+                case 125: // Down Arrow
+                    self.model.moveSelection(by: 1)
+                    return nil
+                case 126: // Up Arrow
+                    self.model.moveSelection(by: -1)
+                    return nil
+                case 48: // Tab -> toggle All / Unbound scope
+                    if !mods.contains(.command) && !mods.contains(.option) && !mods.contains(.control) {
+                        self.model.toggleScope()
                         return nil
                     }
+                case 36, 76: // Return / Keypad Enter
+                    self.submitCurrentSelection()
+                    return nil
+                default:
+                    if mods == [.control], let ch = event.charactersIgnoringModifiers?.lowercased() {
+                        if ch == "n" {
+                            self.model.moveSelection(by: 1)
+                            return nil
+                        } else if ch == "p" {
+                            self.model.moveSelection(by: -1)
+                            return nil
+                        }
+                    }
                 }
+                return event
+            },
+            onOtherApplicationActivated: { [weak self] in
+                guard let self, self.isVisible || self.panelHost.visibility.isVisible else { return }
+                self.close()
             }
-            return event
-        }
-
-        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] note in
-            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            Task { @MainActor [weak self] in
-                guard let self, self.isVisible else { return }
-                if app?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-                    self.close()
-                }
-            }
-        }
-    }
-
-    private func removeMonitors() {
-        if let globalMouseMonitor {
-            NSEvent.removeMonitor(globalMouseMonitor)
-            self.globalMouseMonitor = nil
-        }
-        if let localKeyMonitor {
-            NSEvent.removeMonitor(localKeyMonitor)
-            self.localKeyMonitor = nil
-        }
-        if let workspaceObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
-            self.workspaceObserver = nil
-        }
+        )
     }
 }
 
@@ -858,205 +800,6 @@ struct QuickSwitcherView: View {
         .foregroundStyle(DeckPalette.textTertiary)
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
-    }
-}
-
-// MARK: - Lightweight Floating Confirmation Panel for Background Global Hotkey Host Actions
-
-@MainActor
-public final class CommandConfirmationPanelController: NSObject {
-    private let store: DeckStore
-    private var panel: QuickSwitcherPanel?
-    private var hostingController: NSHostingController<AnyView>?
-    nonisolated(unsafe) private var intentCancellable: AnyCancellable?
-    private var activeIntent: ActionIntent?
-    nonisolated(unsafe) private var localKeyMonitor: Any?
-    nonisolated(unsafe) private var globalMouseMonitor: Any?
-    nonisolated(unsafe) private var localMouseMonitor: Any?
-
-    var hasActiveStoreSubscription: Bool {
-        intentCancellable != nil
-    }
-
-    public init(store: DeckStore) {
-        self.store = store
-        super.init()
-    }
-
-    deinit {
-        intentCancellable?.cancel()
-        if let localKeyMonitor {
-            NSEvent.removeMonitor(localKeyMonitor)
-        }
-        if let globalMouseMonitor {
-            NSEvent.removeMonitor(globalMouseMonitor)
-        }
-        if let localMouseMonitor {
-            NSEvent.removeMonitor(localMouseMonitor)
-        }
-    }
-
-    public var isVisible: Bool {
-        panel?.isVisible ?? false
-    }
-
-    public func present(intent: ActionIntent) {
-        ensurePanel()
-        guard let panel else { return }
-        activeIntent = intent
-
-        let sheet = ConfirmationSheet(
-            intent: intent,
-            onCancel: { [weak self] in
-                self?.cancelPending()
-            },
-            onConfirm: { [weak self] in
-                self?.confirmAndSend()
-            }
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
-        )
-
-        hostingController?.rootView = AnyView(sheet)
-        hostingController?.view.layoutSubtreeIfNeeded()
-        let fitting = hostingController?.view.fittingSize ?? NSSize(width: 500, height: 360)
-        let size = NSSize(width: max(500, fitting.width), height: max(300, fitting.height))
-
-        let mouse = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) })
-            ?? NSScreen.main
-            ?? NSScreen.screens.first
-        if let screen {
-            let vis = screen.visibleFrame
-            let frame = NSRect(
-                x: (vis.midX - size.width * 0.5).rounded(),
-                y: (vis.midY - size.height * 0.5 + 36).rounded(),
-                width: size.width,
-                height: size.height
-            )
-            panel.setFrame(frame, display: true)
-        }
-        panel.orderFrontRegardless()
-        panel.makeKey()
-        installMonitors()
-    }
-
-    public func cancelPending() {
-        activeIntent = nil
-        store.cancelIntent()
-        close()
-    }
-
-    public func confirmAndSend() {
-        guard let target = store.intent ?? activeIntent else {
-            close()
-            return
-        }
-        activeIntent = nil
-        store.confirm(target)
-        close()
-    }
-
-    @discardableResult
-    public func handleKeyEquivalent(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
-        let cleanMods = modifiers.intersection(.deviceIndependentFlagsMask)
-        if keyCode == 53 { // Escape
-            cancelPending()
-            return true
-        }
-        if (keyCode == 36 || keyCode == 76) && cleanMods.contains(.command) { // ⌘↩ / ⌘KeypadEnter
-            confirmAndSend()
-            return true
-        }
-        return false
-    }
-
-    @discardableResult
-    public func handleOutsideClick(atScreenPoint point: NSPoint, panelFrame: NSRect? = nil) -> Bool {
-        let targetFrame = panelFrame ?? panel?.frame
-        guard let targetFrame, !targetFrame.contains(point) else {
-            return false
-        }
-        cancelPending()
-        return true
-    }
-
-    public func close() {
-        removeMonitors()
-        activeIntent = nil
-        guard let panel, panel.isVisible else { return }
-        panel.orderOut(nil)
-    }
-
-    private func ensurePanel() {
-        guard panel == nil else { return }
-        let controller = NSHostingController(rootView: AnyView(EmptyView()))
-        let created = QuickSwitcherPanel(contentRect: NSRect(x: 0, y: 0, width: 500, height: 360))
-        created.contentViewController = controller
-        self.hostingController = controller
-        self.panel = created
-    }
-
-    private func installMonitors() {
-        removeMonitors()
-
-        // Observe store changes strictly while the confirmation sheet is open so background
-        // monitor ticks do not spawn tasks at rest.
-        intentCancellable = store.objectWillChange.sink { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.isVisible, self.store.intent == nil else { return }
-                self.close()
-            }
-        }
-
-        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
-            guard let self, self.isVisible, let panel = self.panel, event.window === panel else {
-                return event
-            }
-            if self.handleKeyEquivalent(keyCode: event.keyCode, modifiers: event.modifierFlags) {
-                return nil
-            }
-            return event
-        }
-
-        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.isVisible else { return }
-                _ = self.handleOutsideClick(atScreenPoint: NSEvent.mouseLocation)
-            }
-        }
-
-        localMouseMonitor = NSEvent.addLocalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-        ) { [weak self] event in
-            guard let self, self.isVisible, let panel = self.panel else { return event }
-            if event.window !== panel {
-                _ = self.handleOutsideClick(atScreenPoint: NSEvent.mouseLocation)
-            }
-            return event
-        }
-    }
-
-    private func removeMonitors() {
-        intentCancellable?.cancel()
-        intentCancellable = nil
-        if let localKeyMonitor {
-            NSEvent.removeMonitor(localKeyMonitor)
-            self.localKeyMonitor = nil
-        }
-        if let globalMouseMonitor {
-            NSEvent.removeMonitor(globalMouseMonitor)
-            self.globalMouseMonitor = nil
-        }
-        if let localMouseMonitor {
-            NSEvent.removeMonitor(localMouseMonitor)
-            self.localMouseMonitor = nil
-        }
     }
 }
 

@@ -33,6 +33,22 @@ struct DashboardView: View {
         nonmutating set { ui.newProject = newValue }
     }
 
+    var selectedItem: DeckSurfaceSessionItem? {
+        if let selectedID = surface.selectedSessionID,
+           let match = surface.items.first(where: { $0.id == selectedID }) {
+            return match
+        }
+        return surface.board.selection.map { surface.snapshot.projectedItem(for: $0) }
+    }
+
+    private var selectedSession: DeckSession? {
+        selectedItem?.session ?? surface.board.selection
+    }
+
+    private var canUseQuickCommandsOnSelectedSession: Bool {
+        store.canSendHostAction(to: selectedSession)
+    }
+
     private let sessionColumns = Array(repeating: GridItem(.flexible(), spacing: 11), count: 3)
     private let commandColumns = Array(repeating: GridItem(.flexible(), spacing: 9), count: 4)
 
@@ -43,7 +59,7 @@ struct DashboardView: View {
                 VStack(alignment: .leading, spacing: 13) {
                     toolbarRow
                     activeSessionStage
-                    if !newMode && store.canUseQuickCommandsOnSelection {
+                    if !newMode && canUseQuickCommandsOnSelectedSession {
                         commandDeckSection
                     }
                     if surface.snapshot.sessions.isEmpty && store.lastRefresh != nil && store.errors.isEmpty {
@@ -81,7 +97,7 @@ struct DashboardView: View {
                 } label: {
                     HStack {
                         Text("全部工作区")
-                        if store.filter == nil { Image(systemName: "checkmark") }
+                        if surface.projectFilter == nil { Image(systemName: "checkmark") }
                     }
                 }
                 if !store.allProjects.isEmpty {
@@ -92,7 +108,7 @@ struct DashboardView: View {
                         } label: {
                             HStack {
                                 Text(project.name)
-                                if store.filter == project.id { Image(systemName: "checkmark") }
+                                if surface.projectFilter == project.id { Image(systemName: "checkmark") }
                             }
                         }
                     }
@@ -135,24 +151,24 @@ struct DashboardView: View {
             .menuIndicator(.hidden)
             .fixedSize()
 
-            if store.activeHostKinds.count > 1 || store.hostFilter != nil {
+            if surface.activeHostKinds.count > 1 || surface.hostFilter != nil {
                 Menu {
                     Button {
                         store.hostFilter = nil
                     } label: {
                         HStack {
                             Text("全部来源")
-                            if store.hostFilter == nil { Image(systemName: "checkmark") }
+                            if surface.hostFilter == nil { Image(systemName: "checkmark") }
                         }
                     }
                     Divider()
-                    ForEach(store.activeHostKinds) { hostKind in
+                    ForEach(surface.activeHostKinds) { hostKind in
                         Button {
                             store.hostFilter = hostKind
                         } label: {
                             HStack {
                                 Text(hostKind.displayName)
-                                if store.hostFilter == hostKind { Image(systemName: "checkmark") }
+                                if surface.hostFilter == hostKind { Image(systemName: "checkmark") }
                             }
                         }
                     }
@@ -161,7 +177,7 @@ struct DashboardView: View {
                         Image(systemName: "macwindow")
                             .font(.system(size: 11))
                             .foregroundStyle(DeckPalette.textSecondary)
-                        Text(store.hostFilter?.displayName ?? "全部来源")
+                        Text(surface.hostFilter?.displayName ?? "全部来源")
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(DeckPalette.textPrimary)
                             .lineLimit(1)
@@ -253,7 +269,7 @@ struct DashboardView: View {
     }
 
     private var activeProjectName: String {
-        guard let filter = store.filter,
+        guard let filter = surface.projectFilter,
               let project = store.allProjects.first(where: { $0.id == filter }) else {
             return "全部工作区"
         }
@@ -277,21 +293,13 @@ struct DashboardView: View {
             }
 
             if !projectedItems.isEmpty {
-                let anchorMatcher = DeckAnchorMatcher()
-                let configuredAnchors = store.preferences.anchors
                 LazyVGrid(columns: sessionColumns, spacing: 11) {
                     ForEach(projectedItems) { item in
                         let selected = item.id == surface.selectedSessionID
-                        let isFavorite = store.preferences.favorites.contains(item.id)
-                        let anchorLabels = configuredAnchors.isEmpty
-                            ? []
-                            : configuredAnchors.compactMap { anchorMatcher.matches($0, item.session) ? $0.label : nil }
 
                         SessionDeckCard(
                             item: item,
-                            anchorLabels: anchorLabels,
                             selected: selected,
-                            isFavorite: isFavorite,
                             onSelect: {
                                 newMode = false
                                 store.selectSession(item.id, acknowledge: true)
@@ -356,7 +364,7 @@ struct DashboardView: View {
                 Spacer()
             }
 
-            let commandsDisabled = store.selection == nil || store.selection?.isStale == true || store.isSending
+            let commandsDisabled = selectedSession == nil || selectedSession?.isStale == true || store.isSending
             LazyVGrid(columns: commandColumns, spacing: 9) {
                 ForEach(Array(store.preferences.commands.enumerated()), id: \.element.id) { index, command in
                     HostActionPad(
@@ -410,7 +418,7 @@ struct DashboardView: View {
 
     private var inspectorPanel: some View {
         let showComposer = (newMode && store.canCreateNewT3Session)
-            || (!newMode && store.canUseQuickCommandsOnSelection)
+            || (!newMode && canUseQuickCommandsOnSelectedSession)
 
         return VStack(alignment: .leading, spacing: 15) {
             if store.canCreateNewT3Session {
@@ -419,8 +427,8 @@ struct DashboardView: View {
 
             if newMode && store.canCreateNewT3Session {
                 newSessionCard
-            } else if let session = store.selection {
-                selectedSessionCard(session)
+            } else if let item = selectedItem {
+                selectedSessionCard(item)
             } else if !surface.items.isEmpty {
                 noSelectionCard
             }
@@ -442,7 +450,7 @@ struct DashboardView: View {
                 withAnimation(.easeInOut(duration: 0.16)) {
                     newMode = true
                     if newProject == nil {
-                        newProject = store.selection?.project.id ?? store.filter ?? store.allProjects.first?.id
+                        newProject = selectedSession?.project.id ?? surface.projectFilter ?? store.allProjects.first?.id
                     }
                 }
             }
@@ -506,8 +514,9 @@ struct DashboardView: View {
         .buttonStyle(.plain)
     }
 
-    private func selectedSessionCard(_ session: DeckSession) -> some View {
-        let isFav = store.preferences.favorites.contains(session.id)
+    private func selectedSessionCard(_ item: DeckSurfaceSessionItem) -> some View {
+        let session = item.session
+        let isFav = item.isFavorite
         let pending = session.pendingBlockers.count
         let isWaiting = session.state == .waitingInput
         let isFailed = session.hasUnseenError || session.state == .error
@@ -528,13 +537,13 @@ struct DashboardView: View {
                     .background(DeckPalette.surface, in: Capsule())
                     .overlay(Capsule().strokeBorder(DeckPalette.border, lineWidth: 0.8))
 
-                KeycapBadge(text: session.harness.shortLabel, fontSize: 10)
+                KeycapBadge(text: item.harnessLabel, fontSize: 10)
 
-                ForEach(store.anchors(matching: session)) { anchor in
+                ForEach(Array(item.anchorLabels.enumerated()), id: \.offset) { _, label in
                     HStack(spacing: 3) {
                         Image(systemName: "pin.square.fill")
                             .font(.system(size: 8.5))
-                        Text(anchor.label)
+                        Text(label)
                             .font(.system(size: 10, weight: .semibold))
                     }
                     .foregroundStyle(DeckPalette.accent)
@@ -762,7 +771,7 @@ struct DashboardView: View {
             && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && (newMode
                 ? store.allProjects.contains(where: { $0.id == newProject })
-                : (store.selection != nil && store.selection?.isStale != true))
+                : (selectedSession != nil && selectedSession?.isStale != true))
 
         return VStack(alignment: .leading, spacing: 9) {
             ZStack(alignment: .topLeading) {
@@ -850,9 +859,7 @@ struct DashboardView: View {
 private struct SessionDeckCard: View {
     @Environment(\.colorScheme) private var scheme
     let item: DeckSurfaceSessionItem
-    var anchorLabels: [String] = []
     let selected: Bool
-    let isFavorite: Bool
     let onSelect: () -> Void
     let onOpenHost: () -> Void
 
@@ -860,6 +867,8 @@ private struct SessionDeckCard: View {
     @State private var openHovered = false
 
     private var session: DeckSession { item.session }
+    private var anchorLabels: [String] { item.anchorLabels }
+    private var isFavorite: Bool { item.isFavorite }
     private var ledColor: Color { Color(deckHex: item.stateColorHex) }
     private var isNearWhiteLED: Bool {
         let (r, g, b) = Color.deckRGBComponents(item.stateColorHex)

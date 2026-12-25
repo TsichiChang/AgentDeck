@@ -343,7 +343,6 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
     func windowDidDeminiaturize(_ notification: Notification) { syncVisibility() }
     func windowDidBecomeKey(_ notification: Notification) {
-        permissions.refresh()
         loginManager.refresh()
         syncVisibility()
     }

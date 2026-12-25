@@ -276,18 +276,16 @@ struct MenuBarPopoverView: View {
         DeckAppearance(rawValue: appearanceRaw) ?? .system
     }
 
+    private var permissionSummary: DeckPermissionSummary {
+        permissions.requirementsSummary(for: store)
+    }
+
     private var missingPermissions: [DeckPermissionRequirement] {
-        DeckPermissionRequirement
-            .evaluate(
-                snapshot: permissions.snapshot,
-                preferences: store.preferences,
-                t3DetectedAvailable: store.t3Availability.isAvailable
-            )
-            .filter(\.needsAttention)
+        permissionSummary.missing
     }
 
     private var missingPermissionCount: Int {
-        missingPermissions.count
+        permissionSummary.missingCount
     }
 
     private var activeProjectName: String {
@@ -404,7 +402,7 @@ struct MenuBarPopoverView: View {
             Text("AgentDeck")
                 .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(DeckPalette.textPrimary)
-            if store.isAmbientHardwareActive {
+            if interaction.snapshot.ambientHardwareActive {
                 Text("MADE90")
                     .font(.system(size: 9, weight: .medium, design: .monospaced))
                     .foregroundStyle(DeckPalette.textTertiary)
@@ -451,7 +449,7 @@ struct MenuBarPopoverView: View {
         Button(action: onOpenLighting) {
             AmbientLightBarView(
                 live: store.ambientLive,
-                snapshot: store.surfaceSnapshot,
+                snapshot: interaction.snapshot,
                 height: 4,
                 showBezel: false,
                 ambientGlow: true
@@ -486,7 +484,9 @@ struct MenuBarPopoverView: View {
                         segmentedFilterTab(
                             title: "待处理",
                             count: totalAttentionCount,
-                            dotColor: store.errorCount > 0 ? DeckPalette.signalRed : (store.pendingCount > 0 ? DeckPalette.signalAmber : nil),
+                            dotColor: interaction.snapshot.unseenErrorCount > 0
+                                ? DeckPalette.signalRed
+                                : (interaction.snapshot.waitingInputCount > 0 ? DeckPalette.signalAmber : nil),
                             selected: interaction.filter == .attention
                         ) {
                             withAnimation(.easeInOut(duration: 0.14)) {
@@ -495,11 +495,11 @@ struct MenuBarPopoverView: View {
                         }
                     }
 
-                    if store.runningCount > 0 || interaction.filter == .running {
+                    if interaction.snapshot.workingCount > 0 || interaction.filter == .running {
                         segmentedFilterTab(
                             title: "工作中",
-                            count: store.runningCount,
-                            dotColor: store.runningCount > 0 ? DeckPalette.signalBlue : nil,
+                            count: interaction.snapshot.workingCount,
+                            dotColor: interaction.snapshot.workingCount > 0 ? DeckPalette.signalBlue : nil,
                             selected: interaction.filter == .running
                         ) {
                             withAnimation(.easeInOut(duration: 0.14)) {
@@ -719,17 +719,12 @@ struct MenuBarPopoverView: View {
             } else if !hasAnyVisible {
                 filteredEmptyState
             } else {
-                let anchorMatcher = DeckAnchorMatcher()
-                let configuredAnchors = store.preferences.anchors
                 ScrollView(.vertical, showsIndicators: true) {
                     VStack(alignment: .leading, spacing: 9) {
                         if !attention.isEmpty {
                             VStack(spacing: 4) {
                                 ForEach(attention) { item in
-                                    let labels = configuredAnchors.isEmpty
-                                        ? []
-                                        : configuredAnchors.compactMap { anchorMatcher.matches($0, item.session) ? $0.label : nil }
-                                    sessionItemWithDrawer(item: item, anchorLabels: labels, emphasized: true)
+                                    sessionItemWithDrawer(item: item, emphasized: true)
                                 }
                             }
                             .accessibilityElement(children: .contain)
@@ -739,10 +734,7 @@ struct MenuBarPopoverView: View {
                         if !secondary.isEmpty {
                             VStack(spacing: 2) {
                                 ForEach(secondary) { item in
-                                    let labels = configuredAnchors.isEmpty
-                                        ? []
-                                        : configuredAnchors.compactMap { anchorMatcher.matches($0, item.session) ? $0.label : nil }
-                                    sessionItemWithDrawer(item: item, anchorLabels: labels, emphasized: false)
+                                    sessionItemWithDrawer(item: item, emphasized: false)
                                 }
                             }
                             .accessibilityElement(children: .contain)
@@ -789,21 +781,18 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    private func sessionItemWithDrawer(item: DeckSurfaceSessionItem, anchorLabels: [String], emphasized: Bool) -> some View {
+    private func sessionItemWithDrawer(item: DeckSurfaceSessionItem, emphasized: Bool) -> some View {
         let session = item.session
         let isFocused = interaction.focusedSessionID == session.id
         let canSend = store.canSendHostAction(to: session)
         let isExpanded = canSend && interaction.quickCommandSessionID == session.id
-        let isPinnedFav = store.preferences.favorites.contains(session.id)
 
         return VStack(spacing: 0) {
             PopoverSessionRow(
                 item: item,
-                anchorLabels: anchorLabels,
                 emphasized: emphasized,
                 focused: isFocused,
                 drawerOpen: isExpanded,
-                isFavorite: isPinnedFav,
                 canSendCommand: canSend,
                 onOpenSession: {
                     interaction.focusedSessionID = session.id
@@ -1185,11 +1174,9 @@ struct MenuBarPopoverView: View {
 private struct PopoverSessionRow: View {
     @Environment(\.colorScheme) private var scheme
     let item: DeckSurfaceSessionItem
-    var anchorLabels: [String] = []
     let emphasized: Bool
     let focused: Bool
     let drawerOpen: Bool
-    let isFavorite: Bool
     let canSendCommand: Bool
     let onOpenSession: () -> Void
     let onToggleQuickCommands: () -> Void
@@ -1201,6 +1188,8 @@ private struct PopoverSessionRow: View {
     @State private var cmdHovered = false
 
     private var session: DeckSession { item.session }
+    private var anchorLabels: [String] { item.anchorLabels }
+    private var isFavorite: Bool { item.isFavorite }
 
     private var signal: DeckSessionSignal {
         DeckSessionSignal(session: session, mutedTextColor: DeckPalette.textTertiary)

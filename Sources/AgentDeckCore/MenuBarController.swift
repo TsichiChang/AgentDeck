@@ -232,30 +232,6 @@ public enum StatusBarIconSurface {
     }
 }
 
-/// Non-activating Control Center-style floating panel anchored beneath the macOS menu bar.
-final class MenuBarPanel: NSPanel {
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { false }
-
-    init(contentRect: NSRect) {
-        super.init(
-            contentRect: contentRect,
-            styleMask: [.nonactivatingPanel, .fullSizeContentView, .borderless],
-            backing: .buffered,
-            defer: true
-        )
-        isFloatingPanel = true
-        level = .popUpMenu
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
-        isOpaque = false
-        backgroundColor = .clear
-        hasShadow = true
-        isMovableByWindowBackground = false
-        hidesOnDeactivate = false
-        animationBehavior = .none
-    }
-}
-
 private final class TopAnchoredHostingController<Content: View>: NSHostingController<Content> {
     var onLayoutSizeChange: ((NSSize) -> Void)?
     private var lastReportedSize: NSSize = .zero
@@ -292,36 +268,32 @@ final class MenuBarController: NSObject, DisplaySurface {
     private let actions: Actions
     private let statusItem: NSStatusItem
     private let lightBar = MenuBarLightController()
-    private let visibility = DeckWindowVisibility(isVisible: false)
     private let interaction = PopoverInteractionModel()
-    private var panel: MenuBarPanel?
-    private var hostingController: TopAnchoredHostingController<MenuBarPopoverView>?
+    private let panelHost: FloatingPanelHost<TopAnchoredHostingController<MenuBarPopoverView>>
     private var lastSignature: MenuBarStatusSignature?
-    nonisolated(unsafe) private var globalEventMonitor: Any?
-    nonisolated(unsafe) private var localEventMonitor: Any?
-    nonisolated(unsafe) private var workspaceObserver: NSObjectProtocol?
     private var panelOpenDate: Date = .distantPast
     private var panelAnimationToken = 0
-    var onVisibilityChanged: ((Bool) -> Void)?
+    var onVisibilityChanged: ((Bool) -> Void)? {
+        get { panelHost.onVisibilityChanged }
+        set { panelHost.onVisibilityChanged = newValue }
+    }
     var isPinned: Bool { interaction.isPinned }
 
-    deinit {
-        if let globalEventMonitor {
-            NSEvent.removeMonitor(globalEventMonitor)
-        }
-        if let localEventMonitor {
-            NSEvent.removeMonitor(localEventMonitor)
-        }
-        if let workspaceObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
-        }
-    }
-
-    init(store: DeckStore, permissions: DeckPermissionsMonitor, updater: AppUpdater, actions: Actions) {
+    init(
+        store: DeckStore,
+        permissions: DeckPermissionsMonitor,
+        updater: AppUpdater,
+        actions: Actions,
+        monitorBackend: any DismissMonitorBackend = LiveDismissMonitorBackend.shared
+    ) {
         self.store = store
         self.permissions = permissions
         self.updater = updater
         self.actions = actions
+        self.panelHost = FloatingPanelHost(
+            configuration: .menuBarPopover,
+            monitorBackend: monitorBackend
+        )
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         super.init()
 
@@ -338,7 +310,7 @@ final class MenuBarController: NSObject, DisplaySurface {
     }
 
     var isPanelVisible: Bool {
-        panel?.isVisible ?? false
+        panelHost.isVisible
     }
 
     func render(snapshot: DeckSurfaceSnapshot) {
@@ -393,12 +365,10 @@ final class MenuBarController: NSObject, DisplaySurface {
     }
 
     func openPanel() {
-        ensurePanel()
-        guard let panel, let button = statusItem.button else { return }
+        let panel = ensurePanel()
+        guard let button = statusItem.button else { return }
 
         permissions.refresh()
-        visibility.update(true)
-        onVisibilityChanged?(true)
         panelOpenDate = Date()
         panelAnimationToken &+= 1
         let token = panelAnimationToken
@@ -408,12 +378,12 @@ final class MenuBarController: NSObject, DisplaySurface {
         var startFrame = targetFrame
         startFrame.origin.y += 6
 
-        panel.alphaValue = 0
-        panel.setFrame(startFrame, display: true)
-        panel.orderFrontRegardless()
-        panel.makeKey()
         // Keep panel shortcuts active without initially focusing the search button.
-        panel.makeFirstResponder(nil)
+        panelHost.show(
+            frame: startFrame,
+            resetFirstResponder: true,
+            beforeOrderFront: { $0.alphaValue = 0 }
+        )
         button.highlight(true)
 
         NSAnimationContext.runAnimationGroup({ ctx in
@@ -433,14 +403,11 @@ final class MenuBarController: NSObject, DisplaySurface {
 
     func closePanel() {
         panelAnimationToken &+= 1
-        removeDismissMonitors()
         statusItem.button?.highlight(false)
-        visibility.update(false)
         interaction.resetTransientOnClose()
-        guard let panel, panel.isVisible else { return }
-        panel.orderOut(nil)
-        panel.alphaValue = 1
-        onVisibilityChanged?(false)
+        panelHost.close { panel in
+            panel.alphaValue = 1
+        }
     }
 
     func shutdown() {
@@ -451,12 +418,15 @@ final class MenuBarController: NSObject, DisplaySurface {
 
     // MARK: - Panel Construction & Geometry
 
-    private func ensurePanel() {
-        guard panel == nil else { return }
+    @discardableResult
+    private func ensurePanel() -> NonActivatingFloatingPanel {
+        if let existing = panelHost.panel {
+            return existing
+        }
 
         let rootView = MenuBarPopoverView(
             store: store,
-            visibility: visibility,
+            visibility: panelHost.visibility,
             permissions: permissions,
             interaction: interaction,
             updater: updater,
@@ -508,14 +478,15 @@ final class MenuBarController: NSObject, DisplaySurface {
             height: max(220, min(680, initialSize.height))
         )
 
-        let created = MenuBarPanel(contentRect: NSRect(origin: .zero, size: resolvedSize))
-        created.contentViewController = controller
-        self.hostingController = controller
-        self.panel = created
+        return panelHost.ensurePanel(initialRect: NSRect(origin: .zero, size: resolvedSize)) {
+            controller
+        }
     }
 
     private func currentPreferredSize() -> NSSize {
-        guard let hostingController else { return NSSize(width: 376, height: 460) }
+        guard let hostingController = panelHost.contentViewController else {
+            return NSSize(width: 376, height: 460)
+        }
         hostingController.view.layoutSubtreeIfNeeded()
         let fitting = hostingController.view.fittingSize
         return NSSize(
@@ -525,7 +496,7 @@ final class MenuBarController: NSObject, DisplaySurface {
     }
 
     private func repositionPanelForSize(_ size: NSSize) {
-        guard let panel, panel.isVisible, let button = statusItem.button else { return }
+        guard let panel = panelHost.panel, panel.isVisible, let button = statusItem.button else { return }
         let clamped = NSSize(width: 376, height: max(220, min(680, size.height)))
         let target = anchoredFrame(for: clamped, relativeTo: button)
         if abs(panel.frame.height - target.height) > 0.5 || abs(panel.frame.origin.y - target.origin.y) > 0.5 {
@@ -562,165 +533,142 @@ final class MenuBarController: NSObject, DisplaySurface {
     // MARK: - Dismiss Monitors
 
     private func installDismissMonitors() {
-        removeDismissMonitors()
-
-        globalEventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
-            Task { @MainActor [weak self] in
+        panelHost.dismissMonitors.install(
+            globalMask: DismissMonitorToken.defaultMouseMask,
+            onGlobalEvent: { [weak self] in
                 guard let self, self.isPanelVisible, !self.isPinned else { return }
-                if self.isClickInsidePanelOrStatusButton(NSEvent.mouseLocation) { return }
-                self.closePanel()
-            }
-        }
-
-        localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { [weak self] event in
-            guard let self, self.isPanelVisible else { return event }
-            if event.type == .keyDown {
-                // Never hijack keystrokes destined for Dashboard or Settings when the popover is pinned.
-                guard let panel = self.panel, event.window === panel else { return event }
-                let isEditingText = (panel.firstResponder is NSTextView)
-                let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-
-                // Escape: layered dismissal (drawer -> filter -> popover)
-                if event.keyCode == 53 {
-                    if isEditingText {
-                        self.panel?.makeFirstResponder(nil)
-                    }
-                    if !self.interaction.handleEscape() {
-                        self.closePanel()
-                    }
-                    return nil
+                if self.panelHost.isPointOutsidePanel(
+                    NSEvent.mouseLocation,
+                    exemptRects: self.statusButtonExemptRects()
+                ) {
+                    self.closePanel()
                 }
+            },
+            localMask: [.keyDown, .leftMouseDown, .rightMouseDown],
+            onLocalEvent: { [weak self] event in
+                guard let self, self.isPanelVisible else { return event }
+                if event.type == .keyDown {
+                    // Never hijack keystrokes destined for Dashboard or Settings when the popover is pinned.
+                    guard let panel = self.panelHost.panel, event.window === panel else { return event }
+                    let isEditingText = (panel.firstResponder is NSTextView)
+                    let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
 
-                // Command shortcuts always work (even while editing)
-                if mods.contains(.command) {
-                    switch event.charactersIgnoringModifiers?.lowercased() {
-                    case ",":
-                        self.closePanel()
-                        self.actions.openSettings(.general)
-                        return nil
-                    case "r":
-                        self.store.input(.refresh)
-                        return nil
-                    case "o":
-                        self.closePanel()
-                        self.actions.openDashboard()
-                        return nil
-                    case "q":
-                        self.closePanel()
-                        self.actions.quit()
-                        return nil
-                    case "p":
-                        self.interaction.isPinned.toggle()
-                        return nil
-                    case "k":
-                        if let target = self.interaction.focusedSession(in: self.store),
-                           self.store.canSendHostAction(to: target) {
-                            self.interaction.toggleQuickCommands(for: target.id)
-                            return nil
+                    // Escape: layered dismissal (drawer -> filter -> popover)
+                    if event.keyCode == 53 {
+                        if isEditingText {
+                            panel.makeFirstResponder(nil)
                         }
-                    default:
-                        if event.keyCode == 36 || event.keyCode == 76 { // Cmd+Return
-                            if isEditingText,
-                               let sessionID = self.interaction.quickCommandSessionID,
-                               let session = self.interaction.snapshot.sessions.first(where: { $0.id == sessionID }) {
-                                let prompt = self.interaction.quickPromptText.trimmingCharacters(in: .whitespacesAndNewlines)
-                                if !prompt.isEmpty {
+                        if !self.interaction.handleEscape() {
+                            self.closePanel()
+                        }
+                        return nil
+                    }
+
+                    // Command shortcuts always work (even while editing)
+                    if mods.contains(.command) {
+                        switch event.charactersIgnoringModifiers?.lowercased() {
+                        case ",":
+                            self.closePanel()
+                            self.actions.openSettings(.general)
+                            return nil
+                        case "r":
+                            self.store.input(.refresh)
+                            return nil
+                        case "o":
+                            self.closePanel()
+                            self.actions.openDashboard()
+                            return nil
+                        case "q":
+                            self.closePanel()
+                            self.actions.quit()
+                            return nil
+                        case "p":
+                            self.interaction.isPinned.toggle()
+                            return nil
+                        case "k":
+                            if let target = self.interaction.focusedSession(in: self.store),
+                               self.store.canSendHostAction(to: target) {
+                                self.interaction.toggleQuickCommands(for: target.id)
+                                return nil
+                            }
+                        default:
+                            if event.keyCode == 36 || event.keyCode == 76 { // Cmd+Return
+                                if isEditingText,
+                                   let sessionID = self.interaction.quickCommandSessionID,
+                                   let session = self.interaction.snapshot.sessions.first(where: { $0.id == sessionID }) {
+                                    let prompt = self.interaction.quickPromptText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if !prompt.isEmpty {
+                                        self.closePanel()
+                                        self.actions.prepareCommand(session, prompt)
+                                        return nil
+                                    }
+                                } else if let target = self.interaction.focusedSession(in: self.store) {
                                     self.closePanel()
-                                    self.actions.prepareCommand(session, prompt)
+                                    self.actions.inspectSession(target)
                                     return nil
                                 }
-                            } else if let target = self.interaction.focusedSession(in: self.store) {
-                                self.closePanel()
-                                self.actions.inspectSession(target)
-                                return nil
                             }
                         }
                     }
-                }
 
-                // Navigation shortcuts only when NOT actively typing in the quick-prompt field
-                if !isEditingText && !mods.contains(.command) && !mods.contains(.option) {
-                    switch event.keyCode {
-                    case 125: // Down Arrow
-                        self.interaction.moveFocus(by: 1, store: self.store)
-                        return nil
-                    case 126: // Up Arrow
-                        self.interaction.moveFocus(by: -1, store: self.store)
-                        return nil
-                    case 36, 76: // Return / Enter
-                        if let target = self.interaction.focusedSession(in: self.store) {
-                            self.store.openSession(target)
-                            if !self.isPinned { self.closePanel() }
+                    // Navigation shortcuts only when NOT actively typing in the quick-prompt field
+                    if !isEditingText && !mods.contains(.command) && !mods.contains(.option) {
+                        switch event.keyCode {
+                        case 125: // Down Arrow
+                            self.interaction.moveFocus(by: 1, store: self.store)
                             return nil
-                        }
-                    case 48: // Tab cycles filter pills
-                        self.interaction.filter = self.interaction.filter.next
-                        self.interaction.quickCommandSessionID = nil
-                        return nil
-                    case 49: // Space toggles quick commands on focused T3 session
-                        if let target = self.interaction.focusedSession(in: self.store),
-                           self.store.canSendHostAction(to: target) {
-                            self.interaction.toggleQuickCommands(for: target.id)
+                        case 126: // Up Arrow
+                            self.interaction.moveFocus(by: -1, store: self.store)
                             return nil
-                        }
-                    default:
-                        if mods.contains(.control), let ch = event.charactersIgnoringModifiers?.lowercased() {
-                            if ch == "n" {
-                                self.interaction.moveFocus(by: 1, store: self.store)
+                        case 36, 76: // Return / Enter
+                            if let target = self.interaction.focusedSession(in: self.store) {
+                                self.store.openSession(target)
+                                if !self.isPinned { self.closePanel() }
                                 return nil
-                            } else if ch == "p" {
-                                self.interaction.moveFocus(by: -1, store: self.store)
+                            }
+                        case 48: // Tab cycles filter pills
+                            self.interaction.filter = self.interaction.filter.next
+                            self.interaction.quickCommandSessionID = nil
+                            return nil
+                        case 49: // Space toggles quick commands on focused T3 session
+                            if let target = self.interaction.focusedSession(in: self.store),
+                               self.store.canSendHostAction(to: target) {
+                                self.interaction.toggleQuickCommands(for: target.id)
                                 return nil
+                            }
+                        default:
+                            if mods.contains(.control), let ch = event.charactersIgnoringModifiers?.lowercased() {
+                                if ch == "n" {
+                                    self.interaction.moveFocus(by: 1, store: self.store)
+                                    return nil
+                                } else if ch == "p" {
+                                    self.interaction.moveFocus(by: -1, store: self.store)
+                                    return nil
+                                }
                             }
                         }
                     }
+                } else if !self.isPinned {
+                    if Date().timeIntervalSince(self.panelOpenDate) > 0.12,
+                       self.panelHost.isPointOutsidePanel(
+                           NSEvent.mouseLocation,
+                           exemptRects: self.statusButtonExemptRects()
+                       ) {
+                        self.closePanel()
+                    }
                 }
-            } else if !self.isPinned {
-                if Date().timeIntervalSince(self.panelOpenDate) > 0.12,
-                   !self.isClickInsidePanelOrStatusButton(NSEvent.mouseLocation) {
-                    self.closePanel()
-                }
-            }
-            return event
-        }
-
-        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] note in
-            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            Task { @MainActor [weak self] in
+                return event
+            },
+            onOtherApplicationActivated: { [weak self] in
                 guard let self, self.isPanelVisible, !self.isPinned else { return }
-                if app?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-                    self.closePanel()
-                }
+                self.closePanel()
             }
-        }
+        )
     }
 
-    private func removeDismissMonitors() {
-        if let globalEventMonitor {
-            NSEvent.removeMonitor(globalEventMonitor)
-            self.globalEventMonitor = nil
-        }
-        if let localEventMonitor {
-            NSEvent.removeMonitor(localEventMonitor)
-            self.localEventMonitor = nil
-        }
-        if let workspaceObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
-            self.workspaceObserver = nil
-        }
-    }
-
-    private func isClickInsidePanelOrStatusButton(_ screenPoint: NSPoint) -> Bool {
-        if let panel, panel.frame.contains(screenPoint) { return true }
-        if let button = statusItem.button, let window = button.window {
-            let rect = window.convertToScreen(button.convert(button.bounds, to: nil))
-            if rect.contains(screenPoint) { return true }
-        }
-        return false
+    private func statusButtonExemptRects() -> [NSRect] {
+        guard let button = statusItem.button, let window = button.window else { return [] }
+        return [window.convertToScreen(button.convert(button.bounds, to: nil))]
     }
 
     // MARK: - Right-Click Native Context Menu

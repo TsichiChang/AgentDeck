@@ -24,16 +24,16 @@ struct SettingsWindowView: View {
         DeckAppearance(rawValue: appearanceRaw) ?? .system
     }
 
+    private var permissionSummary: DeckPermissionSummary {
+        permissions.requirementsSummary(for: store)
+    }
+
     private var permissionRequirements: [DeckPermissionRequirement] {
-        DeckPermissionRequirement.evaluate(
-            snapshot: permissions.snapshot,
-            preferences: store.preferences,
-            t3DetectedAvailable: store.t3Availability.isAvailable
-        )
+        permissionSummary.requirements
     }
 
     private var missingPermissionCount: Int {
-        permissionRequirements.filter(\.needsAttention).count
+        permissionSummary.missingCount
     }
 
     private var searchResults: [SettingsSearchEntry] {
@@ -61,14 +61,6 @@ struct SettingsWindowView: View {
         .environment(\.deckWindowVisible, visibility.isVisible)
         .preferredColorScheme(appearance.colorScheme)
         .background(keyboardShortcutHooks)
-        .onAppear {
-            permissions.refresh()
-            loginManager.refresh()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            permissions.refresh()
-            loginManager.refresh()
-        }
         .onChange(of: navigation.focusSearchTrigger) { _, _ in
             searchFocused = true
         }
@@ -557,7 +549,7 @@ struct SettingsWindowView: View {
                 }
 
                 Button {
-                    permissions.refresh()
+                    permissions.refresh(force: true)
                     navigation.showNotice("已更新权限状态")
                 } label: {
                     HStack(spacing: 4) {

@@ -148,6 +148,19 @@ public struct DeckPermissionRequirement: Equatable, Sendable {
     }
 }
 
+public struct DeckPermissionSummary: Equatable, Sendable {
+    public let requirements: [DeckPermissionRequirement]
+    public let missing: [DeckPermissionRequirement]
+
+    public var missingCount: Int { missing.count }
+    public var hasMissing: Bool { !missing.isEmpty }
+
+    public init(requirements: [DeckPermissionRequirement]) {
+        self.requirements = requirements
+        self.missing = requirements.filter(\.needsAttention)
+    }
+}
+
 enum DeckSigningStatus: Equatable, Sendable {
     case stable(authority: String)
     case adHoc
@@ -181,14 +194,95 @@ enum DeckSigningStatus: Equatable, Sendable {
     }
 }
 
+struct DeckPermissionProbes: Sendable {
+    let checkAccessibility: @Sendable () -> Bool
+    let hasBundleIdentifier: @Sendable () -> Bool
+    let checkNotifications: @Sendable (@escaping @Sendable (DeckPermissionStatus) -> Void) -> Void
+
+    static let live = DeckPermissionProbes(
+        checkAccessibility: { AXIsProcessTrusted() },
+        hasBundleIdentifier: { Bundle.main.bundleIdentifier != nil },
+        checkNotifications: { completion in
+            UNUserNotificationCenter.current().getNotificationSettings { settings in
+                let nextStatus: DeckPermissionStatus = switch settings.authorizationStatus {
+                case .authorized, .provisional: .granted
+                case .denied: .denied
+                case .notDetermined: .notDetermined
+                @unknown default: .notDetermined
+                }
+                completion(nextStatus)
+            }
+        }
+    )
+}
+
 /// Event-driven macOS permission inspector and quick-grant helper (zero background polling).
-/// Re-checks only on explicit refresh, Settings appearance, or app reactivation after returning from System Settings.
+/// Re-checks only on explicit refresh, Settings/popover opening, or app reactivation after returning from System Settings.
 @MainActor final class DeckPermissionsMonitor: ObservableObject {
-    @Published private(set) var snapshot = DeckPermissionSnapshot()
-    @Published private(set) var signingStatus: DeckSigningStatus = DeckSigningStatus.inspectCurrentProcess()
+    static let defaultCoalescingInterval: TimeInterval = 0.25
+
+    @Published private(set) var snapshot: DeckPermissionSnapshot
+    @Published private(set) var signingStatus: DeckSigningStatus
     @Published private(set) var lastChecked: Date?
     @Published private(set) var statusNote: String?
     var onSnapshotChanged: ((DeckPermissionSnapshot) -> Void)?
+
+    private let coalescingInterval: TimeInterval
+    private let now: () -> Date
+    private let probes: DeckPermissionProbes
+    private var lastRefreshStart: Date?
+    private var refreshGeneration: UInt64 = 0
+
+    init(
+        initialSnapshot: DeckPermissionSnapshot = DeckPermissionSnapshot(),
+        signingStatus: DeckSigningStatus? = nil,
+        coalescingInterval: TimeInterval = DeckPermissionsMonitor.defaultCoalescingInterval,
+        now: @escaping () -> Date = Date.init,
+        probes: DeckPermissionProbes = .live
+    ) {
+        self.snapshot = initialSnapshot
+        self.signingStatus = signingStatus ?? DeckSigningStatus.inspectCurrentProcess()
+        self.coalescingInterval = coalescingInterval
+        self.now = now
+        self.probes = probes
+    }
+
+    func evaluatedRequirements(
+        for preferences: DeckPreferences,
+        t3DetectedAvailable: Bool = true
+    ) -> [DeckPermissionRequirement] {
+        DeckPermissionRequirement.evaluate(
+            snapshot: snapshot,
+            preferences: preferences,
+            t3DetectedAvailable: t3DetectedAvailable
+        )
+    }
+
+    func requirementsSummary(
+        for preferences: DeckPreferences,
+        t3DetectedAvailable: Bool = true
+    ) -> DeckPermissionSummary {
+        DeckPermissionSummary(
+            requirements: evaluatedRequirements(
+                for: preferences,
+                t3DetectedAvailable: t3DetectedAvailable
+            )
+        )
+    }
+
+    func evaluatedRequirements(for store: DeckStore) -> [DeckPermissionRequirement] {
+        evaluatedRequirements(
+            for: store.preferences,
+            t3DetectedAvailable: store.t3Availability.isAvailable
+        )
+    }
+
+    func requirementsSummary(for store: DeckStore) -> DeckPermissionSummary {
+        requirementsSummary(
+            for: store.preferences,
+            t3DetectedAvailable: store.t3Availability.isAvailable
+        )
+    }
 
     private func applySnapshot(_ next: DeckPermissionSnapshot) {
         guard snapshot != next else { return }
@@ -196,29 +290,34 @@ enum DeckSigningStatus: Equatable, Sendable {
         onSnapshotChanged?(next)
     }
 
-    func refresh() {
-        let accessibilityGranted = AXIsProcessTrusted()
+    func refresh(force: Bool = false) {
+        let currentTime = now()
+        if !force, let lastRefreshStart {
+            let elapsed = currentTime.timeIntervalSince(lastRefreshStart)
+            if elapsed >= 0 && elapsed < coalescingInterval {
+                return
+            }
+        }
+        lastRefreshStart = currentTime
+
+        let accessibilityGranted = probes.checkAccessibility()
 
         var updated = snapshot
         updated.accessibility = accessibilityGranted ? .granted : .denied
-        if Bundle.main.bundleIdentifier == nil {
+        if !probes.hasBundleIdentifier() {
             updated.notifications = .unavailable
             applySnapshot(updated)
-            lastChecked = Date()
+            lastChecked = currentTime
             return
         }
         applySnapshot(updated)
-        lastChecked = Date()
+        lastChecked = currentTime
 
-        UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
-            let nextStatus: DeckPermissionStatus = switch settings.authorizationStatus {
-            case .authorized, .provisional: .granted
-            case .denied: .denied
-            case .notDetermined: .notDetermined
-            @unknown default: .notDetermined
-            }
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
+        probes.checkNotifications { [weak self] nextStatus in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.refreshGeneration == generation else { return }
                 var next = self.snapshot
                 next.notifications = nextStatus
                 self.applySnapshot(next)
@@ -238,10 +337,10 @@ enum DeckSigningStatus: Equatable, Sendable {
             } else {
                 openSystemSettings(for: .accessibility)
             }
-            refresh()
+            refresh(force: true)
 
         case .notifications:
-            guard Bundle.main.bundleIdentifier != nil else {
+            guard probes.hasBundleIdentifier() else {
                 openSystemSettings(for: .notifications)
                 return
             }
@@ -249,7 +348,7 @@ enum DeckSigningStatus: Equatable, Sendable {
                 UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { [weak self] allowed, error in
                     Task { @MainActor [weak self] in
                         guard let self else { return }
-                        self.refresh()
+                        self.refresh(force: true)
                         if allowed {
                             self.statusNote = "系统通知权限已授予。"
                             onGranted?()
@@ -320,7 +419,7 @@ enum DeckSigningStatus: Equatable, Sendable {
             let failedServices = failures
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                self.refresh()
+                self.refresh(force: true)
                 if failedServices.isEmpty {
                     self.statusNote = "已重置授权。请点击「立即授权」，重新允许 AgentDeck 使用辅助功能。"
                 } else {
