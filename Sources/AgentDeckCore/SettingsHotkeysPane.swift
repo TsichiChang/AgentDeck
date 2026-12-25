@@ -33,9 +33,7 @@ struct SettingsAutomationPane: View {
                         isOn: Binding(
                             get: { store.preferences.globalHotkeys },
                             set: { value in
-                                if store.edit(.hotkeys(value)) {
-                                    hotkeyCenter.sync()
-                                }
+                                _ = store.edit(.hotkeys(value))
                             }
                         )
                     )
@@ -169,7 +167,6 @@ struct SettingsAutomationPane: View {
             Button("取消", role: .cancel) {}
             Button("全部解除", role: .destructive) {
                 if store.edit(.clearAllHotkeys) {
-                    hotkeyCenter.sync()
                     navigation.showNotice("已清空全局快捷键")
                 }
             }

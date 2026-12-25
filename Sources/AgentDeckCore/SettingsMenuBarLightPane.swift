@@ -31,14 +31,10 @@ struct SettingsMenuBarLightPane: View {
     private var activePreviewState: AmbientStateKey {
         if let previewState { return previewState }
         let sig = MenuBarStatusSignature(snapshot: store.surfaceSnapshot)
-        switch sig.indicator.tone {
-        case .error: return .error
-        case .waiting: return .waitingInput
-        case .finished: return .finished
-        case .running: return .working
-        case .idle, .syncWarning:
-            return orderedActiveStates.first(where: { menuBarLighting.rule(for: $0).enabled }) ?? .working
+        if let key = sig.indicator.tone.ambientStateKey {
+            return key
         }
+        return orderedActiveStates.first(where: { menuBarLighting.rule(for: $0).enabled }) ?? .working
     }
 
     var body: some View {

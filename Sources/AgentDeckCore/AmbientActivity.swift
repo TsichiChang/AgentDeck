@@ -40,9 +40,29 @@ final class AmbientActivity: Equatable, Sendable {
         in normalized: AmbientLightingConfig,
         flashActive: (AmbientStateKey, Double) -> Bool = { _, _ in true }
     ) -> AmbientStateKey? {
+        Self.highestPriority(
+            in: normalized,
+            includeIdle: true,
+            requireEnabled: true,
+            isActive: { self.contains($0) },
+            flashActive: flashActive
+        )
+    }
+
+    /// Shared macro-state priority distiller for all single-state surfaces
+    /// (MADE90 ambient lightbar and macOS menu bar indicator/light strip).
+    static func highestPriority(
+        in normalized: AmbientLightingConfig,
+        includeIdle: Bool = true,
+        requireEnabled: Bool = true,
+        isActive: (AmbientStateKey) -> Bool,
+        flashActive: (AmbientStateKey, Double) -> Bool = { _, _ in true }
+    ) -> AmbientStateKey? {
         normalized.priorityOrder.first { key in
-            guard contains(key), let rule = normalized.rules[key.rawValue], rule.enabled else { return false }
-            return rule.style != .flash || flashActive(key, rule.flashBurstDuration)
+            if !includeIdle && key == .idle { return false }
+            guard isActive(key), let rule = normalized.rules[key.rawValue] else { return false }
+            if requireEnabled && !rule.enabled { return false }
+            return !requireEnabled || rule.style != .flash || flashActive(key, rule.flashBurstDuration)
         }
     }
 }

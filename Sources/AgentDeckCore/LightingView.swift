@@ -4,40 +4,124 @@ import SwiftUI
 
 /// Local software preview model that mirrors `Made90AmbientEngine` for smooth, real-time
 /// 201-LED previews even when no physical MADE90 keyboard is connected.
+/// Drives its animation loop on an explicit timer outside SwiftUI `body` evaluation so
+/// views read a pure `renderedOutput` snapshot without mutating state during layout/render.
 @MainActor
 final class LocalAmbientPreviewModel: ObservableObject {
     private var engine = Made90AmbientEngine()
-    private let origin = Date()
+    private let origin: Date
+    private var currentActivity: AmbientActivity = .empty
+    private var currentConfig: AmbientLightingConfig = .standard
+    private var isVisible = false
+    private var frameInterval: TimeInterval = 1.0 / 30.0
+    private var activeTimerInterval: TimeInterval?
+    nonisolated(unsafe) private var animationTimer: Timer?
+
+    @Published private(set) var renderedOutput: Made90AmbientOutput = .releaseNative(state: nil)
+    @Published private(set) var hasRendered = false
     @Published private(set) var isAnimating = false
 
-    func trigger(_ request: AmbientPreviewRequest, config: AmbientLightingConfig) {
-        let now = max(0, Date().timeIntervalSince(origin))
-        engine.startPreview(request, at: now, config: config)
-        isAnimating = true
-        objectWillChange.send()
+    init(origin: Date = Date()) {
+        self.origin = origin
     }
 
-    func shouldAnimate(activity: AmbientActivity, config: AmbientLightingConfig) -> Bool {
-        let now = max(0, Date().timeIntervalSince(origin))
-        engine.observe(activity, now: now)
-        return engine.needsAnimation(at: now, config: config)
+    deinit {
+        animationTimer?.invalidate()
     }
 
-    func renderFrame(at date: Date, activity: AmbientActivity, config: AmbientLightingConfig) -> Made90AmbientOutput {
-        let now = max(0, date.timeIntervalSince(origin))
+    func configure(
+        activity: AmbientActivity,
+        config: AmbientLightingConfig,
+        visible: Bool,
+        frameInterval: TimeInterval
+    ) {
+        currentActivity = activity
+        currentConfig = config
+        isVisible = visible
+        self.frameInterval = frameInterval
+
+        let now = elapsedSeconds()
         engine.observe(activity, now: now)
         let output = engine.render(at: now, config: config)
         let nextAnimating = engine.needsAnimation(at: now, config: config)
-        if nextAnimating != isAnimating {
-            Task { @MainActor [weak self] in
-                guard let self, self.isAnimating != nextAnimating else { return }
-                self.isAnimating = nextAnimating
-            }
+        applyRendered(output: output, animating: nextAnimating)
+        syncTimer()
+    }
+
+    func setVisible(_ visible: Bool) {
+        guard isVisible != visible else { return }
+        isVisible = visible
+        if visible {
+            stepNow()
+        } else {
+            stopTimer()
         }
-        return output
+    }
+
+    func trigger(_ request: AmbientPreviewRequest, config: AmbientLightingConfig) {
+        currentConfig = config
+        let now = elapsedSeconds()
+        engine.startPreview(request, at: now, config: config)
+        let output = engine.render(at: now, config: config)
+        let nextAnimating = engine.needsAnimation(at: now, config: config)
+        applyRendered(output: output, animating: nextAnimating)
+        syncTimer()
+    }
+
+    func stepNow(at date: Date = Date()) {
+        let now = max(0, date.timeIntervalSince(origin))
+        engine.observe(currentActivity, now: now)
+        let output = engine.render(at: now, config: currentConfig)
+        let nextAnimating = engine.needsAnimation(at: now, config: currentConfig)
+        applyRendered(output: output, animating: nextAnimating)
+        syncTimer()
     }
 
     var isPreviewActive: Bool { engine.isPreviewActive }
+    var hasActiveTimer: Bool { animationTimer != nil }
+
+    private func elapsedSeconds() -> Double {
+        max(0, Date().timeIntervalSince(origin))
+    }
+
+    private func applyRendered(output: Made90AmbientOutput, animating: Bool) {
+        if !hasRendered {
+            hasRendered = true
+        }
+        if renderedOutput != output {
+            renderedOutput = output
+        }
+        if isAnimating != animating {
+            isAnimating = animating
+        }
+    }
+
+    private func syncTimer() {
+        guard isVisible && isAnimating else {
+            stopTimer()
+            return
+        }
+        if activeTimerInterval == frameInterval, animationTimer != nil {
+            return
+        }
+        stopTimer()
+        activeTimerInterval = frameInterval
+        let timer = Timer(timeInterval: frameInterval, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            MainActor.assumeIsolated {
+                self.stepNow()
+            }
+        }
+        timer.tolerance = 0.004
+        animationTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func stopTimer() {
+        animationTimer?.invalidate()
+        animationTimer = nil
+        activeTimerInterval = nil
+    }
 }
 
 /// Dedicated lighting studio tab focused on low cognitive load & tactile optical feedback.
@@ -1117,7 +1201,7 @@ private struct AmbientLivePreviewHeader: View {
     let onReset: () -> Void
     let canDemo: Bool
 
-    private var mirrorsKeyboard: Bool { live.snapshot.hardwareActive && live.snapshot.rgb != nil }
+    private var mirrorsKeyboard: Bool { live.hardwareActive && live.hasHardwareFrame }
 
     var body: some View {
         HStack(spacing: 10) {
@@ -1134,7 +1218,7 @@ private struct AmbientLivePreviewHeader: View {
                     .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(.white)
 
-                Text(mirrorsKeyboard ? live.snapshot.label : (localActive ? "本地预览" : "已关闭"))
+                Text(mirrorsKeyboard ? live.label : (localActive ? "本地预览" : "已关闭"))
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(Color.white.opacity(0.75))
                     .padding(.horizontal, 8)
@@ -1197,8 +1281,9 @@ private struct AmbientLivePreviewHeader: View {
 }
 
 /// Renders the exact 201-LED (3 rows: 68 + 65 + 68) optical diffuser lightbar.
-/// Displays the exact hardware RGB buffer when MADE90 0xFF60 is active, and seamlessly
-/// renders a live local `Made90AmbientEngine` simulation otherwise while the window is visible.
+/// Observes only low-frequency `AmbientLiveState` status at the shell level and delegates
+/// 25 Hz RGB updates to a dedicated child canvas, avoiding eager local simulator allocation
+/// when hardware mirroring or an injected `localPreview` is already active.
 struct AmbientLightBarView: View {
     @Environment(\.deckWindowVisible) private var windowVisible
     @ObservedObject var live: AmbientLiveState
@@ -1209,12 +1294,6 @@ struct AmbientLightBarView: View {
     var showFallbackLabel: Bool = false
     var showBezel: Bool = true
     var ambientGlow: Bool = false
-
-    @StateObject private var fallbackSimulator = LocalAmbientPreviewModel()
-
-    private var activeSimulator: LocalAmbientPreviewModel {
-        localPreview ?? fallbackSimulator
-    }
 
     private var cornerRadius: CGFloat {
         height > 20 ? 9 : (height > 12 ? 6.5 : 5)
@@ -1229,34 +1308,247 @@ struct AmbientLightBarView: View {
         let fallbackHex = snapshot.macroColorHex
         let config = lightingOverride ?? snapshot.lighting
         let activity = snapshot.ambientActivity
+
         Group {
-            if let rgb = live.snapshot.rgb, rgb.count == Made90Geometry.ambientLampCount * 3 {
-                opticalBar(rgb: rgb, overlayLabel: nil)
+            if live.hasHardwareFrame {
+                HardwareAmbientLightBarCanvas(
+                    frame: live.frame,
+                    fallbackLabel: config.inactiveLightBarLabel,
+                    height: height,
+                    cornerRadius: cornerRadius,
+                    showFallbackLabel: showFallbackLabel,
+                    showBezel: showBezel,
+                    ambientGlow: ambientGlow
+                )
             } else if !windowVisible, ambientEnabled, let fallbackHex {
-                opticalBar(rgb: Self.solidRGB(fallbackHex), overlayLabel: nil)
+                AmbientLightBarOpticalCanvas(
+                    rgb: AmbientLightBarOpticalCanvas.solidRGB(fallbackHex),
+                    overlayLabel: nil,
+                    height: height,
+                    cornerRadius: cornerRadius,
+                    showFallbackLabel: showFallbackLabel,
+                    showBezel: showBezel,
+                    ambientGlow: ambientGlow
+                )
             } else if ambientEnabled {
-                let paused = !windowVisible || !(activeSimulator.isAnimating || activeSimulator.shouldAnimate(activity: activity, config: config))
-                TimelineView(.animation(minimumInterval: frameInterval, paused: paused)) { context in
-                    let output = activeSimulator.renderFrame(at: context.date, activity: activity, config: config)
-                    switch output {
-                    case .frame(_, _, let rgb):
-                        if paused, Self.isNearlyBlack(rgb), let fallbackHex {
-                            opticalBar(rgb: Self.solidRGB(fallbackHex), overlayLabel: nil)
-                        } else {
-                            opticalBar(rgb: rgb, overlayLabel: nil)
-                        }
-                    case .releaseNative:
-                        nativeFallbackBar(label: config.inactiveLightBarLabel)
-                    }
+                if let localPreview {
+                    LocalSimulatedLightBarView(
+                        simulator: localPreview,
+                        activity: activity,
+                        config: config,
+                        fallbackHex: fallbackHex,
+                        windowVisible: windowVisible,
+                        frameInterval: frameInterval,
+                        height: height,
+                        cornerRadius: cornerRadius,
+                        showFallbackLabel: showFallbackLabel,
+                        showBezel: showBezel,
+                        ambientGlow: ambientGlow
+                    )
+                } else {
+                    OwnedLocalSimulatedLightBarView(
+                        activity: activity,
+                        config: config,
+                        fallbackHex: fallbackHex,
+                        windowVisible: windowVisible,
+                        frameInterval: frameInterval,
+                        height: height,
+                        cornerRadius: cornerRadius,
+                        showFallbackLabel: showFallbackLabel,
+                        showBezel: showBezel,
+                        ambientGlow: ambientGlow
+                    )
                 }
             } else {
-                nativeFallbackBar(label: config.inactiveLightBarLabel)
+                AmbientLightBarNativeFallback(
+                    label: config.inactiveLightBarLabel,
+                    height: height,
+                    cornerRadius: cornerRadius,
+                    showFallbackLabel: showFallbackLabel,
+                    showBezel: showBezel
+                )
             }
         }
-        .accessibilityLabel("灯带状态 \(live.snapshot.label)")
+        .accessibilityLabel("灯带状态 \(live.label)")
     }
+}
 
-    private func opticalBar(rgb: [UInt8], overlayLabel: String?) -> some View {
+private struct HardwareAmbientLightBarCanvas: View {
+    @ObservedObject var frame: AmbientLiveFrameState
+    let fallbackLabel: String
+    let height: CGFloat
+    let cornerRadius: CGFloat
+    let showFallbackLabel: Bool
+    let showBezel: Bool
+    let ambientGlow: Bool
+
+    var body: some View {
+        if let rgb = frame.rgb, rgb.count == Made90Geometry.ambientLampCount * 3 {
+            AmbientLightBarOpticalCanvas(
+                rgb: rgb,
+                overlayLabel: nil,
+                height: height,
+                cornerRadius: cornerRadius,
+                showFallbackLabel: showFallbackLabel,
+                showBezel: showBezel,
+                ambientGlow: ambientGlow
+            )
+        } else {
+            AmbientLightBarNativeFallback(
+                label: fallbackLabel,
+                height: height,
+                cornerRadius: cornerRadius,
+                showFallbackLabel: showFallbackLabel,
+                showBezel: showBezel
+            )
+        }
+    }
+}
+
+/// Only instantiated when software preview is active without an injected `localPreview`.
+private struct OwnedLocalSimulatedLightBarView: View {
+    @StateObject private var simulator = LocalAmbientPreviewModel()
+    let activity: AmbientActivity
+    let config: AmbientLightingConfig
+    let fallbackHex: String?
+    let windowVisible: Bool
+    let frameInterval: Double
+    let height: CGFloat
+    let cornerRadius: CGFloat
+    let showFallbackLabel: Bool
+    let showBezel: Bool
+    let ambientGlow: Bool
+
+    var body: some View {
+        LocalSimulatedLightBarView(
+            simulator: simulator,
+            activity: activity,
+            config: config,
+            fallbackHex: fallbackHex,
+            windowVisible: windowVisible,
+            frameInterval: frameInterval,
+            height: height,
+            cornerRadius: cornerRadius,
+            showFallbackLabel: showFallbackLabel,
+            showBezel: showBezel,
+            ambientGlow: ambientGlow
+        )
+    }
+}
+
+private struct LocalSimulatedLightBarView: View {
+    @ObservedObject var simulator: LocalAmbientPreviewModel
+    let activity: AmbientActivity
+    let config: AmbientLightingConfig
+    let fallbackHex: String?
+    let windowVisible: Bool
+    let frameInterval: Double
+    let height: CGFloat
+    let cornerRadius: CGFloat
+    let showFallbackLabel: Bool
+    let showBezel: Bool
+    let ambientGlow: Bool
+
+    var body: some View {
+        Group {
+            if !simulator.hasRendered {
+                if let fallbackHex {
+                    AmbientLightBarOpticalCanvas(
+                        rgb: AmbientLightBarOpticalCanvas.solidRGB(fallbackHex),
+                        overlayLabel: nil,
+                        height: height,
+                        cornerRadius: cornerRadius,
+                        showFallbackLabel: showFallbackLabel,
+                        showBezel: showBezel,
+                        ambientGlow: ambientGlow
+                    )
+                } else {
+                    AmbientLightBarNativeFallback(
+                        label: config.inactiveLightBarLabel,
+                        height: height,
+                        cornerRadius: cornerRadius,
+                        showFallbackLabel: showFallbackLabel,
+                        showBezel: showBezel
+                    )
+                }
+            } else {
+                switch simulator.renderedOutput {
+                case .frame(_, _, let rgb):
+                    if !simulator.isAnimating, AmbientLightBarOpticalCanvas.isNearlyBlack(rgb), let fallbackHex {
+                        AmbientLightBarOpticalCanvas(
+                            rgb: AmbientLightBarOpticalCanvas.solidRGB(fallbackHex),
+                            overlayLabel: nil,
+                            height: height,
+                            cornerRadius: cornerRadius,
+                            showFallbackLabel: showFallbackLabel,
+                            showBezel: showBezel,
+                            ambientGlow: ambientGlow
+                        )
+                    } else {
+                        AmbientLightBarOpticalCanvas(
+                            rgb: rgb,
+                            overlayLabel: nil,
+                            height: height,
+                            cornerRadius: cornerRadius,
+                            showFallbackLabel: showFallbackLabel,
+                            showBezel: showBezel,
+                            ambientGlow: ambientGlow
+                        )
+                    }
+                case .releaseNative:
+                    AmbientLightBarNativeFallback(
+                        label: config.inactiveLightBarLabel,
+                        height: height,
+                        cornerRadius: cornerRadius,
+                        showFallbackLabel: showFallbackLabel,
+                        showBezel: showBezel
+                    )
+                }
+            }
+        }
+        .onAppear {
+            simulator.configure(
+                activity: activity,
+                config: config,
+                visible: windowVisible,
+                frameInterval: frameInterval
+            )
+        }
+        .onChange(of: activity) { _, nextActivity in
+            simulator.configure(
+                activity: nextActivity,
+                config: config,
+                visible: windowVisible,
+                frameInterval: frameInterval
+            )
+        }
+        .onChange(of: config) { _, nextConfig in
+            simulator.configure(
+                activity: activity,
+                config: nextConfig,
+                visible: windowVisible,
+                frameInterval: frameInterval
+            )
+        }
+        .onChange(of: windowVisible) { _, visible in
+            simulator.setVisible(visible)
+        }
+        .onDisappear {
+            simulator.setVisible(false)
+        }
+    }
+}
+
+private struct AmbientLightBarOpticalCanvas: View {
+    let rgb: [UInt8]
+    let overlayLabel: String?
+    let height: CGFloat
+    let cornerRadius: CGFloat
+    let showFallbackLabel: Bool
+    let showBezel: Bool
+    let ambientGlow: Bool
+
+    var body: some View {
         let uniform = Self.uniformColor(rgb)
         let bloomColor = uniform ?? Self.averageColor(rgb)
         let inner = ZStack {
@@ -1315,7 +1607,7 @@ struct AmbientLightBarView: View {
             y: height > 18 ? 4 : 2
         )
 
-        return Group {
+        Group {
             if showBezel {
                 inner
                     .padding(3)
@@ -1337,54 +1629,14 @@ struct AmbientLightBarView: View {
         }
     }
 
-    private func nativeFallbackBar(label: String) -> some View {
-        let inner = ZStack {
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [
-                            Color(red: 0.11, green: 0.13, blue: 0.18),
-                            Color(red: 0.08, green: 0.10, blue: 0.14)
-                        ],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                )
-            if showFallbackLabel {
-                HStack(spacing: 6) {
-                    Image(systemName: "keyboard")
-                        .font(.system(size: 11))
-                    Text(label)
-                        .font(.system(size: 11.5, weight: .medium))
-                }
-                .foregroundStyle(Color.white.opacity(0.55))
-            }
-        }
-        .frame(height: height)
-        .overlay(
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.8)
-        )
-
-        return Group {
-            if showBezel {
-                inner
-                    .padding(3.5)
-                    .background(DeckPalette.hardwareStage, in: RoundedRectangle(cornerRadius: cornerRadius + 3.5, style: .continuous))
-            } else {
-                inner
-            }
-        }
-    }
-
-    private static func solidRGB(_ hex: String) -> [UInt8] {
+    static func solidRGB(_ hex: String) -> [UInt8] {
         (try? Made90AmbientFrame.solid(hex: hex).rgbBytes)
             ?? Made90AmbientFrame.solid(Made90Color(r: 0x51, g: 0x56, b: 0x5F)).rgbBytes
     }
 
     private static let srgbColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 
-    private static func isNearlyBlack(_ rgb: [UInt8]) -> Bool {
+    static func isNearlyBlack(_ rgb: [UInt8]) -> Bool {
         guard !rgb.isEmpty else { return true }
         var maxChannel: UInt8 = 0
         for byte in rgb {
@@ -1483,5 +1735,53 @@ struct AmbientLightBarView: View {
             shouldInterpolate: true,
             intent: .defaultIntent
         )
+    }
+}
+
+private struct AmbientLightBarNativeFallback: View {
+    let label: String
+    let height: CGFloat
+    let cornerRadius: CGFloat
+    let showFallbackLabel: Bool
+    let showBezel: Bool
+
+    var body: some View {
+        let inner = ZStack {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.11, green: 0.13, blue: 0.18),
+                            Color(red: 0.08, green: 0.10, blue: 0.14)
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                )
+            if showFallbackLabel {
+                HStack(spacing: 6) {
+                    Image(systemName: "keyboard")
+                        .font(.system(size: 11))
+                    Text(label)
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .foregroundStyle(Color.white.opacity(0.55))
+            }
+        }
+        .frame(height: height)
+        .overlay(
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.8)
+        )
+
+        Group {
+            if showBezel {
+                inner
+                    .padding(3.5)
+                    .background(DeckPalette.hardwareStage, in: RoundedRectangle(cornerRadius: cornerRadius + 3.5, style: .continuous))
+            } else {
+                inner
+            }
+        }
     }
 }

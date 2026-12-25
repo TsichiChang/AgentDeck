@@ -129,9 +129,43 @@ public final class NoopHotkeyPlatformBackend: HotkeyPlatformBackend {
 /// `PushSymbolicHotKeyMode`/`PopSymbolicHotKeyMode`) and `NSEvent.addLocalMonitorForEvents`.
 @MainActor
 public final class MacHotkeyPlatformBackend: HotkeyPlatformBackend {
+    /// Thread-safe weak owner box bridged into Carbon's `InstallEventHandler` `userData`.
+    /// Retained by Carbon for the handler's lifetime and strongly captured by any in-flight
+    /// `DispatchQueue.main.async` press dispatch so backend deallocation can never cause a UAF.
+    final class CallbackBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private weak var owner: MacHotkeyPlatformBackend?
+
+        init(owner: MacHotkeyPlatformBackend) {
+            self.owner = owner
+        }
+
+        func invalidate() {
+            lock.lock()
+            owner = nil
+            lock.unlock()
+        }
+
+        func snapshotOwner() -> MacHotkeyPlatformBackend? {
+            lock.lock()
+            defer { lock.unlock() }
+            return owner
+        }
+
+        func dispatchPress(token: HotkeyRegistrationToken) {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self.snapshotOwner()?.onHotKeyPressed?(token)
+                }
+            }
+        }
+    }
+
     private static let signature: OSType = 0x4147_444B // 'AGDK'
     public var onHotKeyPressed: ((HotkeyRegistrationToken) -> Void)?
     nonisolated(unsafe) private var handlerRef: EventHandlerRef?
+    nonisolated(unsafe) private var handlerContext: UnsafeMutableRawPointer?
+    nonisolated(unsafe) private var callbackBox: CallbackBox?
     nonisolated(unsafe) private var refsByToken: [HotkeyRegistrationToken: EventHotKeyRef] = [:]
     nonisolated(unsafe) private var symbolicModeToken: UnsafeMutableRawPointer?
     nonisolated(unsafe) private var keyDownMonitor: Any?
@@ -145,11 +179,35 @@ public final class MacHotkeyPlatformBackend: HotkeyPlatformBackend {
         for (_, ref) in refsByToken {
             UnregisterEventHotKey(ref)
         }
+        callbackBox?.invalidate()
+        callbackBox = nil
         if let handlerRef {
             RemoveEventHandler(handlerRef)
         }
+        if let handlerContext {
+            Unmanaged<CallbackBox>.fromOpaque(handlerContext).release()
+        }
         if let monitor = keyDownMonitor {
             NSEvent.removeMonitor(monitor)
+        }
+    }
+
+    func makeCallbackBoxForTesting() -> CallbackBox {
+        let box = CallbackBox(owner: self)
+        callbackBox = box
+        return box
+    }
+
+    private func removeEventHandler() {
+        callbackBox?.invalidate()
+        callbackBox = nil
+        if let handlerRef {
+            RemoveEventHandler(handlerRef)
+            self.handlerRef = nil
+        }
+        if let handlerContext {
+            self.handlerContext = nil
+            Unmanaged<CallbackBox>.fromOpaque(handlerContext).release()
         }
     }
 
@@ -159,6 +217,8 @@ public final class MacHotkeyPlatformBackend: HotkeyPlatformBackend {
             eventClass: OSType(kEventClassKeyboard),
             eventKind: UInt32(kEventHotKeyPressed)
         )
+        let box = CallbackBox(owner: self)
+        let retainedPtr = Unmanaged.passRetained(box).toOpaque()
         var installed: EventHandlerRef?
         let status = InstallEventHandler(
             GetApplicationEventTarget(),
@@ -177,24 +237,22 @@ public final class MacHotkeyPlatformBackend: HotkeyPlatformBackend {
                 guard err == noErr, hotKeyID.signature == MacHotkeyPlatformBackend.signature else {
                     return OSStatus(eventNotHandledErr)
                 }
-                let rawContext = UInt(bitPattern: context)
-                let token = hotKeyID.id
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        guard let ptr = UnsafeMutableRawPointer(bitPattern: rawContext) else { return }
-                        let owner = Unmanaged<MacHotkeyPlatformBackend>.fromOpaque(ptr).takeUnretainedValue()
-                        owner.onHotKeyPressed?(token)
-                    }
-                }
+                let callbackBox = Unmanaged<CallbackBox>.fromOpaque(context).takeUnretainedValue()
+                callbackBox.dispatchPress(token: hotKeyID.id)
                 return noErr
             },
             1,
             &spec,
-            Unmanaged.passUnretained(self).toOpaque(),
+            retainedPtr,
             &installed
         )
         if status == noErr {
             handlerRef = installed
+            handlerContext = retainedPtr
+            callbackBox = box
+        } else {
+            box.invalidate()
+            Unmanaged<CallbackBox>.fromOpaque(retainedPtr).release()
         }
         return status
     }
@@ -235,10 +293,7 @@ public final class MacHotkeyPlatformBackend: HotkeyPlatformBackend {
             UnregisterEventHotKey(ref)
         }
         refsByToken.removeAll()
-        if let handlerRef {
-            RemoveEventHandler(handlerRef)
-            self.handlerRef = nil
-        }
+        removeEventHandler()
     }
 
     public func enabledSymbolicHotKeys() -> [SystemSymbolicHotKey] {
@@ -317,6 +372,8 @@ public final class HotkeyCenter: ObservableObject {
     private var tokenByTarget: [DeckHotkeyTarget: HotkeyRegistrationToken] = [:]
     private var comboByToken: [HotkeyRegistrationToken: HotkeyKeyCombo] = [:]
     private var nextToken: HotkeyRegistrationToken = 1
+    private var suppressSyncDepth: Int = 0
+    private(set) var syncExecutionCount: Int = 0
 
     public var onSummonQuickSwitcher: (() -> Void)?
     public var onToggleDashboard: (() -> Void)?
@@ -560,6 +617,12 @@ public final class HotkeyCenter: ObservableObject {
         return nil
     }
 
+    private func withSuppressedSync<T>(_ body: () -> T) -> T {
+        suppressSyncDepth += 1
+        defer { suppressSyncDepth -= 1 }
+        return body()
+    }
+
     @discardableResult
     public func bind(_ shortcut: HotkeyShortcut?, to target: DeckHotkeyTarget) -> HotkeyBindOutcome {
         let targetTitle = title(for: target)
@@ -569,7 +632,9 @@ public final class HotkeyCenter: ObservableObject {
 
         guard let shortcut else {
             issuesByTarget.removeValue(forKey: target)
-            applyShortcutInPreferences(nil, for: target)
+            withSuppressedSync {
+                applyShortcutInPreferences(nil, for: target)
+            }
             sync()
             let msg = "已解除「\(targetTitle)」快捷键绑定。"
             lastFeedback = msg
@@ -585,16 +650,20 @@ public final class HotkeyCenter: ObservableObject {
         }
 
         let previousShortcut = currentShortcut(for: target)
-        if !store.preferences.globalHotkeys {
-            _ = store.edit(.hotkeys(true))
+        withSuppressedSync {
+            if !store.preferences.globalHotkeys {
+                _ = store.edit(.hotkeys(true))
+            }
+            applyShortcutInPreferences(shortcut, for: target)
         }
-        applyShortcutInPreferences(shortcut, for: target)
         issuesByTarget.removeValue(forKey: target)
         sync()
 
         if let registrationIssue = issuesByTarget[target] {
             // Revert un-registrable binding so failed shortcut isn't persisted as active, while retaining the error badge
-            applyShortcutInPreferences(previousShortcut, for: target)
+            withSuppressedSync {
+                applyShortcutInPreferences(previousShortcut, for: target)
+            }
             sync(preservingIssueFor: target, issue: registrationIssue)
             lastFeedback = registrationIssue.message
             store.hotkeyMessage = registrationIssue.message
@@ -617,6 +686,8 @@ public final class HotkeyCenter: ObservableObject {
         preservingIssueFor preservedTarget: DeckHotkeyTarget? = nil,
         issue preservedIssue: HotkeyConflictKind? = nil
     ) {
+        guard suppressSyncDepth == 0 else { return }
+        syncExecutionCount += 1
         guard !isRecordingSuspended else {
             unregisterAll()
             if let preservedTarget, let preservedIssue {

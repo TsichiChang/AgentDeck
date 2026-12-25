@@ -8,22 +8,21 @@ struct MenuBarLight: Equatable, Sendable {
     let brightness: Double
     let transition: Double
 
-    init?(tone: MenuBarSemanticTone, lighting: AmbientLightingConfig) {
-        let key: AmbientStateKey
-        switch tone {
-        case .error: key = .error
-        case .waiting: key = .waitingInput
-        case .running: key = .working
-        case .finished: key = .finished
-        case .idle, .syncWarning: return nil
-        }
-        let rule = lighting.rule(for: key)
-        guard rule.enabled else { return nil }
+    init?(state key: AmbientStateKey, lighting: AmbientLightingConfig) {
+        guard key != .idle else { return nil }
+        let normalized = lighting.normalized()
+        let rule = normalized.rule(for: key)
+        guard rule.enabled, rule.style != .releaseNative else { return nil }
         self.rule = rule
-        brightness = lighting.brightness
+        brightness = normalized.brightness
         let urgent = key == .error || key == .waitingInput
-        let duration = urgent ? lighting.urgentTransitionSeconds : lighting.transitionSeconds
-        transition = lighting.transitionCurve == .none ? 0 : duration
+        let duration = urgent ? normalized.urgentTransitionSeconds : normalized.transitionSeconds
+        transition = normalized.transitionCurve == .none ? 0 : duration
+    }
+
+    init?(tone: MenuBarSemanticTone, lighting: AmbientLightingConfig) {
+        guard let key = tone.ambientStateKey else { return nil }
+        self.init(state: key, lighting: lighting)
     }
 }
 
@@ -34,6 +33,11 @@ final class MenuBarLightController: NSObject {
     private var reduceMotion = false
     var isVisible: Bool { !panels.isEmpty }
     var visibilityChanged: (() -> Void)?
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+    }
 
     func update(_ next: MenuBarLight?) {
         guard next != light else { return }

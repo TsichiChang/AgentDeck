@@ -61,6 +61,7 @@ public final class QuickSwitcherModel: ObservableObject, DisplaySurface {
     @Published public private(set) var results: [Item] = []
     @Published public private(set) var selectedSessionID: String?
     @Published public private(set) var statusHint: String?
+    @Published public private(set) var focusTrigger: Int = 0
 
     private var preferencesCancellable: AnyCancellable?
 
@@ -103,6 +104,7 @@ public final class QuickSwitcherModel: ObservableObject, DisplaySurface {
             rebuildResults()
         }
         selectedSessionID = results.first?.id
+        focusTrigger &+= 1
     }
 
     public func toggleScope() {
@@ -317,15 +319,26 @@ final class QuickSwitcherPanelController: NSObject {
     private let visibility = DeckWindowVisibility(isVisible: false)
     private var panel: QuickSwitcherPanel?
     private var hostingController: NSHostingController<QuickSwitcherView>?
-    private var globalMouseMonitor: Any?
-    private var localKeyMonitor: Any?
-    private var workspaceObserver: NSObjectProtocol?
-    private var focusTrigger: Int = 0
+    nonisolated(unsafe) private var globalMouseMonitor: Any?
+    nonisolated(unsafe) private var localKeyMonitor: Any?
+    nonisolated(unsafe) private var workspaceObserver: NSObjectProtocol?
     var onVisibilityChanged: ((Bool) -> Void)?
 
     init(store: DeckStore) {
         self.model = QuickSwitcherModel(store: store)
         super.init()
+    }
+
+    deinit {
+        if let globalMouseMonitor {
+            NSEvent.removeMonitor(globalMouseMonitor)
+        }
+        if let localKeyMonitor {
+            NSEvent.removeMonitor(localKeyMonitor)
+        }
+        if let workspaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
+        }
     }
 
     var isVisible: Bool {
@@ -345,8 +358,6 @@ final class QuickSwitcherPanelController: NSObject {
         guard let panel else { return }
 
         model.resetForPresentation()
-        focusTrigger &+= 1
-        updateRootView()
 
         let size = NSSize(width: 596, height: 428)
         panel.setFrame(centeredTopThirdFrame(size: size), display: true)
@@ -376,15 +387,10 @@ final class QuickSwitcherPanelController: NSObject {
         self.panel = created
     }
 
-    private func updateRootView() {
-        hostingController?.rootView = makeView()
-    }
-
     private func makeView() -> QuickSwitcherView {
         QuickSwitcherView(
             model: model,
             visibility: visibility,
-            focusTrigger: focusTrigger,
             onActivateItem: { [weak self] item in
                 self?.activateItem(item)
             },
@@ -578,7 +584,6 @@ struct QuickSwitcherView: View {
     @Environment(\.colorScheme) private var scheme
     @ObservedObject var model: QuickSwitcherModel
     @ObservedObject var visibility: DeckWindowVisibility
-    let focusTrigger: Int
     let onActivateItem: (QuickSwitcherModel.Item) -> Void
     let onClose: () -> Void
     @AppStorage("agentdeck.appearance") private var appearanceRaw = DeckAppearance.system.rawValue
@@ -653,7 +658,7 @@ struct QuickSwitcherView: View {
             AutoFocusingSearchField(
                 text: $model.query,
                 placeholder: "搜索会话、工作区或应用…",
-                focusTrigger: focusTrigger
+                focusTrigger: model.focusTrigger
             )
             .frame(maxWidth: .infinity, minHeight: 24, maxHeight: 24)
 
@@ -863,20 +868,31 @@ public final class CommandConfirmationPanelController: NSObject {
     private let store: DeckStore
     private var panel: QuickSwitcherPanel?
     private var hostingController: NSHostingController<AnyView>?
-    private var intentCancellable: AnyCancellable?
+    nonisolated(unsafe) private var intentCancellable: AnyCancellable?
     private var activeIntent: ActionIntent?
-    private var localKeyMonitor: Any?
-    private var globalMouseMonitor: Any?
-    private var localMouseMonitor: Any?
+    nonisolated(unsafe) private var localKeyMonitor: Any?
+    nonisolated(unsafe) private var globalMouseMonitor: Any?
+    nonisolated(unsafe) private var localMouseMonitor: Any?
+
+    var hasActiveStoreSubscription: Bool {
+        intentCancellable != nil
+    }
 
     public init(store: DeckStore) {
         self.store = store
         super.init()
-        intentCancellable = store.objectWillChange.sink { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.isVisible, self.store.intent == nil else { return }
-                self.close()
-            }
+    }
+
+    deinit {
+        intentCancellable?.cancel()
+        if let localKeyMonitor {
+            NSEvent.removeMonitor(localKeyMonitor)
+        }
+        if let globalMouseMonitor {
+            NSEvent.removeMonitor(globalMouseMonitor)
+        }
+        if let localMouseMonitor {
+            NSEvent.removeMonitor(localMouseMonitor)
         }
     }
 
@@ -987,6 +1003,15 @@ public final class CommandConfirmationPanelController: NSObject {
     private func installMonitors() {
         removeMonitors()
 
+        // Observe store changes strictly while the confirmation sheet is open so background
+        // monitor ticks do not spawn tasks at rest.
+        intentCancellable = store.objectWillChange.sink { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isVisible, self.store.intent == nil else { return }
+                self.close()
+            }
+        }
+
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
             guard let self, self.isVisible, let panel = self.panel, event.window === panel else {
                 return event
@@ -1018,6 +1043,8 @@ public final class CommandConfirmationPanelController: NSObject {
     }
 
     private func removeMonitors() {
+        intentCancellable?.cancel()
+        intentCancellable = nil
         if let localKeyMonitor {
             NSEvent.removeMonitor(localKeyMonitor)
             self.localKeyMonitor = nil

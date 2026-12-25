@@ -11,18 +11,23 @@ public struct MenuBarStatusSignature: Equatable, Sendable {
     public let style: MenuBarDisplayStyle
     public let ambientActive: Bool
     public let priorityOrder: [AmbientStateKey]
+    private let resolvedIndicatorState: AmbientStateKey?
     private(set) var lightBar: MenuBarLight?
+
+    private func count(for key: AmbientStateKey) -> Int {
+        switch key {
+        case .error: errors
+        case .waitingInput: pending
+        case .finished: finished
+        case .working: running
+        case .idle: 0
+        }
+    }
 
     /// The menu icon, count badge, light strip, and Settings previews always follow the same priority order.
     var indicator: (tone: MenuBarSemanticTone, count: Int) {
-        for key in priorityOrder {
-            switch key {
-            case .error where errors > 0: return (.error, errors)
-            case .waitingInput where pending > 0: return (.waiting, pending)
-            case .finished where finished > 0: return (.finished, finished)
-            case .working where running > 0: return (.running, running)
-            case .error, .waitingInput, .finished, .working, .idle: break
-            }
+        if let state = resolvedIndicatorState {
+            return (MenuBarSemanticTone(ambientState: state), count(for: state))
         }
         return (hasSyncError ? .syncWarning : .idle, 0)
     }
@@ -47,12 +52,46 @@ public struct MenuBarStatusSignature: Equatable, Sendable {
         self.hasSyncError = hasSyncError
         self.style = style
         self.ambientActive = ambientActive
-        let resolvedOrder = priorityOrder
-            ?? lighting?.normalized().priorityOrder
-            ?? AmbientLightingConfig.defaultPriorityOrder
-        self.priorityOrder = resolvedOrder
-        if style == .lightBar, let lighting {
-            lightBar = MenuBarLight(tone: indicator.tone, lighting: lighting)
+
+        var effectiveConfig = (lighting ?? .standard).normalized()
+        if let priorityOrder {
+            effectiveConfig.priorityOrder = priorityOrder
+            effectiveConfig = effectiveConfig.normalized()
+        }
+        self.priorityOrder = effectiveConfig.priorityOrder
+
+        let isActive: (AmbientStateKey) -> Bool = { key in
+            switch key {
+            case .error: errors > 0
+            case .waitingInput: pending > 0
+            case .finished: finished > 0
+            case .working: running > 0
+            case .idle: false
+            }
+        }
+
+        // Route macro light priority through AmbientActivity so disabling a higher-priority
+        // rule (e.g. .error) cleanly falls through to the next enabled active state instead of
+        // blanking the menu bar strip. When all active states are disabled, fall back to the
+        // highest-priority active state for the icon/badge while keeping lightBar nil.
+        let enabledState: AmbientStateKey? = lighting != nil
+            ? AmbientActivity.highestPriority(
+                in: effectiveConfig,
+                includeIdle: false,
+                requireEnabled: true,
+                isActive: isActive
+            )
+            : nil
+        let fallbackState = AmbientActivity.highestPriority(
+            in: effectiveConfig,
+            includeIdle: false,
+            requireEnabled: false,
+            isActive: isActive
+        )
+        self.resolvedIndicatorState = enabledState ?? fallbackState
+
+        if style == .lightBar, lighting != nil, let enabledState {
+            lightBar = MenuBarLight(state: enabledState, lighting: effectiveConfig)
         }
     }
 
@@ -79,6 +118,26 @@ public enum MenuBarSemanticTone: Equatable, Sendable {
     case finished
     case syncWarning
     case idle
+
+    public init(ambientState: AmbientStateKey) {
+        switch ambientState {
+        case .error: self = .error
+        case .waitingInput: self = .waiting
+        case .working: self = .running
+        case .finished: self = .finished
+        case .idle: self = .idle
+        }
+    }
+
+    public var ambientStateKey: AmbientStateKey? {
+        switch self {
+        case .error: .error
+        case .waiting: .waitingInput
+        case .running: .working
+        case .finished: .finished
+        case .idle, .syncWarning: nil
+        }
+    }
 
     var dotColor: NSColor? {
         switch self {
@@ -238,13 +297,25 @@ final class MenuBarController: NSObject, DisplaySurface {
     private var panel: MenuBarPanel?
     private var hostingController: TopAnchoredHostingController<MenuBarPopoverView>?
     private var lastSignature: MenuBarStatusSignature?
-    private var globalEventMonitor: Any?
-    private var localEventMonitor: Any?
-    private var workspaceObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var globalEventMonitor: Any?
+    nonisolated(unsafe) private var localEventMonitor: Any?
+    nonisolated(unsafe) private var workspaceObserver: NSObjectProtocol?
     private var panelOpenDate: Date = .distantPast
     private var panelAnimationToken = 0
     var onVisibilityChanged: ((Bool) -> Void)?
     var isPinned: Bool { interaction.isPinned }
+
+    deinit {
+        if let globalEventMonitor {
+            NSEvent.removeMonitor(globalEventMonitor)
+        }
+        if let localEventMonitor {
+            NSEvent.removeMonitor(localEventMonitor)
+        }
+        if let workspaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
+        }
+    }
 
     init(store: DeckStore, permissions: DeckPermissionsMonitor, updater: AppUpdater, actions: Actions) {
         self.store = store
@@ -558,7 +629,7 @@ final class MenuBarController: NSObject, DisplaySurface {
                                     self.actions.prepareCommand(session, prompt)
                                     return nil
                                 }
-                            } else if let target = self.interaction.focusedSession() {
+                            } else if let target = self.interaction.focusedSession(in: self.store) {
                                 self.closePanel()
                                 self.actions.inspectSession(target)
                                 return nil
@@ -571,13 +642,13 @@ final class MenuBarController: NSObject, DisplaySurface {
                 if !isEditingText && !mods.contains(.command) && !mods.contains(.option) {
                     switch event.keyCode {
                     case 125: // Down Arrow
-                        self.interaction.moveFocus(by: 1)
+                        self.interaction.moveFocus(by: 1, store: self.store)
                         return nil
                     case 126: // Up Arrow
-                        self.interaction.moveFocus(by: -1)
+                        self.interaction.moveFocus(by: -1, store: self.store)
                         return nil
                     case 36, 76: // Return / Enter
-                        if let target = self.interaction.focusedSession() {
+                        if let target = self.interaction.focusedSession(in: self.store) {
                             self.store.openSession(target)
                             if !self.isPinned { self.closePanel() }
                             return nil
@@ -595,10 +666,10 @@ final class MenuBarController: NSObject, DisplaySurface {
                     default:
                         if mods.contains(.control), let ch = event.charactersIgnoringModifiers?.lowercased() {
                             if ch == "n" {
-                                self.interaction.moveFocus(by: 1)
+                                self.interaction.moveFocus(by: 1, store: self.store)
                                 return nil
                             } else if ch == "p" {
-                                self.interaction.moveFocus(by: -1)
+                                self.interaction.moveFocus(by: -1, store: self.store)
                                 return nil
                             }
                         }

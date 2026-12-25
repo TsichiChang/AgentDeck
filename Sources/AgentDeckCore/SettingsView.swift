@@ -77,7 +77,7 @@ struct SettingsWindowView: View {
         }
     }
 
-    // MARK: - Keyboard Shortcuts (⌘1–⌘7, ⌘F)
+    // MARK: - Keyboard Shortcuts (⌘1–⌘8, ⌘F)
 
     private var keyboardShortcutHooks: some View {
         Group {

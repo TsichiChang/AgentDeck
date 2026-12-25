@@ -277,15 +277,19 @@ struct DashboardView: View {
             }
 
             if !projectedItems.isEmpty {
+                let anchorMatcher = DeckAnchorMatcher()
+                let configuredAnchors = store.preferences.anchors
                 LazyVGrid(columns: sessionColumns, spacing: 11) {
                     ForEach(projectedItems) { item in
                         let selected = item.id == surface.selectedSessionID
                         let isFavorite = store.preferences.favorites.contains(item.id)
-                        let anchorBadges = store.anchors(matching: item.session)
+                        let anchorLabels = configuredAnchors.isEmpty
+                            ? []
+                            : configuredAnchors.compactMap { anchorMatcher.matches($0, item.session) ? $0.label : nil }
 
                         SessionDeckCard(
                             item: item,
-                            anchorLabels: anchorBadges.map(\.label),
+                            anchorLabels: anchorLabels,
                             selected: selected,
                             isFavorite: isFavorite,
                             onSelect: {

@@ -240,7 +240,6 @@ struct SettingsWorkspacesAndAnchorsPane: View {
             Button("取消", role: .cancel) {}
             Button("全部清空", role: .destructive) {
                 if store.edit(.clearAnchors) {
-                    hotkeyCenter.sync()
                     navigation.showNotice("已清空快捷入口")
                 }
             }
@@ -503,7 +502,6 @@ struct SettingsWorkspacesAndAnchorsPane: View {
 
                 Button {
                     if store.edit(.removeAnchor(anchor.id)) {
-                        hotkeyCenter.sync()
                         navigation.showNotice("已移除快捷入口「\(anchor.label)」")
                     }
                 } label: {

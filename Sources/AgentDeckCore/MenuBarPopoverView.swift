@@ -29,20 +29,45 @@ public enum PopoverFilter: String, CaseIterable, Identifiable, Sendable {
 public final class PopoverInteractionModel: ObservableObject, DisplaySurface {
     public let surfaceID: String = "menubar-popover"
     @Published public private(set) var snapshot: DeckSurfaceSnapshot = .empty
-    @Published public var filter: PopoverFilter = .all
-    @Published public var selectedProjectID: UUID? = nil
-    @Published public var selectedHostKind: DeckHostKind? = nil
+    @Published public var filter: PopoverFilter = .all {
+        didSet { if oldValue != filter { cachedPartition = nil } }
+    }
+    @Published public var selectedProjectID: UUID? = nil {
+        didSet { if oldValue != selectedProjectID { cachedPartition = nil } }
+    }
+    @Published public var selectedHostKind: DeckHostKind? = nil {
+        didSet { if oldValue != selectedHostKind { cachedPartition = nil } }
+    }
     @Published public var focusedSessionID: String? = nil
     @Published public var quickCommandSessionID: String? = nil
     @Published public var quickPromptText: String = ""
     @Published public var isPinned: Bool = false
 
+    private struct CachedPartition {
+        let snapshotVersion: UInt64
+        let usedStoreFallback: Bool
+        let fallbackSnapshot: DeckSurfaceSnapshot?
+        let filter: PopoverFilter
+        let effectiveProjectID: UUID?
+        let selectedHostKind: DeckHostKind?
+        let attention: [DeckSurfaceSessionItem]
+        let secondary: [DeckSurfaceSessionItem]
+    }
+
     private var hasRenderedSnapshot = false
+    private var snapshotVersion: UInt64 = 0
+    private var cachedPartition: CachedPartition?
+    private(set) var partitionRebuildCount: Int = 0
 
     public init() {}
 
     public func render(snapshot: DeckSurfaceSnapshot) {
+        if hasRenderedSnapshot && self.snapshot == snapshot {
+            return
+        }
         hasRenderedSnapshot = true
+        snapshotVersion &+= 1
+        cachedPartition = nil
         self.snapshot = snapshot
         if let focused = focusedSessionID,
            !snapshot.sessions.contains(where: { $0.id == focused }) {
@@ -99,16 +124,31 @@ public final class PopoverInteractionModel: ObservableObject, DisplaySurface {
     }
 
     public func partitionItems(in store: DeckStore? = nil) -> (attention: [DeckSurfaceSessionItem], secondary: [DeckSurfaceSessionItem]) {
+        let usedStoreFallback: Bool
         let sourceSnapshot: DeckSurfaceSnapshot
         if hasRenderedSnapshot {
+            usedStoreFallback = false
             sourceSnapshot = snapshot
         } else if let store {
+            usedStoreFallback = true
             sourceSnapshot = store.surfaceSnapshot
         } else {
+            usedStoreFallback = false
             sourceSnapshot = snapshot
         }
         let activeProjectID = store.map { effectiveProjectID(in: $0) } ?? selectedProjectID
         let activeHost = selectedHostKind
+
+        if let cached = cachedPartition,
+           cached.snapshotVersion == snapshotVersion,
+           cached.usedStoreFallback == usedStoreFallback,
+           cached.filter == filter,
+           cached.effectiveProjectID == activeProjectID,
+           cached.selectedHostKind == activeHost,
+           (!usedStoreFallback || cached.fallbackSnapshot == sourceSnapshot) {
+            return (cached.attention, cached.secondary)
+        }
+
         func matches(_ item: DeckSurfaceSessionItem) -> Bool {
             let projectOK = (activeProjectID == nil || item.session.project.id == activeProjectID)
             let hostOK = (activeHost == nil || item.session.host.kind == activeHost)
@@ -127,6 +167,18 @@ public final class PopoverInteractionModel: ObservableObject, DisplaySurface {
             let attentionIDs = Set(attentionItems.map(\.id))
             secondaryItems = sourceSnapshot.projectedItems.filter { !attentionIDs.contains($0.id) && matches($0) }
         }
+
+        partitionRebuildCount += 1
+        cachedPartition = CachedPartition(
+            snapshotVersion: snapshotVersion,
+            usedStoreFallback: usedStoreFallback,
+            fallbackSnapshot: usedStoreFallback ? sourceSnapshot : nil,
+            filter: filter,
+            effectiveProjectID: activeProjectID,
+            selectedHostKind: activeHost,
+            attention: attentionItems,
+            secondary: secondaryItems
+        )
         return (attentionItems, secondaryItems)
     }
 
@@ -667,12 +719,17 @@ struct MenuBarPopoverView: View {
             } else if !hasAnyVisible {
                 filteredEmptyState
             } else {
+                let anchorMatcher = DeckAnchorMatcher()
+                let configuredAnchors = store.preferences.anchors
                 ScrollView(.vertical, showsIndicators: true) {
                     VStack(alignment: .leading, spacing: 9) {
                         if !attention.isEmpty {
                             VStack(spacing: 4) {
                                 ForEach(attention) { item in
-                                    sessionItemWithDrawer(item: item, emphasized: true)
+                                    let labels = configuredAnchors.isEmpty
+                                        ? []
+                                        : configuredAnchors.compactMap { anchorMatcher.matches($0, item.session) ? $0.label : nil }
+                                    sessionItemWithDrawer(item: item, anchorLabels: labels, emphasized: true)
                                 }
                             }
                             .accessibilityElement(children: .contain)
@@ -682,7 +739,10 @@ struct MenuBarPopoverView: View {
                         if !secondary.isEmpty {
                             VStack(spacing: 2) {
                                 ForEach(secondary) { item in
-                                    sessionItemWithDrawer(item: item, emphasized: false)
+                                    let labels = configuredAnchors.isEmpty
+                                        ? []
+                                        : configuredAnchors.compactMap { anchorMatcher.matches($0, item.session) ? $0.label : nil }
+                                    sessionItemWithDrawer(item: item, anchorLabels: labels, emphasized: false)
                                 }
                             }
                             .accessibilityElement(children: .contain)
@@ -729,13 +789,12 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    private func sessionItemWithDrawer(item: DeckSurfaceSessionItem, emphasized: Bool) -> some View {
+    private func sessionItemWithDrawer(item: DeckSurfaceSessionItem, anchorLabels: [String], emphasized: Bool) -> some View {
         let session = item.session
         let isFocused = interaction.focusedSessionID == session.id
         let canSend = store.canSendHostAction(to: session)
         let isExpanded = canSend && interaction.quickCommandSessionID == session.id
         let isPinnedFav = store.preferences.favorites.contains(session.id)
-        let anchorLabels = store.anchors(matching: session).map(\.label)
 
         return VStack(spacing: 0) {
             PopoverSessionRow(
