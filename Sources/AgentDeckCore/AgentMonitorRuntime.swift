@@ -62,20 +62,58 @@ public enum NodeRuntimeResolver {
         probeLoginShellPath: Bool = true
     ) -> ResolvedNodeRuntime? {
         let fm = FileManager.default
-        let shellPath = probeLoginShellPath ? probeUserShellPath(environment: environment) : nil
-        let mergedDirs = SubprocessRunner.defaultSearchDirectories(
+        let minSupportedVersion = SemVer(major: 22, minor: 5, patch: 0)
+
+        func buildResolved(realPath: String, version: SemVer, rawVersion: String, mergedDirs: [String]) -> ResolvedNodeRuntime {
+            let nodeBinDir = URL(fileURLWithPath: realPath).deletingLastPathComponent().path
+            var finalDirs = [nodeBinDir]
+            for dir in mergedDirs where !dir.contains("fnm_multishells") && !finalDirs.contains(dir) {
+                finalDirs.append(dir)
+            }
+            return ResolvedNodeRuntime(
+                executablePath: realPath,
+                majorVersion: version.major,
+                versionString: rawVersion,
+                mergedPathEnv: finalDirs.joined(separator: ":")
+            )
+        }
+
+        var seenRealPaths = Set<String>()
+        func evaluateCandidate(_ candidate: String) -> (realPath: String, version: SemVer, rawVersion: String)? {
+            guard !candidate.contains("fnm_multishells") || fm.fileExists(atPath: candidate) else { return nil }
+            guard let realPath = canonicalRealPath(candidate),
+                  !realPath.contains("fnm_multishells"),
+                  seenRealPaths.insert(realPath).inserted,
+                  fm.isExecutableFile(atPath: realPath) else {
+                return nil
+            }
+            guard let (ver, rawVer) = queryNodeVersion(at: realPath),
+                  ver >= minSupportedVersion else {
+                return nil
+            }
+            return (realPath, ver, rawVer)
+        }
+
+        let baseMergedDirs = SubprocessRunner.defaultSearchDirectories(
             homeDirectory: homeDir,
             existingPATH: environment["PATH"],
-            additionalPATH: shellPath,
+            additionalPATH: nil,
             prependDefaults: false
         )
 
-        var rawCandidates: [String] = []
+        // Fast-path 1: Explicit `AGENTDECK_NODE` override validates -> skip shell & version-manager probes.
         if let override = environment["AGENTDECK_NODE"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !override.isEmpty {
-            rawCandidates.append(override)
+           !override.isEmpty,
+           let matched = evaluateCandidate(override) {
+            return buildResolved(
+                realPath: matched.realPath,
+                version: matched.version,
+                rawVersion: matched.rawVersion,
+                mergedDirs: baseMergedDirs
+            )
         }
 
+        // Fast-path 2: Bundled/synced `runtime/bin/node` validates -> skip shell & version-manager probes.
         let bundledCandidates: [String] = {
             var list: [String] = []
             if let runtimeDirectory {
@@ -97,9 +135,28 @@ public enum NodeRuntimeResolver {
             }
             return list
         }()
-        rawCandidates.append(contentsOf: bundledCandidates)
 
-        rawCandidates.append(contentsOf: enumerateVersionManagerCandidates(homeDir: homeDir))
+        for candidate in bundledCandidates {
+            if let matched = evaluateCandidate(candidate) {
+                return buildResolved(
+                    realPath: matched.realPath,
+                    version: matched.version,
+                    rawVersion: matched.rawVersion,
+                    mergedDirs: baseMergedDirs
+                )
+            }
+        }
+
+        // Fallback path: probe user login shell PATH and system/version-manager Node installations.
+        let shellPath = probeLoginShellPath ? probeUserShellPath(environment: environment) : nil
+        let mergedDirs = SubprocessRunner.defaultSearchDirectories(
+            homeDirectory: homeDir,
+            existingPATH: environment["PATH"],
+            additionalPATH: shellPath,
+            prependDefaults: false
+        )
+
+        var rawCandidates = enumerateVersionManagerCandidates(homeDir: homeDir)
         rawCandidates.append(contentsOf: [
             "/opt/homebrew/opt/node@24/bin/node",
             "/opt/homebrew/opt/node/bin/node",
@@ -112,49 +169,14 @@ public enum NodeRuntimeResolver {
             rawCandidates.append(URL(fileURLWithPath: dir).appendingPathComponent("node").path)
         }
 
-        struct EvaluatedCandidate {
-            let realPath: String
-            let version: SemVer
-            let rawVersion: String
-            let isExplicitOverride: Bool
-            let isBundledRuntime: Bool
-        }
-
-        var seenRealPaths = Set<String>()
-        var evaluated: [EvaluatedCandidate] = []
-        let explicitOverrideRealPath = environment["AGENTDECK_NODE"]
-            .flatMap { canonicalRealPath($0) }
-        let bundledRealPaths = Set(bundledCandidates.compactMap { canonicalRealPath($0) })
-
+        var evaluated: [(realPath: String, version: SemVer, rawVersion: String)] = []
         for candidate in rawCandidates {
-            guard !candidate.contains("fnm_multishells") || fm.fileExists(atPath: candidate) else { continue }
-            guard let realPath = canonicalRealPath(candidate),
-                  !realPath.contains("fnm_multishells"),
-                  seenRealPaths.insert(realPath).inserted,
-                  fm.isExecutableFile(atPath: realPath) else {
-                continue
+            if let matched = evaluateCandidate(candidate) {
+                evaluated.append(matched)
             }
-            guard let (ver, rawVer) = queryNodeVersion(at: realPath) else { continue }
-            // Require Node >= 22.5.0 (for built-in node:sqlite + crypto.hash), preferring bundled runtime first, then >= 24.0.0
-            guard ver >= SemVer(major: 22, minor: 5, patch: 0) else { continue }
-            evaluated.append(
-                EvaluatedCandidate(
-                    realPath: realPath,
-                    version: ver,
-                    rawVersion: rawVer,
-                    isExplicitOverride: realPath == explicitOverrideRealPath,
-                    isBundledRuntime: bundledRealPaths.contains(realPath)
-                )
-            )
         }
 
         guard let best = evaluated.max(by: { lhs, rhs in
-            if lhs.isExplicitOverride != rhs.isExplicitOverride {
-                return !lhs.isExplicitOverride && rhs.isExplicitOverride
-            }
-            if lhs.isBundledRuntime != rhs.isBundledRuntime {
-                return !lhs.isBundledRuntime && rhs.isBundledRuntime
-            }
             let l24 = lhs.version.major >= 24
             let r24 = rhs.version.major >= 24
             if l24 != r24 {
@@ -165,17 +187,11 @@ public enum NodeRuntimeResolver {
             return nil
         }
 
-        let nodeBinDir = URL(fileURLWithPath: best.realPath).deletingLastPathComponent().path
-        var finalDirs = [nodeBinDir]
-        for dir in mergedDirs where !dir.contains("fnm_multishells") && !finalDirs.contains(dir) {
-            finalDirs.append(dir)
-        }
-
-        return ResolvedNodeRuntime(
-            executablePath: best.realPath,
-            majorVersion: best.version.major,
-            versionString: best.rawVersion,
-            mergedPathEnv: finalDirs.joined(separator: ":")
+        return buildResolved(
+            realPath: best.realPath,
+            version: best.version,
+            rawVersion: best.rawVersion,
+            mergedDirs: mergedDirs
         )
     }
 
@@ -244,7 +260,8 @@ public enum NodeRuntimeResolver {
                   executable: shell,
                   arguments: ["-lic", "printf '__AGENTDECK_PATH__%s__END__' \"$PATH\""],
                   baseEnvironment: environment,
-                  timeout: 1.8
+                  timeout: 1.8,
+                  isolateProcessGroup: true
               ),
               !output.timedOut else {
             return nil
@@ -311,11 +328,38 @@ public struct AgentMonitorRuntimeSync: Sendable {
            FileManager.default.fileExists(atPath: bundled.appendingPathComponent("agentdeck-monitor-host.mjs").path) {
             return bundled
         }
+        if let found = findVendorRuntimeDirectory(startingFrom: #filePath) {
+            return found
+        }
         return URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .appendingPathComponent("Vendor/agent-monitor", isDirectory: true)
+    }
+
+    /// Walks upward from `sourceFilePath` looking for `Vendor/agent-monitor/agentdeck-monitor-host.mjs`
+    /// so relocating Swift source files across nested directories or SPM targets never breaks dev/test resolution.
+    public static func findVendorRuntimeDirectory(
+        startingFrom sourceFilePath: String,
+        fileManager: FileManager = .default
+    ) -> URL? {
+        var current = URL(fileURLWithPath: sourceFilePath).standardizedFileURL
+        var isDirectory: ObjCBool = false
+        if !fileManager.fileExists(atPath: current.path, isDirectory: &isDirectory) || !isDirectory.boolValue {
+            current = current.deletingLastPathComponent()
+        }
+        while true {
+            let candidate = current.appendingPathComponent("Vendor/agent-monitor", isDirectory: true)
+            if fileManager.fileExists(atPath: candidate.appendingPathComponent("agentdeck-monitor-host.mjs").path) {
+                return candidate
+            }
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path {
+                return nil
+            }
+            current = parent
+        }
     }
 
     public static func defaultApplicationSupportRuntimeDirectory() -> URL {
@@ -514,12 +558,15 @@ public final class AgentMonitorRuntime: @unchecked Sendable {
     }
 
     public struct MonitorOptions: Sendable {
+        public static let defaultMaxBufferedSnapshots = 4
+
         public var socketPath: String?
         public var watchedHarnesses: [DeckHarness]?
         public var scanIntervalMilliseconds: Int
         public var initialRestartBackoff: Duration
         public var maxRestartBackoff: Duration
         public var enableT3AcpScan: Bool
+        public var maxBufferedSnapshots: Int
 
         public init(
             socketPath: String? = nil,
@@ -527,7 +574,8 @@ public final class AgentMonitorRuntime: @unchecked Sendable {
             scanIntervalMilliseconds: Int = 5000,
             initialRestartBackoff: Duration = .milliseconds(500),
             maxRestartBackoff: Duration = .seconds(5),
-            enableT3AcpScan: Bool = true
+            enableT3AcpScan: Bool = true,
+            maxBufferedSnapshots: Int = MonitorOptions.defaultMaxBufferedSnapshots
         ) {
             self.socketPath = socketPath
             self.watchedHarnesses = watchedHarnesses
@@ -535,6 +583,7 @@ public final class AgentMonitorRuntime: @unchecked Sendable {
             self.initialRestartBackoff = initialRestartBackoff
             self.maxRestartBackoff = maxRestartBackoff
             self.enableT3AcpScan = enableT3AcpScan
+            self.maxBufferedSnapshots = max(1, maxBufferedSnapshots)
         }
     }
 
@@ -559,6 +608,11 @@ public final class AgentMonitorRuntime: @unchecked Sendable {
     public let configuration: Configuration
     private let nodeResolver: NodeResolver
     private let lock = NSLock()
+    private static let prepareQueue = DispatchQueue(
+        label: "AgentDeck.monitor.prepare",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
     private var cached: CachedPrepared?
     private var fallbackCatalog: HarnessCatalog?
 
@@ -637,6 +691,20 @@ public final class AgentMonitorRuntime: @unchecked Sendable {
         }
     }
 
+    /// Off-cooperative-pool async wrapper around `prepare(forceResync:)`.
+    public func prepareAsync(forceResync: Bool = false) async throws -> Prepared {
+        try Task.checkCancellation()
+        return try await withCheckedThrowingContinuation { continuation in
+            Self.prepareQueue.async { [self] in
+                do {
+                    continuation.resume(returning: try prepare(forceResync: forceResync))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
     public func makeMonitorService(options: MonitorOptions = .init()) -> SupervisedAgentMonitorService {
         SupervisedAgentMonitorService(runtime: self, options: options)
     }
@@ -669,6 +737,7 @@ public final class SupervisedAgentMonitorService: AgentMonitorStreaming, @unchec
         public var nodeOverride: ResolvedNodeRuntime?
         public var probeLoginShellPath: Bool
         public var enableT3AcpScan: Bool
+        public var maxBufferedSnapshots: Int
 
         public init(
             runtimeSync: AgentMonitorRuntimeSync = .init(),
@@ -680,7 +749,8 @@ public final class SupervisedAgentMonitorService: AgentMonitorStreaming, @unchec
             maxRestartBackoff: Duration = .seconds(5),
             nodeOverride: ResolvedNodeRuntime? = nil,
             probeLoginShellPath: Bool = true,
-            enableT3AcpScan: Bool = true
+            enableT3AcpScan: Bool = true,
+            maxBufferedSnapshots: Int = AgentMonitorRuntime.MonitorOptions.defaultMaxBufferedSnapshots
         ) {
             self.runtimeSync = runtimeSync
             self.homeDir = homeDir
@@ -692,6 +762,7 @@ public final class SupervisedAgentMonitorService: AgentMonitorStreaming, @unchec
             self.nodeOverride = nodeOverride
             self.probeLoginShellPath = probeLoginShellPath
             self.enableT3AcpScan = enableT3AcpScan
+            self.maxBufferedSnapshots = max(1, maxBufferedSnapshots)
         }
     }
 
@@ -699,6 +770,7 @@ public final class SupervisedAgentMonitorService: AgentMonitorStreaming, @unchec
     private let lock = NSLock()
     private var options: AgentMonitorRuntime.MonitorOptions
     private var subscription: MonitorSubscription?
+    private var retiringDaemon: MonitorDaemon?
 
     public init(runtime: AgentMonitorRuntime, options: AgentMonitorRuntime.MonitorOptions = .init()) {
         self.runtime = runtime
@@ -720,12 +792,13 @@ public final class SupervisedAgentMonitorService: AgentMonitorStreaming, @unchec
             scanIntervalMilliseconds: configuration.scanIntervalMilliseconds,
             initialRestartBackoff: configuration.initialRestartBackoff,
             maxRestartBackoff: configuration.maxRestartBackoff,
-            enableT3AcpScan: configuration.enableT3AcpScan
+            enableT3AcpScan: configuration.enableT3AcpScan,
+            maxBufferedSnapshots: configuration.maxBufferedSnapshots
         )
         self.init(runtime: runtime, options: options)
     }
 
-    deinit { stop() }
+    deinit { stopSynchronously(timeoutMilliseconds: 250) }
 
     public func setT3AcpScanEnabled(_ enabled: Bool) {
         lock.withLock { options.enableT3AcpScan = enabled }
@@ -735,99 +808,181 @@ public final class SupervisedAgentMonitorService: AgentMonitorStreaming, @unchec
         lock.withLock { subscription }?.currentChildPID
     }
 
+    public func diagnostics() -> MonitorStreamDiagnostics {
+        lock.withLock { subscription }?.diagnostics() ?? .zero
+    }
+
     public func events() -> AsyncStream<AgentMonitorStreamEvent> {
-        let (stream, output) = AsyncStream<AgentMonitorStreamEvent>.makeStream()
         let currentOptions = lock.withLock { options }
-        let next = MonitorSubscription(runtime: runtime, options: currentOptions, output: output)
-        let previous = lock.withLock {
-            defer { subscription = next }
-            return subscription
+        let channel = CoalescingMonitorEventStream(maxBufferedSnapshots: currentOptions.maxBufferedSnapshots)
+        let (previous, retiring): (MonitorSubscription?, MonitorDaemon?) = lock.withLock {
+            let prevSub = subscription
+            let prevRetiring = retiringDaemon
+            retiringDaemon = nil
+            let next = MonitorSubscription(
+                runtime: runtime,
+                options: currentOptions,
+                channel: channel,
+                awaitingExitOf: prevSub == nil ? prevRetiring : nil
+            )
+            subscription = next
+            return (prevSub, prevRetiring)
         }
-        previous?.stop(timeoutMilliseconds: 250)
-        next.start()
+        // When replacing an active subscription directly, reap its child before launching the successor
+        // so both children never contend on the same ingest socket.
+        if let previous {
+            previous.stopSynchronously(timeoutMilliseconds: 250)
+            retiring?.stop(timeoutMilliseconds: 100)
+        }
+        let active = lock.withLock { subscription }
+        let stream = channel.makeStream()
+        active?.start()
         return stream
     }
 
+    /// Non-blocking shutdown for UI/runtime transitions (never blocks `@MainActor`).
     public func stop() {
-        stopSynchronously(timeoutMilliseconds: 250)
-    }
-
-    public func stopSynchronously(timeoutMilliseconds: Int = 400) {
         let previous = lock.withLock {
             defer { subscription = nil }
             return subscription
         }
-        previous?.stop(timeoutMilliseconds: timeoutMilliseconds)
+        if let retiring = previous?.stopAsynchronously(timeoutMilliseconds: 250) {
+            lock.withLock { retiringDaemon = retiring }
+        }
+    }
+
+    /// Synchronous shutdown used on app quit (`applicationWillTerminate`) and deterministic teardown.
+    public func stopSynchronously(timeoutMilliseconds: Int = 400) {
+        let (previous, retiring): (MonitorSubscription?, MonitorDaemon?) = lock.withLock {
+            defer {
+                subscription = nil
+                retiringDaemon = nil
+            }
+            return (subscription, retiringDaemon)
+        }
+        previous?.stopSynchronously(timeoutMilliseconds: timeoutMilliseconds)
+        retiring?.stop(timeoutMilliseconds: timeoutMilliseconds)
     }
 }
 
-/// Each subscription owns its continuation and its children. A late callback
+/// Each subscription owns its coalescing event channel and its children. A late callback
 /// can only finish or publish into the subscription that created it.
 private final class MonitorSubscription: @unchecked Sendable {
     private let runtime: AgentMonitorRuntime
     private let options: AgentMonitorRuntime.MonitorOptions
-    private let output: AsyncStream<AgentMonitorStreamEvent>.Continuation
+    private let channel: CoalescingMonitorEventStream
+    private let retiringDaemon: MonitorDaemon?
     private let lock = NSLock()
     private var stopped = false
     private var task: Task<Void, Never>?
     private var child: MonitorDaemon?
+    private var terminatingChild: MonitorDaemon?
+    private var completedDiagnostics = MonitorStreamDiagnostics.zero
 
     init(
         runtime: AgentMonitorRuntime,
         options: AgentMonitorRuntime.MonitorOptions,
-        output: AsyncStream<AgentMonitorStreamEvent>.Continuation
+        channel: CoalescingMonitorEventStream,
+        awaitingExitOf retiringDaemon: MonitorDaemon? = nil
     ) {
         self.runtime = runtime
         self.options = options
-        self.output = output
+        self.channel = channel
+        self.retiringDaemon = retiringDaemon
     }
 
     var currentChildPID: Int32? { lock.withLock { child?.pid } }
 
+    func diagnostics() -> MonitorStreamDiagnostics {
+        let (acc, activeChild) = lock.withLock { (completedDiagnostics, child) }
+        let current = activeChild?.diagnostics ?? .zero
+        return MonitorStreamDiagnostics(
+            droppedSnapshotDecodeCount: acc.droppedSnapshotDecodeCount + current.droppedSnapshotDecodeCount,
+            droppedSessionDecodeCount: acc.droppedSessionDecodeCount + current.droppedSessionDecodeCount,
+            oversizedFrameCount: acc.oversizedFrameCount + current.oversizedFrameCount,
+            coalescedSnapshotCount: channel.coalescedSnapshotCount
+        )
+    }
+
     func start() {
-        output.onTermination = { [weak self] _ in self?.stop(timeoutMilliseconds: 250) }
+        channel.setTerminationHandler { [weak self] in
+            _ = self?.stopAsynchronously(timeoutMilliseconds: 250)
+        }
         lock.withLock {
             guard !stopped else { return }
             task = Task.detached(priority: .utility) { [self] in
                 await supervise()
-                output.finish()
+                channel.finish()
             }
         }
     }
 
-    func stop(timeoutMilliseconds: Int) {
+    @discardableResult
+    func stopAsynchronously(timeoutMilliseconds: Int) -> MonitorDaemon? {
         let active: (Task<Void, Never>?, MonitorDaemon?)? = lock.withLock {
             guard !stopped else { return nil }
             stopped = true
-            defer { task = nil; child = nil }
-            return (task, child)
+            let currentTask = task
+            let currentChild = child
+            task = nil
+            child = nil
+            terminatingChild = currentChild
+            return (currentTask, currentChild)
         }
-        guard let (task, child) = active else { return }
+        guard let (task, child) = active else { return nil }
         task?.cancel()
-        output.finish()
-        child?.stop(timeoutMilliseconds: timeoutMilliseconds)
+        channel.cancel()
+        child?.stopAsynchronously(timeoutMilliseconds: timeoutMilliseconds)
+        return child
+    }
+
+    func stopSynchronously(timeoutMilliseconds: Int) {
+        let target: (Task<Void, Never>?, MonitorDaemon?) = lock.withLock {
+            stopped = true
+            let currentTask = task
+            let currentChild = child ?? terminatingChild
+            task = nil
+            child = nil
+            terminatingChild = nil
+            return (currentTask, currentChild)
+        }
+        target.0?.cancel()
+        channel.cancel()
+        target.1?.stop(timeoutMilliseconds: timeoutMilliseconds)
     }
 
     private func supervise() async {
         guard !Task.isCancelled else { return }
-        let prepared: AgentMonitorRuntime.Prepared
-        do {
-            prepared = try runtime.prepare()
-        } catch {
-            output.yield(.disconnected(reason: error.localizedDescription))
-            return
+        if let retiringDaemon {
+            await retiringDaemon.waitUntilExited(timeoutMilliseconds: 350)
         }
         guard !Task.isCancelled else { return }
 
-        var currentPrepared = prepared
+        var currentPrepared: AgentMonitorRuntime.Prepared?
         var backoff = options.initialRestartBackoff
+
         while !Task.isCancelled {
+            if currentPrepared == nil {
+                do {
+                    currentPrepared = try await runtime.prepareAsync()
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    channel.yield(.disconnected(reason: error.localizedDescription))
+                    do { try await Task.sleep(for: backoff) } catch { return }
+                    backoff = min(backoff * 2, options.maxRestartBackoff)
+                    continue
+                }
+            }
+            guard !Task.isCancelled, let prepared = currentPrepared else { return }
+
             let daemon = MonitorDaemon(
                 homeDir: runtime.configuration.homeDir,
                 options: options,
-                node: currentPrepared.node,
-                runtimeDirectory: currentPrepared.runtimeDirectory,
-                output: output
+                node: prepared.node,
+                runtimeDirectory: prepared.runtimeDirectory,
+                emitEvent: { [channel] event in
+                    channel.yield(event)
+                }
             )
             let reason: String
             do {
@@ -840,17 +995,23 @@ private final class MonitorSubscription: @unchecked Sendable {
                 }
                 guard launched else { return }
                 let result = await daemon.waitForExit()
-                lock.withLock { child = nil }
+                let daemonDiag = daemon.diagnostics
+                lock.withLock {
+                    if child === daemon { child = nil }
+                    completedDiagnostics.droppedSnapshotDecodeCount += daemonDiag.droppedSnapshotDecodeCount
+                    completedDiagnostics.droppedSessionDecodeCount += daemonDiag.droppedSessionDecodeCount
+                    completedDiagnostics.oversizedFrameCount += daemonDiag.oversizedFrameCount
+                }
                 if result.emittedSnapshot { backoff = options.initialRestartBackoff }
                 reason = result.reason
             } catch {
                 reason = "无法启动 agent-monitor 观测进程，正在自动重试。\(error.localizedDescription)"
             }
             guard !Task.isCancelled else { return }
-            output.yield(.disconnected(reason: reason))
+            channel.yield(.disconnected(reason: reason))
             do { try await Task.sleep(for: backoff) } catch { return }
             backoff = min(backoff * 2, options.maxRestartBackoff)
-            if let refreshed = try? runtime.prepare() {
+            if let refreshed = try? await runtime.prepareAsync() {
                 currentPrepared = refreshed
             }
         }

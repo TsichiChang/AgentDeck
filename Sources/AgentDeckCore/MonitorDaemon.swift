@@ -1,9 +1,19 @@
 import Darwin
 import Foundation
+import os
 
 /// A single process and its pipes. The serial queue owns all decoding state.
 /// Each pipe has one reader from launch through EOF, including after termination.
 final class MonitorDaemon: @unchecked Sendable {
+    static let defaultMaxLineBytes = 16 * 1024 * 1024
+    private static let logger = Logger(subsystem: "AgentDeck", category: "MonitorDaemon")
+    private static let teardownQueue = DispatchQueue(label: "AgentDeck.monitor.teardown", qos: .utility)
+
+    private struct StructuredHostError: Decodable {
+        let agentdeck_error: String?
+        let message: String?
+    }
+
     private let process = Process()
     private let stdin = Pipe()
     private let stdout = Pipe()
@@ -11,19 +21,46 @@ final class MonitorDaemon: @unchecked Sendable {
     private let exited = DispatchGroup()
     private let drained = DispatchGroup()
     private let queue = DispatchQueue(label: "AgentDeck.monitor.output", qos: .utility)
-    private let output: AsyncStream<AgentMonitorStreamEvent>.Continuation
+    private let emitEvent: @Sendable (AgentMonitorStreamEvent) -> Void
+    private let maxLineBytes: Int
+    private let decoder = JSONDecoder()
+    private let diagLock = NSLock()
+    private var _droppedSnapshotDecodeCount = 0
+    private var _droppedSessionDecodeCount = 0
+    private var _oversizedFrameCount = 0
     private var partialLine = Data()
+    private var discardingOversizedLine = false
     private var errorText = Data()
     private var emittedSnapshot = false
+
+    convenience init(
+        homeDir: String,
+        options: AgentMonitorRuntime.MonitorOptions,
+        node: ResolvedNodeRuntime,
+        runtimeDirectory: URL,
+        output: AsyncStream<AgentMonitorStreamEvent>.Continuation,
+        maxLineBytes: Int = MonitorDaemon.defaultMaxLineBytes
+    ) {
+        self.init(
+            homeDir: homeDir,
+            options: options,
+            node: node,
+            runtimeDirectory: runtimeDirectory,
+            maxLineBytes: maxLineBytes,
+            emitEvent: { event in output.yield(event) }
+        )
+    }
 
     init(
         homeDir: String,
         options: AgentMonitorRuntime.MonitorOptions,
         node: ResolvedNodeRuntime,
         runtimeDirectory: URL,
-        output: AsyncStream<AgentMonitorStreamEvent>.Continuation
+        maxLineBytes: Int = MonitorDaemon.defaultMaxLineBytes,
+        emitEvent: @escaping @Sendable (AgentMonitorStreamEvent) -> Void
     ) {
-        self.output = output
+        self.emitEvent = emitEvent
+        self.maxLineBytes = max(1024, maxLineBytes)
         let hostScript = runtimeDirectory.appendingPathComponent("agentdeck-monitor-host.mjs").path
         var args: [String] = []
         if node.requiresNoWarningsFlag {
@@ -68,6 +105,17 @@ final class MonitorDaemon: @unchecked Sendable {
 
     var pid: Int32? { process.isRunning ? process.processIdentifier : nil }
 
+    var diagnostics: MonitorStreamDiagnostics {
+        diagLock.withLock {
+            MonitorStreamDiagnostics(
+                droppedSnapshotDecodeCount: _droppedSnapshotDecodeCount,
+                droppedSessionDecodeCount: _droppedSessionDecodeCount,
+                oversizedFrameCount: _oversizedFrameCount,
+                coalescedSnapshotCount: 0
+            )
+        }
+    }
+
     func start() throws {
         exited.enter()
         process.terminationHandler = { [exited] _ in exited.leave() }
@@ -83,6 +131,7 @@ final class MonitorDaemon: @unchecked Sendable {
         }
     }
 
+    /// Synchronous shutdown used for app quit (`applicationWillTerminate`) and deterministic teardown.
     func stop(timeoutMilliseconds: Int) {
         try? stdin.fileHandleForWriting.close()
         guard let pid, pid > 0 else { return }
@@ -94,25 +143,102 @@ final class MonitorDaemon: @unchecked Sendable {
         }
     }
 
+    /// Non-blocking shutdown that closes stdin, sends `SIGTERM`, and schedules a background
+    /// `SIGKILL` fallback off the caller's thread (never blocks `@MainActor`).
+    func stopAsynchronously(timeoutMilliseconds: Int) {
+        try? stdin.fileHandleForWriting.close()
+        guard let pid, pid > 0 else { return }
+        process.terminate()
+        let grace = max(0, timeoutMilliseconds)
+        Self.teardownQueue.async { [process, exited] in
+            let deadline = DispatchTime.now() + .milliseconds(grace)
+            if exited.wait(timeout: deadline) == .timedOut, process.isRunning {
+                _ = Darwin.kill(pid, SIGKILL)
+                _ = exited.wait(timeout: .now() + .milliseconds(100))
+            }
+        }
+    }
+
+    /// Suspends until this daemon's process exits (used so a replacement daemon can await socket release).
+    func waitUntilExited(timeoutMilliseconds: Int = 350) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let resumed = LockedFlag()
+            let resumeOnce: @Sendable () -> Void = {
+                if resumed.testAndSet() {
+                    continuation.resume()
+                }
+            }
+            exited.notify(queue: Self.teardownQueue) {
+                resumeOnce()
+            }
+            Self.teardownQueue.asyncAfter(deadline: .now() + .milliseconds(max(0, timeoutMilliseconds))) {
+                resumeOnce()
+            }
+        }
+    }
+
     func waitForExit() async -> (emittedSnapshot: Bool, reason: String) {
         await withCheckedContinuation { continuation in
             exited.notify(queue: queue) { [self] in
                 drained.notify(queue: queue) { [self] in
-                    if !partialLine.isEmpty { emit(partialLine) }
-                    let message = String(decoding: errorText, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-                    let status = process.terminationStatus
-                    let reason: String
-                    if status == 75 {
-                        reason = "agent-monitor 观测端口已被外部进程占用（EADDRINUSE），等待重连。"
-                    } else if !message.isEmpty {
-                        reason = "agent-monitor 观测流中断：\(message)"
-                    } else {
-                        reason = "agent-monitor 观测进程意外退出（状态码 \(status)），正在自动重启。"
+                    if !discardingOversizedLine && !partialLine.isEmpty {
+                        emit(partialLine)
+                        partialLine.removeAll(keepingCapacity: false)
+                    } else if discardingOversizedLine {
+                        discardingOversizedLine = false
+                        partialLine.removeAll(keepingCapacity: false)
                     }
+                    let reason = Self.parseDisconnectReason(
+                        exitStatus: process.terminationStatus,
+                        stderrData: errorText
+                    )
                     continuation.resume(returning: (emittedSnapshot, reason))
                 }
             }
         }
+    }
+
+    static func parseDisconnectReason(exitStatus: Int32, stderrData: Data) -> String {
+        let raw = String(decoding: stderrData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        let structured = parseStructuredError(from: raw)
+        if exitStatus == 75 || structured?.agentdeck_error == "EADDRINUSE" {
+            return "agent-monitor 观测端口已被外部进程占用（EADDRINUSE），等待重连。"
+        }
+        if let structured,
+           let detail = structured.message?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !detail.isEmpty {
+            if let code = structured.agentdeck_error?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !code.isEmpty,
+               code != "LISTEN_FAILED" {
+                return "agent-monitor 观测流中断（\(code)）：\(detail)"
+            }
+            return "agent-monitor 观测流中断：\(detail)"
+        }
+        if !raw.isEmpty {
+            return "agent-monitor 观测流中断：\(raw)"
+        }
+        return "agent-monitor 观测进程意外退出（状态码 \(exitStatus)），正在自动重启。"
+    }
+
+    private static func parseStructuredError(from raw: String) -> StructuredHostError? {
+        guard !raw.isEmpty else { return nil }
+        let decoder = JSONDecoder()
+        if let data = raw.data(using: .utf8),
+           let direct = try? decoder.decode(StructuredHostError.self, from: data),
+           direct.agentdeck_error != nil || direct.message != nil {
+            return direct
+        }
+        for line in raw.split(whereSeparator: \.isNewline).reversed() {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("{"), trimmed.hasSuffix("}"),
+                  let data = trimmed.data(using: .utf8),
+                  let parsed = try? decoder.decode(StructuredHostError.self, from: data),
+                  parsed.agentdeck_error != nil || parsed.message != nil else {
+                continue
+            }
+            return parsed
+        }
+        return nil
     }
 
     private func read(_ pipe: Pipe, consume: @escaping @Sendable (Data) -> Void) {
@@ -136,24 +262,93 @@ final class MonitorDaemon: @unchecked Sendable {
         // Only scan new bytes. A multi-byte character can span two pipe reads.
         var start = chunk.startIndex
         while let newline = chunk[start...].firstIndex(of: 0x0A) {
-            if partialLine.isEmpty {
-                emit(chunk[start..<newline])
+            let segment = chunk[start..<newline]
+            if discardingOversizedLine {
+                discardingOversizedLine = false
+                partialLine.removeAll(keepingCapacity: false)
+            } else if partialLine.isEmpty {
+                if segment.count > maxLineBytes {
+                    recordOversizedFrame(byteCount: segment.count)
+                } else {
+                    emit(segment)
+                }
+            } else if partialLine.count + segment.count > maxLineBytes {
+                recordOversizedFrame(byteCount: partialLine.count + segment.count)
+                partialLine.removeAll(keepingCapacity: false)
             } else {
-                partialLine.append(chunk[start..<newline])
+                partialLine.append(segment)
                 emit(partialLine)
                 partialLine.removeAll(keepingCapacity: true)
             }
             start = chunk.index(after: newline)
         }
-        partialLine.append(chunk[start...])
+        let trailing = chunk[start...]
+        guard !trailing.isEmpty, !discardingOversizedLine else { return }
+        if partialLine.count + trailing.count > maxLineBytes {
+            recordOversizedFrame(byteCount: partialLine.count + trailing.count)
+            partialLine.removeAll(keepingCapacity: false)
+            discardingOversizedLine = true
+        } else {
+            partialLine.append(trailing)
+        }
+    }
+
+    private func recordOversizedFrame(byteCount: Int) {
+        diagLock.withLock { _oversizedFrameCount += 1 }
+        Self.logger.warning("Discarded oversized agent-monitor stdout line (\(byteCount) bytes > \(self.maxLineBytes) cap)")
     }
 
     private func emit(_ line: Data) {
-        guard let snapshot = try? MonitorSnapshot.decodeNDJSONLine(line) else { return }
-        if !emittedSnapshot {
-            emittedSnapshot = true
-            output.yield(.connected)
+        guard !line.isEmpty else { return }
+        let trimmedLine = trimASCIIWhitespace(line)
+        guard !trimmedLine.isEmpty else { return }
+        do {
+            guard let decoded = try MonitorSnapshot.decodeNDJSONLineWithDiagnostics(trimmedLine, using: decoder) else {
+                return
+            }
+            if decoded.droppedSessionCount > 0 {
+                diagLock.withLock { _droppedSessionDecodeCount += decoded.droppedSessionCount }
+                Self.logger.warning(
+                    "Dropped \(decoded.droppedSessionCount) undecodable session(s) in snapshot: \(decoded.sampleError ?? "unknown", privacy: .public)"
+                )
+            }
+            if !emittedSnapshot {
+                emittedSnapshot = true
+                emitEvent(.connected)
+            }
+            emitEvent(.snapshot(decoded.snapshot))
+        } catch {
+            diagLock.withLock { _droppedSnapshotDecodeCount += 1 }
+            Self.logger.warning("Dropped undecodable agent-monitor stdout frame: \(String(describing: error), privacy: .public)")
         }
-        output.yield(.snapshot(snapshot))
+    }
+
+    private func trimASCIIWhitespace(_ data: Data) -> Data {
+        var low = data.startIndex
+        var high = data.endIndex
+        while low < high, isASCIIWhitespace(data[low]) {
+            low = data.index(after: low)
+        }
+        while high > low, isASCIIWhitespace(data[data.index(before: high)]) {
+            high = data.index(before: high)
+        }
+        return data[low..<high]
+    }
+
+    private func isASCIIWhitespace(_ byte: UInt8) -> Bool {
+        byte == 0x20 || byte == 0x09 || byte == 0x0D || byte == 0x0A
+    }
+}
+
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+
+    func testAndSet() -> Bool {
+        lock.withLock {
+            if flag { return false }
+            flag = true
+            return true
+        }
     }
 }

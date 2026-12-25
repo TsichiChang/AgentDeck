@@ -40,6 +40,37 @@ public struct NoopProcessInspector: ProcessInspecting {
 /// Zero-TCC Darwin `sysctl` (`KERN_PROC_PID` + `KERN_PROCARGS2`) process inspector.
 /// Retains ONLY whitelisted Host-routing environment keys and immediately discards secrets.
 public struct SysctlProcessInspector: ProcessInspecting {
+    private final class BundleMetadataCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [String: (bundleId: String?, appName: String?)] = [:]
+
+        func resolve(appBundlePath: String, loader: () -> (bundleId: String?, appName: String?)) -> (bundleId: String?, appName: String?) {
+            if let cached = lock.withLock({ entries[appBundlePath] }) {
+                return cached
+            }
+            let loaded = loader()
+            lock.withLock {
+                if entries.count > 256 {
+                    entries.removeAll(keepingCapacity: true)
+                }
+                entries[appBundlePath] = loaded
+            }
+            return loaded
+        }
+    }
+
+    private static let cachedMaxArgSize: Int = {
+        var maxArgSize: Int32 = 0
+        var maxArgLen = MemoryLayout<Int32>.size
+        var mibArgMax: [Int32] = [CTL_KERN, KERN_ARGMAX]
+        if sysctl(&mibArgMax, 2, &maxArgSize, &maxArgLen, nil, 0) != 0 || maxArgSize <= 0 {
+            maxArgSize = 262_144
+        }
+        return Int(min(max(maxArgSize, 16_384), 1_048_576))
+    }()
+
+    private static let bundleMetadataCache = BundleMetadataCache()
+
     public static var whitelistedEnvKeys: Set<String> {
         HostDescriptor.whitelistedRoutingEnvKeys
     }
@@ -51,14 +82,7 @@ public struct SysctlProcessInspector: ProcessInspecting {
             return nil
         }
 
-        var maxArgSize: Int32 = 0
-        var maxArgLen = MemoryLayout<Int32>.size
-        var mibArgMax: [Int32] = [CTL_KERN, KERN_ARGMAX]
-        if sysctl(&mibArgMax, 2, &maxArgSize, &maxArgLen, nil, 0) != 0 || maxArgSize <= 0 {
-            maxArgSize = 262_144
-        }
-
-        var bufferSize = Int(min(max(maxArgSize, 16_384), 1_048_576))
+        var bufferSize = Self.cachedMaxArgSize
         var rawBuffer = Data(count: bufferSize)
         var mibArgs: [Int32] = [CTL_KERN, KERN_PROCARGS2, Int32(pid)]
         let argsOK: Bool = rawBuffer.withUnsafeMutableBytes { ptr in
@@ -69,25 +93,33 @@ public struct SysctlProcessInspector: ProcessInspecting {
         var execPath: String?
         var routingEnv: [String: String] = [:]
         if argsOK {
-            let slice = rawBuffer.prefix(bufferSize)
-            let parsed = Self.parseProcArgs2(Data(slice))
-            execPath = parsed.executablePath
-            routingEnv = parsed.routingEnv
+            let parsed = rawBuffer.withUnsafeBytes { ptr -> (String?, [String: String]) in
+                guard let base = ptr.baseAddress else { return (nil, [:]) }
+                let clampedCount = min(bufferSize, ptr.count)
+                return Self.parseProcArgs2(UnsafeRawBufferPointer(start: base, count: clampedCount))
+            }
+            execPath = parsed.0
+            routingEnv = parsed.1
         }
         // Explicitly clear raw buffer bytes before returning.
         rawBuffer.resetBytes(in: 0..<rawBuffer.count)
 
         var bundleId: String?
         var appName: String?
-        if let running = NSRunningApplication(processIdentifier: pid_t(pid)) {
-            bundleId = running.bundleIdentifier?.nonEmptyTrimmed
-            appName = running.localizedName?.nonEmptyTrimmed
-        }
-        if bundleId == nil, let execPath {
+        // Resolve enclosing `.app/Contents/Info.plist` first (pure Foundation, 100% thread-safe and cached).
+        if let execPath {
             let bundleMeta = Self.resolveEnclosingAppBundleMetadata(executablePath: execPath)
             bundleId = bundleMeta.bundleId
+            appName = bundleMeta.appName
+        }
+        // Only fall back to AppKit `NSRunningApplication` when already executing on the main thread.
+        if (bundleId == nil || appName == nil), Thread.isMainThread,
+           let running = NSRunningApplication(processIdentifier: pid_t(pid)) {
+            if bundleId == nil {
+                bundleId = running.bundleIdentifier?.nonEmptyTrimmed
+            }
             if appName == nil {
-                appName = bundleMeta.appName
+                appName = running.localizedName?.nonEmptyTrimmed
             }
         }
 
@@ -104,91 +136,97 @@ public struct SysctlProcessInspector: ProcessInspecting {
     /// Parses Darwin `KERN_PROCARGS2` binary layout (`[Int32 argc][exec_path\0][padding\0*][argv...][envp...]`)
     /// and extracts only keys in `whitelistedEnvKeys`.
     public static func parseProcArgs2(_ data: Data) -> (executablePath: String?, routingEnv: [String: String]) {
-        guard data.count > MemoryLayout<Int32>.size else {
-            return (nil, [:])
-        }
-
-        return data.withUnsafeBytes { rawBuffer -> (String?, [String: String]) in
-            let bytes = rawBuffer.bindMemory(to: UInt8.self)
-            let count = bytes.count
-            var argcValue: Int32 = 0
-            withUnsafeMutableBytes(of: &argcValue) { dst in
-                for i in 0..<MemoryLayout<Int32>.size {
-                    dst[i] = bytes[i]
-                }
-            }
-            let argc = Int(Int32(littleEndian: argcValue))
-            guard argc >= 0, argc <= 32_768 else { return (nil, [:]) }
-
-            var cursor = MemoryLayout<Int32>.size
-
-            func readCString() -> ArraySlice<UInt8>? {
-                guard cursor < count else { return nil }
-                let start = cursor
-                while cursor < count && bytes[cursor] != 0 {
-                    cursor += 1
-                }
-                guard cursor < count else { return nil }
-                let slice = Array(bytes[start..<cursor])[...]
-                cursor += 1 // consume NUL
-                return slice
-            }
-
-            guard let execBytes = readCString() else {
-                return (nil, [:])
-            }
-            let executablePath = String(decoding: execBytes, as: UTF8.self).nonEmptyTrimmed
-
-            // Skip NUL alignment padding between exec_path and argv[0].
-            while cursor < count && bytes[cursor] == 0 {
-                cursor += 1
-            }
-
-            // Skip argv[0 ..< argc].
-            for _ in 0..<argc {
-                guard readCString() != nil else {
-                    return (executablePath, [:])
-                }
-            }
-
-            var routingEnv: [String: String] = [:]
-            while cursor < count {
-                // An empty C string (leading NUL) marks the end of envp.
-                if bytes[cursor] == 0 {
-                    break
-                }
-                guard let entryBytes = readCString() else {
-                    break
-                }
-                guard let eqIdx = entryBytes.firstIndex(of: 0x3D) else { // '='
-                    continue
-                }
-                let key = String(decoding: entryBytes[..<eqIdx], as: UTF8.self)
-                guard whitelistedEnvKeys.contains(key) else {
-                    continue
-                }
-                let valStart = entryBytes.index(after: eqIdx)
-                let value = String(decoding: entryBytes[valStart...], as: UTF8.self)
-                routingEnv[key] = value
-            }
-
-            return (executablePath, routingEnv)
+        data.withUnsafeBytes { rawBuffer in
+            parseProcArgs2(rawBuffer)
         }
     }
 
-    private static func resolveEnclosingAppBundleMetadata(executablePath: String) -> (bundleId: String?, appName: String?) {
+    private static func parseProcArgs2(_ rawBuffer: UnsafeRawBufferPointer) -> (executablePath: String?, routingEnv: [String: String]) {
+        guard rawBuffer.count > MemoryLayout<Int32>.size else {
+            return (nil, [:])
+        }
+
+        let bytes = rawBuffer.bindMemory(to: UInt8.self)
+        let count = bytes.count
+        var argcValue: Int32 = 0
+        withUnsafeMutableBytes(of: &argcValue) { dst in
+            for i in 0..<MemoryLayout<Int32>.size {
+                dst[i] = bytes[i]
+            }
+        }
+        let argc = Int(Int32(littleEndian: argcValue))
+        guard argc >= 0, argc <= 32_768 else { return (nil, [:]) }
+
+        var cursor = MemoryLayout<Int32>.size
+
+        func readCString() -> ArraySlice<UInt8>? {
+            guard cursor < count else { return nil }
+            let start = cursor
+            while cursor < count && bytes[cursor] != 0 {
+                cursor += 1
+            }
+            guard cursor < count else { return nil }
+            let slice = Array(bytes[start..<cursor])[...]
+            cursor += 1 // consume NUL
+            return slice
+        }
+
+        guard let execBytes = readCString() else {
+            return (nil, [:])
+        }
+        let executablePath = String(decoding: execBytes, as: UTF8.self).nonEmptyTrimmed
+
+        // Skip NUL alignment padding between exec_path and argv[0].
+        while cursor < count && bytes[cursor] == 0 {
+            cursor += 1
+        }
+
+        // Skip argv[0 ..< argc].
+        for _ in 0..<argc {
+            guard readCString() != nil else {
+                return (executablePath, [:])
+            }
+        }
+
+        var routingEnv: [String: String] = [:]
+        while cursor < count {
+            // An empty C string (leading NUL) marks the end of envp.
+            if bytes[cursor] == 0 {
+                break
+            }
+            guard let entryBytes = readCString() else {
+                break
+            }
+            guard let eqIdx = entryBytes.firstIndex(of: 0x3D) else { // '='
+                continue
+            }
+            let key = String(decoding: entryBytes[..<eqIdx], as: UTF8.self)
+            guard whitelistedEnvKeys.contains(key) else {
+                continue
+            }
+            let valStart = entryBytes.index(after: eqIdx)
+            let value = String(decoding: entryBytes[valStart...], as: UTF8.self)
+            routingEnv[key] = value
+        }
+
+        return (executablePath, routingEnv)
+    }
+
+    static func resolveEnclosingAppBundleMetadata(executablePath: String) -> (bundleId: String?, appName: String?) {
         guard let range = executablePath.range(of: ".app/Contents/", options: .backwards) else {
             return (nil, nil)
         }
         let appBundlePath = String(executablePath[..<range.lowerBound]) + ".app"
-        let infoPlistURL = URL(fileURLWithPath: appBundlePath).appendingPathComponent("Contents/Info.plist")
-        guard let dict = NSDictionary(contentsOf: infoPlistURL) as? [String: Any] else {
-            return (nil, nil)
+        return bundleMetadataCache.resolve(appBundlePath: appBundlePath) {
+            let infoPlistURL = URL(fileURLWithPath: appBundlePath).appendingPathComponent("Contents/Info.plist")
+            guard let dict = NSDictionary(contentsOf: infoPlistURL) as? [String: Any] else {
+                return (nil, nil)
+            }
+            let bundleId = (dict["CFBundleIdentifier"] as? String)?.nonEmptyTrimmed
+            let appName = (dict["CFBundleDisplayName"] as? String)?.nonEmptyTrimmed
+                ?? (dict["CFBundleName"] as? String)?.nonEmptyTrimmed
+            return (bundleId, appName)
         }
-        let bundleId = (dict["CFBundleIdentifier"] as? String)?.nonEmptyTrimmed
-        let appName = (dict["CFBundleDisplayName"] as? String)?.nonEmptyTrimmed
-            ?? (dict["CFBundleName"] as? String)?.nonEmptyTrimmed
-        return (bundleId, appName)
     }
 }
 
@@ -274,15 +312,20 @@ public final class CodexSQLiteOriginatorReader: @unchecked Sendable {
         return CodexSQLiteOriginatorReader(codexHome: URL(fileURLWithPath: codexHome))
     }
 
-    public func originator(forNativeSessionId nativeId: String) -> String? {
-        guard let dbPath = databasePath,
-              let key = nativeId.nonEmptyTrimmed else {
-            return nil
+    func originatorsSnapshot() -> [String: String] {
+        guard let dbPath = databasePath else {
+            return [:]
         }
-        let table = cache.value(watchedPaths: [dbPath, dbPath + "-wal"]) {
+        return cache.value(watchedPaths: [dbPath, dbPath + "-wal"]) {
             self.readOriginators(databasePath: dbPath)
         }
-        return table[key]
+    }
+
+    public func originator(forNativeSessionId nativeId: String) -> String? {
+        guard let key = nativeId.nonEmptyTrimmed else {
+            return nil
+        }
+        return originatorsSnapshot()[key]
     }
 
     func hasReadStateChanges(since generation: ReadStateGeneration) -> Bool {
@@ -487,9 +530,30 @@ public final class SystemWorkspaceHostProbe: WorkspaceHostProbing, @unchecked Se
         }
     }
 
+    private final class MemoizingProcessInspector: ProcessInspecting, @unchecked Sendable {
+        private let base: any ProcessInspecting
+        private let lock = NSLock()
+        private var cache: [Int: ProcessEnvironmentSnapshot?] = [:]
+
+        init(base: any ProcessInspecting) {
+            self.base = base
+        }
+
+        func inspectProcess(pid: Int) -> ProcessEnvironmentSnapshot? {
+            if let existing = lock.withLock({ cache[pid] }) {
+                return existing
+            }
+            let inspected = base.inspectProcess(pid: pid)
+            lock.withLock { cache[pid] = inspected }
+            return inspected
+        }
+    }
+
+    private static let refreshQueue = DispatchQueue(label: "AgentDeck.workspace.probe", qos: .utility)
+
     private let processInspector: any ProcessInspecting
     private let listProcessCWDs: @Sendable () -> [(pid: Int, cwd: String)]
-    private let listMultiplexerEntries: @Sendable () -> [WorkspaceHostCandidate]
+    private let listMultiplexerEntries: @Sendable (any ProcessInspecting) -> [WorkspaceHostCandidate]
     private let cacheTTL: Duration
     private let nowProvider: @Sendable () -> ContinuousClock.Instant
     private let synchronousRefresh: Bool
@@ -518,7 +582,13 @@ public final class SystemWorkspaceHostProbe: WorkspaceHostProbing, @unchecked Se
         self.synchronousRefresh = synchronousRefresh
         self.nowProvider = nowProvider
         self.listProcessCWDs = listProcessCWDs ?? Self.discoverDarwinProcessCWDs
-        self.listMultiplexerEntries = listMultiplexerEntries ?? { Self.discoverMultiplexerPanes(processInspector: processInspector) }
+        if let customMultiplexerEntries = listMultiplexerEntries {
+            self.listMultiplexerEntries = { _ in customMultiplexerEntries() }
+        } else {
+            self.listMultiplexerEntries = { inspector in
+                Self.discoverMultiplexerPanes(processInspector: inspector)
+            }
+        }
     }
 
     public func resolveHost(forWorkspacePath workspacePath: String) -> DeckHost? {
@@ -574,7 +644,7 @@ public final class SystemWorkspaceHostProbe: WorkspaceHostProbing, @unchecked Se
             return collected
         }
 
-        Task.detached(priority: .utility) { [weak self] in
+        Self.refreshQueue.async { [weak self] in
             guard let self else { return }
             let collected = self.collectInventory()
             let (changed, callback): (Bool, (@Sendable () -> Void)?) = self.lock.withLock {
@@ -594,6 +664,9 @@ public final class SystemWorkspaceHostProbe: WorkspaceHostProbing, @unchecked Se
     private func collectInventory() -> [WorkspaceHostCandidate] {
         var collected: [WorkspaceHostCandidate] = []
         let selfPID = Int(ProcessInfo.processInfo.processIdentifier)
+        // Memoize PID inspections for the duration of this refresh cycle so shared ancestors
+        // (shells, Electron/terminal main processes, launchd) are inspected at most once.
+        let memoizedInspector = MemoizingProcessInspector(base: processInspector)
 
         for (pid, cwd) in listProcessCWDs() where pid != selfPID && pid > 1 {
             let normalizedCWD = DeckProject.normalizePath(cwd)
@@ -601,7 +674,7 @@ public final class SystemWorkspaceHostProbe: WorkspaceHostProbing, @unchecked Se
             let host = HostResolver.classifyProcessPIDForWorkspace(
                 pid: pid,
                 workspacePath: normalizedCWD,
-                processInspector: processInspector
+                processInspector: memoizedInspector
             )
             // Keep both jumpable non-T3/non-Codex Hosts AND explicit status-only terminals (`Ghostty`, `iTerm2`,
             // `Terminal.app`) so a workspace owned by a status-only terminal is accurately reported instead of
@@ -611,7 +684,7 @@ public final class SystemWorkspaceHostProbe: WorkspaceHostProbing, @unchecked Se
             }
         }
 
-        collected.append(contentsOf: listMultiplexerEntries())
+        collected.append(contentsOf: listMultiplexerEntries(memoizedInspector))
         return collected
     }
 
@@ -677,6 +750,39 @@ public final class SystemWorkspaceHostProbe: WorkspaceHostProbing, @unchecked Se
         return results
     }
 
+    /// Thread-safe, zero-AppKit running `.app` bundle identifier discovery via Darwin `proc_listallpids`
+    /// + `proc_pidpath` + cached `Info.plist` metadata (safe to invoke from background queues).
+    private static func discoverRunningAppBundleIdentifiers() -> Set<String> {
+        let estimatedCount = max(256, Int(proc_listallpids(nil, 0)) + 64)
+        var pids = [pid_t](repeating: 0, count: estimatedCount)
+        let byteSize = Int32(pids.count * MemoryLayout<pid_t>.stride)
+        let actualCount = pids.withUnsafeMutableBufferPointer { ptr -> Int in
+            guard let base = ptr.baseAddress else { return 0 }
+            let ret = proc_listallpids(base, byteSize)
+            return ret > 0 ? min(Int(ret), ptr.count) : 0
+        }
+        guard actualCount > 0 else { return [] }
+
+        var bundles = Set<String>()
+        var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let pathBufferSize = UInt32(pathBuffer.count)
+        for i in 0..<actualCount {
+            let pid = pids[i]
+            guard pid > 1 else { continue }
+            let length = proc_pidpath(pid, &pathBuffer, pathBufferSize)
+            guard length > 0 else { continue }
+            let execPath = pathBuffer.withUnsafeBufferPointer { ptr -> String in
+                guard let base = ptr.baseAddress else { return "" }
+                return String(cString: base)
+            }
+            guard execPath.contains(".app/Contents/") else { continue }
+            if let bundleId = SysctlProcessInspector.resolveEnclosingAppBundleMetadata(executablePath: execPath).bundleId {
+                bundles.insert(bundleId)
+            }
+        }
+        return bundles
+    }
+
     private static func discoverMultiplexerPanes(processInspector: any ProcessInspecting) -> [WorkspaceHostCandidate] {
         var entries: [WorkspaceHostCandidate] = []
 
@@ -708,10 +814,16 @@ public final class SystemWorkspaceHostProbe: WorkspaceHostProbing, @unchecked Se
             }
         }
 
+        let wezBin = ExecutableLocator.resolve(for: .wezterm, prependDefaultSearchDirectories: false)
+        let kittenBin = ExecutableLocator.resolve(for: .kitty, prependDefaultSearchDirectories: false)
+        let runningBundles: Set<String> = (wezBin != nil || kittenBin != nil)
+            ? discoverRunningAppBundleIdentifiers()
+            : []
+
         // 2. WezTerm panes (`wezterm cli list --format json`)
         let wezDescriptor = DeckHostKind.wezterm.descriptor
-        if let wezBin = ExecutableLocator.resolve(for: .wezterm, prependDefaultSearchDirectories: false),
-           NSWorkspace.shared.runningApplications.contains(where: { wezDescriptor.matchesBundleIdentifier($0.bundleIdentifier) }) {
+        if let wezBin,
+           runningBundles.contains(where: { wezDescriptor.matchesBundleIdentifier($0) }) {
             if let out = try? SubprocessRunner.runSync(
                 executable: wezBin,
                 arguments: ["cli", "list", "--format", "json"],
@@ -741,8 +853,8 @@ public final class SystemWorkspaceHostProbe: WorkspaceHostProbing, @unchecked Se
 
         // 3. kitty windows (`kitten @ ls`)
         let kittyDescriptor = DeckHostKind.kitty.descriptor
-        if let kittenBin = ExecutableLocator.resolve(for: .kitty, prependDefaultSearchDirectories: false),
-           NSWorkspace.shared.runningApplications.contains(where: { kittyDescriptor.matchesBundleIdentifier($0.bundleIdentifier) }) {
+        if let kittenBin,
+           runningBundles.contains(where: { kittyDescriptor.matchesBundleIdentifier($0) }) {
             if let out = try? SubprocessRunner.runSync(
                 executable: kittenBin,
                 arguments: ["@", "ls"],
@@ -891,6 +1003,7 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
         var activeCacheKeys = Set<ProcessCacheKey>()
 
         var sawCodexDesktop = false
+        var loadedCodexOriginators: [String: String]?
         var loadedCodexReadState: (
             desktop: CodexSQLiteOriginatorReader.DesktopDatabaseReadState,
             global: CodexSQLiteOriginatorReader.GlobalReadState,
@@ -931,9 +1044,19 @@ public final class HostResolver: SessionHostResolving, @unchecked Sendable {
 
             let reader = codexOriginatorReader
             let desktopHost = aggregate.harness.hostMetadata.desktopHost
-            let codexOriginator: String? = desktopHost == .codexDesktop
-                ? candidateNativeIDs.lazy.compactMap { reader.originator(forNativeSessionId: $0) }.first
-                : nil
+            let codexOriginator: String?
+            if desktopHost == .codexDesktop {
+                let originators = loadedCodexOriginators ?? {
+                    let loaded = reader.originatorsSnapshot()
+                    loadedCodexOriginators = loaded
+                    return loaded
+                }()
+                codexOriginator = candidateNativeIDs.lazy.compactMap { id in
+                    id.nonEmptyTrimmed.flatMap { originators[$0] }
+                }.first
+            } else {
+                codexOriginator = nil
+            }
 
             var resolvedHost = Self.classifyHost(
                 desktopHost: desktopHost,

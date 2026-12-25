@@ -10,6 +10,14 @@ public enum HarnessHealthStatus: String, Codable, CaseIterable, Sendable {
     case conflict = "conflict"
     case invalidConfig = "invalid_config"
 
+    /// Tolerant decoding for forward-compatible Node setup-rpc schemas:
+    /// unrecognized status strings degrade to `.outdated` instead of failing the whole report.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self = HarnessHealthStatus(rawValue: raw) ?? .outdated
+    }
+
     public var title: String {
         switch self {
         case .installed: "已接入"
@@ -28,6 +36,14 @@ public enum HarnessFileAction: String, Codable, Sendable {
     case delete
     case noop
     case skip
+
+    /// Tolerant decoding for forward-compatible Node setup-rpc schemas:
+    /// unrecognized file actions fail-safe to `.skip`.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self = HarnessFileAction(rawValue: raw) ?? .skip
+    }
 
     public var title: String {
         switch self {
@@ -245,21 +261,10 @@ public struct AgentMonitorSetupService: AgentMonitorSetupServing, Sendable {
         harnesses: [DeckHarness],
         sync: Bool
     ) async throws -> Response {
-        let runtime = self.runtime
-        let options = self.options
-        return try await Task.detached(priority: .userInitiated) {
-            try Self.runRPCSync(runtime: runtime, options: options, action: action, harnesses: harnesses, sync: sync)
-        }.value
-    }
+        try Task.checkCancellation()
+        let prepared = try await runtime.prepareAsync()
+        try Task.checkCancellation()
 
-    private static func runRPCSync<Response: Decodable>(
-        runtime: AgentMonitorRuntime,
-        options: AgentMonitorRuntime.SetupOptions,
-        action: String,
-        harnesses: [DeckHarness],
-        sync: Bool
-    ) throws -> Response {
-        let prepared = try runtime.prepare()
         let node = prepared.node
         let homeDir = runtime.configuration.homeDir
         let effectivePath = options.pathEnvOverride ?? node.mergedPathEnv
@@ -289,7 +294,8 @@ public struct AgentMonitorSetupService: AgentMonitorSetupServing, Sendable {
             "PATH": effectivePath,
             "NO_COLOR": "1"
         ]
-        let output = try SubprocessRunner.runSync(
+        // Event-driven off-cooperative-pool execution with structured cancellation (`SIGTERM` -> `SIGKILL`).
+        let output = try await SubprocessRunner.runAsync(
             executable: node.executablePath,
             arguments: args,
             stdinData: requestData,
@@ -297,7 +303,8 @@ public struct AgentMonitorSetupService: AgentMonitorSetupServing, Sendable {
             baseEnvironment: baseEnv,
             environmentOverrides: envOverrides,
             homeDirectory: homeDir,
-            timeout: 10.0
+            timeout: 10.0,
+            isolateProcessGroup: true
         )
         if output.timedOut {
             throw AgentMonitorRuntimeError(message: "接入配置超时，请重试。")

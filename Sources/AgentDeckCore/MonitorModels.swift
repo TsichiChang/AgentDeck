@@ -431,9 +431,18 @@ public struct MonitorSnapshot: Codable, Equatable, Sendable {
     private struct TolerantSessionElement: Decodable {
         let value: MonitorSessionAggregate?
         init(from decoder: Decoder) throws {
-            value = try? MonitorSessionAggregate(from: decoder)
+            do {
+                value = try MonitorSessionAggregate(from: decoder)
+            } catch {
+                if let counter = decoder.userInfo[MonitorSnapshot.decodeDiagnosticsKey] as? MonitorSnapshotDecodeCounter {
+                    counter.recordDroppedSession(error)
+                }
+                value = nil
+            }
         }
     }
+
+    static let decodeDiagnosticsKey = CodingUserInfoKey(rawValue: "AgentDeck.MonitorSnapshotDecodeCounter")!
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -449,8 +458,214 @@ public struct MonitorSnapshot: Codable, Equatable, Sendable {
     }
 
     static func decodeNDJSONLine(_ bytes: Data) throws -> MonitorSnapshot? {
+        try decodeNDJSONLine(bytes, using: JSONDecoder())
+    }
+
+    static func decodeNDJSONLine(_ bytes: Data, using decoder: JSONDecoder) throws -> MonitorSnapshot? {
+        try decodeNDJSONLineWithDiagnostics(bytes, using: decoder)?.snapshot
+    }
+
+    static func decodeNDJSONLineWithDiagnostics(
+        _ bytes: Data,
+        using decoder: JSONDecoder
+    ) throws -> (snapshot: MonitorSnapshot, droppedSessionCount: Int, sampleError: String?)? {
         guard !bytes.isEmpty else { return nil }
-        return try JSONDecoder().decode(MonitorSnapshot.self, from: bytes)
+        let counter = MonitorSnapshotDecodeCounter()
+        decoder.userInfo[decodeDiagnosticsKey] = counter
+        defer { decoder.userInfo.removeValue(forKey: decodeDiagnosticsKey) }
+        let snapshot = try decoder.decode(MonitorSnapshot.self, from: bytes)
+        let summary = counter.summary
+        return (snapshot, summary.droppedCount, summary.firstError)
+    }
+}
+
+final class MonitorSnapshotDecodeCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var droppedCount = 0
+    private var firstError: String?
+
+    func recordDroppedSession(_ error: any Error) {
+        lock.withLock {
+            droppedCount += 1
+            if firstError == nil {
+                firstError = String(describing: error)
+            }
+        }
+    }
+
+    var summary: (droppedCount: Int, firstError: String?) {
+        lock.withLock { (droppedCount, firstError) }
+    }
+}
+
+public struct MonitorStreamDiagnostics: Equatable, Sendable {
+    public var droppedSnapshotDecodeCount: Int
+    public var droppedSessionDecodeCount: Int
+    public var oversizedFrameCount: Int
+    public var coalescedSnapshotCount: Int
+
+    public static let zero = MonitorStreamDiagnostics(
+        droppedSnapshotDecodeCount: 0,
+        droppedSessionDecodeCount: 0,
+        oversizedFrameCount: 0,
+        coalescedSnapshotCount: 0
+    )
+
+    public init(
+        droppedSnapshotDecodeCount: Int = 0,
+        droppedSessionDecodeCount: Int = 0,
+        oversizedFrameCount: Int = 0,
+        coalescedSnapshotCount: Int = 0
+    ) {
+        self.droppedSnapshotDecodeCount = droppedSnapshotDecodeCount
+        self.droppedSessionDecodeCount = droppedSessionDecodeCount
+        self.oversizedFrameCount = oversizedFrameCount
+        self.coalescedSnapshotCount = coalescedSnapshotCount
+    }
+}
+
+/// Bounded coalescing stream bridge for `AgentMonitorStreamEvent`.
+/// When a consumer lags, superseded `.snapshot` events are evicted oldest-first so memory stays
+/// O(`maxBufferedSnapshots`) and the consumer catches up to the newest state immediately, while
+/// lifecycle events (`.connected` / `.disconnected`) are never dropped.
+public final class CoalescingMonitorEventStream: @unchecked Sendable {
+    private let lock = NSLock()
+    private let maxBufferedSnapshots: Int
+    private var queue: [AgentMonitorStreamEvent] = []
+    private var bufferedSnapshotCount = 0
+    private var waiter: CheckedContinuation<AgentMonitorStreamEvent?, Never>?
+    private var finished = false
+    private var cancelled = false
+    private var onTerminateHandler: (@Sendable () -> Void)?
+    private var terminatedCallbackFired = false
+    private var _coalescedSnapshotCount = 0
+
+    public init(
+        maxBufferedSnapshots: Int = 4,
+        onTerminate: (@Sendable () -> Void)? = nil
+    ) {
+        self.maxBufferedSnapshots = max(1, maxBufferedSnapshots)
+        self.onTerminateHandler = onTerminate
+    }
+
+    public var coalescedSnapshotCount: Int {
+        lock.withLock { _coalescedSnapshotCount }
+    }
+
+    public func setTerminationHandler(_ handler: (@Sendable () -> Void)?) {
+        let shouldFireImmediately: Bool = lock.withLock {
+            onTerminateHandler = handler
+            if cancelled && !terminatedCallbackFired && handler != nil {
+                terminatedCallbackFired = true
+                return true
+            }
+            return false
+        }
+        if shouldFireImmediately {
+            handler?()
+        }
+    }
+
+    public func yield(_ event: AgentMonitorStreamEvent) {
+        let resumeWaiter: CheckedContinuation<AgentMonitorStreamEvent?, Never>? = lock.withLock {
+            guard !finished && !cancelled else { return nil }
+            if let currentWaiter = waiter {
+                waiter = nil
+                return currentWaiter
+            }
+            if case .snapshot = event {
+                while bufferedSnapshotCount >= maxBufferedSnapshots,
+                      let oldestIndex = queue.firstIndex(where: {
+                          if case .snapshot = $0 { return true }
+                          return false
+                      }) {
+                    queue.remove(at: oldestIndex)
+                    bufferedSnapshotCount -= 1
+                    _coalescedSnapshotCount += 1
+                }
+                bufferedSnapshotCount += 1
+            }
+            queue.append(event)
+            return nil
+        }
+        resumeWaiter?.resume(returning: event)
+    }
+
+    /// Marks the producer finished while allowing already-buffered events (such as a final
+    /// snapshot + `.disconnected`) to drain to the consumer before ending the stream.
+    public func finish() {
+        let resumeWaiter: CheckedContinuation<AgentMonitorStreamEvent?, Never>? = lock.withLock {
+            finished = true
+            guard queue.isEmpty else { return nil }
+            let currentWaiter = waiter
+            waiter = nil
+            return currentWaiter
+        }
+        resumeWaiter?.resume(returning: nil)
+    }
+
+    /// Immediately terminates the stream, discards queued events, wakes any awaiting consumer,
+    /// and invokes the termination handler at most once.
+    public func cancel() {
+        let (resumeWaiter, handler): (CheckedContinuation<AgentMonitorStreamEvent?, Never>?, (@Sendable () -> Void)?) = lock.withLock {
+            finished = true
+            cancelled = true
+            queue.removeAll(keepingCapacity: false)
+            bufferedSnapshotCount = 0
+            let currentWaiter = waiter
+            waiter = nil
+            let callback: (@Sendable () -> Void)?
+            if !terminatedCallbackFired {
+                terminatedCallbackFired = true
+                callback = onTerminateHandler
+            } else {
+                callback = nil
+            }
+            return (currentWaiter, callback)
+        }
+        resumeWaiter?.resume(returning: nil)
+        handler?()
+    }
+
+    public func makeStream() -> AsyncStream<AgentMonitorStreamEvent> {
+        AsyncStream(unfolding: { [self] in
+            await self.nextEvent()
+        }, onCancel: { [self] in
+            self.cancel()
+        })
+    }
+
+    private func nextEvent() async -> AgentMonitorStreamEvent? {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<AgentMonitorStreamEvent?, Never>) in
+                enum Action {
+                    case resume(AgentMonitorStreamEvent?)
+                    case wait
+                }
+                let action: Action = lock.withLock {
+                    if cancelled {
+                        return .resume(nil)
+                    }
+                    if !queue.isEmpty {
+                        let event = queue.removeFirst()
+                        if case .snapshot = event {
+                            bufferedSnapshotCount = max(0, bufferedSnapshotCount - 1)
+                        }
+                        return .resume(event)
+                    }
+                    if finished {
+                        return .resume(nil)
+                    }
+                    waiter = continuation
+                    return .wait
+                }
+                if case .resume(let event) = action {
+                    continuation.resume(returning: event)
+                }
+            }
+        } onCancel: {
+            self.cancel()
+        }
     }
 }
 
