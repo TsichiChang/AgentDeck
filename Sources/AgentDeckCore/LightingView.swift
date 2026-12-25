@@ -129,12 +129,23 @@ struct LightingView: View {
     @Environment(\.colorScheme) private var scheme
     @ObservedObject var store: DeckStore
     @StateObject private var localPreview = LocalAmbientPreviewModel()
+    @StateObject private var lightingDraft: DebouncedPreferenceDraft<AmbientLightingConfig>
     @State private var showFineTransition = false
     @State private var showKeyColors = false
-    @State private var draftLighting: AmbientLightingConfig?
-    @State private var lightingSaveTask: Task<Void, Never>?
 
-    private var lighting: AmbientLightingConfig { draftLighting ?? store.preferences.lighting }
+    init(store: DeckStore) {
+        self.store = store
+        _lightingDraft = StateObject(wrappedValue: DebouncedPreferenceDraft(
+            initialValue: store.preferences.lighting,
+            debounceInterval: .milliseconds(220),
+            normalize: { $0.normalized() },
+            onCommit: { [weak store] updated in
+                store?.edit(.updateLighting(updated))
+            }
+        ))
+    }
+
+    private var lighting: AmbientLightingConfig { lightingDraft.value }
 
     var body: some View {
         ScrollView {
@@ -150,15 +161,14 @@ struct LightingView: View {
             }
             .padding(20)
         }
+        .onAppear {
+            lightingDraft.syncExternal(store.preferences.lighting)
+        }
         .onChange(of: store.preferences.lighting) { _, updated in
-            if let draft = draftLighting, draft == updated {
-                draftLighting = nil
-            } else if lightingSaveTask == nil {
-                draftLighting = nil
-            }
+            lightingDraft.syncExternal(updated)
         }
         .onDisappear {
-            flushLightingDraft()
+            lightingDraft.flush()
         }
     }
 
@@ -173,10 +183,9 @@ struct LightingView: View {
                     localActive: store.preferences.ambientEnabled,
                     onDemo: { triggerPreview(.transitionDemo()) },
                     onReset: {
-                        lightingSaveTask?.cancel()
-                        lightingSaveTask = nil
-                        draftLighting = nil
+                        lightingDraft.discard()
                         store.edit(.resetLighting)
+                        lightingDraft.reset(to: store.preferences.lighting)
                     },
                     canDemo: store.preferences.ambientEnabled
                 )
@@ -316,10 +325,9 @@ struct LightingView: View {
     }
 
     private func applyPreset(_ preset: AmbientLightingConfig) {
-        lightingSaveTask?.cancel()
-        lightingSaveTask = nil
-        draftLighting = nil
+        lightingDraft.discard()
         store.edit(.applyLightingPreset(preset))
+        lightingDraft.reset(to: store.preferences.lighting)
     }
 
     // MARK: - Master Control
@@ -395,12 +403,12 @@ struct LightingView: View {
         ) {
             VStack(spacing: 9) {
                 ForEach(Array(lighting.priorityOrder.enumerated()), id: \.element) { rank, key in
-                    AmbientStateRuleCard(
+                    AmbientStateRuleEditorRow(
                         rank: rank + 1,
                         total: lighting.priorityOrder.count,
                         stateKey: key,
-                        inactiveLabel: lighting.inactiveLightBarLabel,
                         rule: lighting.rule(for: key),
+                        layout: .studio(inactiveLabel: lighting.inactiveLightBarLabel),
                         onMoveUp: { mutateLighting { $0.movePriority(key, by: -1) } },
                         onMoveDown: { mutateLighting { $0.movePriority(key, by: 1) } },
                         onChange: { updated in mutateLighting { $0.setRule(updated, for: key) } },
@@ -435,17 +443,17 @@ struct LightingView: View {
             }
         ) {
             VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 8) {
-                    transitionPresetPill(index: 0, title: "立即", detail: "0s")
-                    transitionPresetPill(index: 1, title: "轻快", detail: "0.35s")
-                    transitionPresetPill(index: 2, title: "柔和", detail: "0.85s")
-                    transitionPresetPill(index: 3, title: "极柔", detail: "1.40s")
+                LightingTransitionPresetPicker(
+                    selected: LightingTransitionPreset.matching(lighting),
+                    style: .studio
+                ) { preset in
+                    mutateLighting { preset.apply(to: &$0) }
                 }
 
                 if showFineTransition {
                     StudioDivider()
                     VStack(alignment: .leading, spacing: 10) {
-                        sliderRow(
+                        LightingSliderRow(
                             title: "切换时长",
                             value: Binding(
                                 get: { lighting.transitionSeconds },
@@ -453,9 +461,14 @@ struct LightingView: View {
                             ),
                             range: 0.0...2.0,
                             step: 0.05,
-                            readout: String(format: "%.2fs", lighting.transitionSeconds)
+                            readout: String(format: "%.2fs", lighting.transitionSeconds),
+                            titleWidth: 96,
+                            titleFontSize: 12,
+                            readoutWidth: 48,
+                            readoutFontSize: 11.5,
+                            onCommit: { flushLightingDraft() }
                         )
-                        sliderRow(
+                        LightingSliderRow(
                             title: "切入闪烁时长",
                             value: Binding(
                                 get: { lighting.urgentTransitionSeconds },
@@ -463,7 +476,12 @@ struct LightingView: View {
                             ),
                             range: 0.0...0.5,
                             step: 0.02,
-                            readout: String(format: "%.2fs", lighting.urgentTransitionSeconds)
+                            readout: String(format: "%.2fs", lighting.urgentTransitionSeconds),
+                            titleWidth: 96,
+                            titleFontSize: 12,
+                            readoutWidth: 48,
+                            readoutFontSize: 11.5,
+                            onCommit: { flushLightingDraft() }
                         )
                         HStack {
                             Text("缓动曲线")
@@ -484,76 +502,6 @@ struct LightingView: View {
                     }
                     .padding(.top, 2)
                 }
-            }
-        }
-    }
-
-    private func transitionPresetPill(index: Int, title: String, detail: String) -> some View {
-        let active = transitionPresetIndex == index
-        return Button {
-            applyTransitionPreset(index)
-        } label: {
-            VStack(spacing: 2) {
-                Text(title)
-                    .font(.system(size: 12, weight: active ? .semibold : .medium))
-                    .foregroundStyle(active ? DeckPalette.textPrimary : DeckPalette.textSecondary)
-                Text(detail)
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(active ? DeckPalette.textSecondary : DeckPalette.textTertiary)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 8)
-            .background(
-                ZStack {
-                    RoundedRectangle(cornerRadius: 9.5, style: .continuous)
-                        .fill(active ? DeckPalette.surfaceElevated : DeckPalette.surfaceRecessed.opacity(0.65))
-                    if active {
-                        RoundedRectangle(cornerRadius: 9.5, style: .continuous)
-                            .fill(DeckPalette.surfaceSheen(for: scheme, elevated: true))
-                    }
-                }
-            )
-            .overlay(
-                Group {
-                    if active {
-                        RoundedRectangle(cornerRadius: 9.5, style: .continuous)
-                            .strokeBorder(DeckPalette.accent, lineWidth: 1.35)
-                    } else {
-                        RoundedRectangle(cornerRadius: 9.5, style: .continuous)
-                            .strokeBorder(DeckPalette.border, lineWidth: 0.85)
-                    }
-                }
-            )
-        }
-        .buttonStyle(TactilePadStyle(scale: 0.98))
-    }
-
-    private var transitionPresetIndex: Int {
-        if lighting.transitionCurve == .none || lighting.transitionSeconds < 0.05 { return 0 }
-        if lighting.transitionSeconds < 0.6 { return 1 }
-        if lighting.transitionSeconds < 1.15 { return 2 }
-        return 3
-    }
-
-    private func applyTransitionPreset(_ idx: Int) {
-        mutateLighting { cfg in
-            switch idx {
-            case 0:
-                cfg.transitionSeconds = 0.0
-                cfg.urgentTransitionSeconds = 0.0
-                cfg.transitionCurve = .none
-            case 1:
-                cfg.transitionSeconds = 0.35
-                cfg.urgentTransitionSeconds = 0.10
-                cfg.transitionCurve = .smoothstep
-            case 2:
-                cfg.transitionSeconds = 0.85
-                cfg.urgentTransitionSeconds = 0.18
-                cfg.transitionCurve = .smootherstep
-            default:
-                cfg.transitionSeconds = 1.40
-                cfg.urgentTransitionSeconds = 0.25
-                cfg.transitionCurve = .smootherstep
             }
         }
     }
@@ -679,57 +627,20 @@ struct LightingView: View {
         }
     }
 
-    private func sliderRow(title: String, value: Binding<Double>, range: ClosedRange<Double>, step: Double, readout: String) -> some View {
-        HStack(spacing: 10) {
-            Text(title)
-                .font(.system(size: 12))
-                .foregroundStyle(DeckPalette.textSecondary)
-                .frame(width: 96, alignment: .leading)
-            Slider(value: value, in: range, step: step) { editing in
-                if !editing { flushLightingDraft() }
-            }
-            Text(readout)
-                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                .foregroundStyle(DeckPalette.textPrimary)
-                .frame(width: 48, alignment: .trailing)
-        }
-    }
-
     private func mutateLighting(_ transform: (inout AmbientLightingConfig) -> Void) {
-        lightingSaveTask?.cancel()
-        lightingSaveTask = nil
-        var next = lighting
-        transform(&next)
-        let normalized = next.normalized()
-        draftLighting = nil
-        store.edit(.updateLighting(normalized))
+        lightingDraft.commit(transform)
     }
 
     private func stageLighting(_ transform: (inout AmbientLightingConfig) -> Void) {
-        var next = lighting
-        transform(&next)
-        let normalized = next.normalized()
-        draftLighting = normalized
-        lightingSaveTask?.cancel()
-        lightingSaveTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(220))
-            guard !Task.isCancelled else { return }
-            flushLightingDraft()
-        }
+        lightingDraft.stage(transform)
     }
 
     private func flushLightingDraft() {
-        lightingSaveTask?.cancel()
-        lightingSaveTask = nil
-        guard let pending = draftLighting else { return }
-        draftLighting = nil
-        if pending != store.preferences.lighting {
-            store.edit(.updateLighting(pending))
-        }
+        lightingDraft.flush()
     }
 
     private func triggerPreview(_ request: AmbientPreviewRequest) {
-        flushLightingDraft()
+        lightingDraft.flush()
         if !store.preferences.ambientEnabled {
             store.edit(.ambientEnabled(true))
         }
@@ -829,365 +740,6 @@ struct Made90KeyMatrixSectionCard: View {
                         .foregroundStyle(DeckPalette.textSecondary)
                 }
             }
-        }
-    }
-}
-
-// MARK: - Studio Per-State Rule Card
-
-private struct AmbientStateRuleCard: View {
-    @Environment(\.colorScheme) private var scheme
-    let rank: Int
-    let total: Int
-    let stateKey: AmbientStateKey
-    let inactiveLabel: String
-    let rule: AmbientStateRule
-    let onMoveUp: () -> Void
-    let onMoveDown: () -> Void
-    let onChange: (AmbientStateRule) -> Void
-    let onStageChange: (AmbientStateRule) -> Void
-    let onCommitChange: () -> Void
-    let onPreview: () -> Void
-    @State private var expanded = false
-
-    private var speedPresets: (slow: Double, medium: Double, fast: Double) {
-        switch rule.style {
-        case .pingPong, .flowRight: return (4.6, 3.4, 1.8)
-        default: return (4.4, 2.2, 0.95)
-        }
-    }
-
-    private var activeSpeedTag: Int {
-        let p = speedPresets
-        let dSlow = abs(rule.periodSeconds - p.slow)
-        let dMed = abs(rule.periodSeconds - p.medium)
-        let dFast = abs(rule.periodSeconds - p.fast)
-        if dFast <= dMed && dFast <= dSlow { return 2 }
-        if dMed <= dSlow { return 1 }
-        return 0
-    }
-
-    private var accentBarColor: Color {
-        if rule.style == .releaseNative || !rule.enabled {
-            return DeckPalette.textTertiary.opacity(0.35)
-        }
-        let (r, g, b) = Color.deckRGBComponents(rule.color)
-        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
-        if lum > 0.82 && scheme == .light {
-            return Color(red: 0.65, green: 0.71, blue: 0.80)
-        }
-        return Color(deckHex: rule.color)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                // Left Vertical LED Accent Bar with micro glow
-                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(accentBarColor)
-                    .frame(width: 3, height: 28)
-                    .shadow(color: rule.enabled && rule.style != .releaseNative ? accentBarColor.opacity(0.45) : .clear, radius: 3, x: 0, y: 0)
-
-                // Rank & Reorder controls
-                HStack(spacing: 4) {
-                    Text("\(rank)")
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .foregroundStyle(DeckPalette.textSecondary)
-                        .frame(width: 20, height: 20)
-                        .background(DeckPalette.surface, in: Circle())
-                        .overlay(Circle().strokeBorder(DeckPalette.border, lineWidth: 0.75))
-
-                    VStack(spacing: 2) {
-                        Button(action: onMoveUp) {
-                            Image(systemName: "chevron.up")
-                                .font(.system(size: 8.5, weight: .bold))
-                                .foregroundStyle(rank == 1 ? DeckPalette.textTertiary.opacity(0.35) : DeckPalette.textSecondary)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(rank == 1)
-
-                        Button(action: onMoveDown) {
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 8.5, weight: .bold))
-                                .foregroundStyle(rank == total ? DeckPalette.textTertiary.opacity(0.35) : DeckPalette.textSecondary)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(rank == total)
-                    }
-                }
-
-                StudioSwitch(
-                    isOn: Binding(
-                        get: { rule.enabled },
-                        set: { var next = rule; next.enabled = $0; onChange(next) }
-                    ),
-                    mini: true
-                )
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(stateKey.title)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(DeckPalette.textPrimary)
-                        .lineLimit(1)
-                    if rule.style != .releaseNative {
-                        Text("#\(rule.color)")
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(DeckPalette.textTertiary)
-                    }
-                }
-                .frame(width: 118, alignment: .leading)
-
-                if rule.style != .releaseNative {
-                    ColorPicker("", selection: Binding(
-                        get: { Color(deckHex: rule.color) },
-                        set: { var next = rule; next.color = $0.deckHex; onStageChange(next) }
-                    ), supportsOpacity: false)
-                    .labelsHidden()
-                    .frame(width: 30)
-                } else {
-                    Image(systemName: "keyboard")
-                        .font(.system(size: 13))
-                        .foregroundStyle(DeckPalette.textTertiary)
-                        .frame(width: 30)
-                }
-
-                Picker("", selection: Binding(
-                    get: { rule.style },
-                    set: { style in
-                        var next = rule
-                        next.style = style
-                        if style == .pingPong || style == .flowRight {
-                            next.periodSeconds = max(1.4, min(5.0, next.periodSeconds))
-                        }
-                        onChange(next)
-                    }
-                )) {
-                    ForEach(AmbientMotionStyle.options(for: stateKey)) { style in
-                        Text(style == .releaseNative ? inactiveLabel : style.title).tag(style)
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 128)
-
-                quickControl
-
-                Spacer(minLength: 4)
-
-                HStack(spacing: 6) {
-                    Button(action: onPreview) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "play.fill")
-                                .font(.system(size: 9))
-                            Text("预览")
-                        }
-                    }
-                    .buttonStyle(DeckSecondaryButtonStyle(compact: true))
-                    .disabled(!rule.enabled)
-
-                    if rule.enabled && rule.style != .releaseNative {
-                        Button {
-                            withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
-                                expanded.toggle()
-                            }
-                        } label: {
-                            Image(systemName: expanded ? "chevron.up" : "slider.horizontal.3")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(expanded ? DeckPalette.accent : DeckPalette.textSecondary)
-                                .frame(width: 26, height: 26)
-                                .background(
-                                    expanded ? DeckPalette.accentSoft : DeckPalette.surface,
-                                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .strokeBorder(expanded ? DeckPalette.accent.opacity(0.4) : DeckPalette.border, lineWidth: 0.8)
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .help("调整灯效参数")
-                    }
-                }
-            }
-
-            if expanded && rule.enabled && rule.style != .releaseNative {
-                StudioDivider()
-                fineControls
-                    .padding(.leading, 14)
-                    .padding(.top, 2)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .opacity(rule.enabled ? 1.0 : 0.56)
-        .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(DeckPalette.surfaceRecessed.opacity(scheme == .dark ? 0.72 : 0.60))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(DeckPalette.border, lineWidth: 1)
-        )
-    }
-
-    @ViewBuilder
-    private var quickControl: some View {
-        if !rule.enabled || rule.style == .steady || rule.style == .releaseNative {
-            EmptyView()
-        } else if rule.style == .flash {
-            HStack(spacing: 6) {
-                HStack(spacing: 0) {
-                    Button {
-                        if rule.flashCount > 1 {
-                            var next = rule; next.flashCount -= 1; onChange(next)
-                        }
-                    } label: {
-                        Image(systemName: "minus")
-                            .font(.system(size: 9.5, weight: .bold))
-                            .frame(width: 22, height: 22)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(rule.flashCount <= 1)
-
-                    Text("\(rule.flashCount) 次")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(DeckPalette.textPrimary)
-                        .frame(minWidth: 34)
-
-                    Button {
-                        if rule.flashCount < 10 {
-                            var next = rule; next.flashCount += 1; onChange(next)
-                        }
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 9.5, weight: .bold))
-                            .frame(width: 22, height: 22)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(rule.flashCount >= 10)
-                }
-                .padding(.horizontal, 2)
-                .background(DeckPalette.surface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.75))
-
-                Text(String(format: "%.2fs / %.2fs", rule.flashOnSeconds, rule.flashGapSeconds))
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(DeckPalette.textTertiary)
-            }
-        } else {
-            HStack(spacing: 6) {
-                HStack(spacing: 2) {
-                    speedPill(tag: 0, label: "慢")
-                    speedPill(tag: 1, label: "中")
-                    speedPill(tag: 2, label: "快")
-                }
-                .padding(2)
-                .background(DeckPalette.surface, in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 7.5, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.75))
-
-                Text(String(format: "%.1fs", rule.periodSeconds))
-                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(DeckPalette.textTertiary)
-                    .frame(width: 30, alignment: .trailing)
-            }
-        }
-    }
-
-    private func speedPill(tag: Int, label: String) -> some View {
-        let active = activeSpeedTag == tag
-        return Button {
-            var next = rule
-            let p = speedPresets
-            next.periodSeconds = tag == 0 ? p.slow : tag == 1 ? p.medium : p.fast
-            onChange(next)
-        } label: {
-            Text(label)
-                .font(.system(size: 10.5, weight: active ? .semibold : .medium))
-                .foregroundStyle(active ? DeckPalette.textPrimary : DeckPalette.textSecondary)
-                .frame(width: 28, height: 20)
-                .background(
-                    active ? DeckPalette.surfaceElevated : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-                )
-                .shadow(color: active ? Color.black.opacity(scheme == .dark ? 0.25 : 0.08) : .clear, radius: 1, x: 0, y: 0.5)
-        }
-        .buttonStyle(.plain)
-    }
-
-    @ViewBuilder
-    private var fineControls: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if rule.style.usesPeriod {
-                fineSlider(
-                    title: "完整周期",
-                    value: Binding(
-                        get: { rule.periodSeconds },
-                        set: { var next = rule; next.periodSeconds = $0; onStageChange(next) }
-                    ),
-                    range: 0.4...6.0,
-                    step: 0.05,
-                    readout: String(format: "%.2fs", rule.periodSeconds)
-                )
-            }
-            if rule.style == .flash {
-                fineSlider(
-                    title: "亮灯时长",
-                    value: Binding(
-                        get: { rule.flashOnSeconds },
-                        set: { var next = rule; next.flashOnSeconds = $0; onStageChange(next) }
-                    ),
-                    range: 0.10...1.50,
-                    step: 0.05,
-                    readout: String(format: "%.2fs", rule.flashOnSeconds)
-                )
-                fineSlider(
-                    title: "灭灯间隔",
-                    value: Binding(
-                        get: { rule.flashGapSeconds },
-                        set: { var next = rule; next.flashGapSeconds = $0; onStageChange(next) }
-                    ),
-                    range: 0.10...1.00,
-                    step: 0.05,
-                    readout: String(format: "%.2fs", rule.flashGapSeconds)
-                )
-            }
-            if rule.style.usesPeriod {
-                fineSlider(
-                    title: "最低亮度",
-                    value: Binding(
-                        get: { rule.minBrightness },
-                        set: { var next = rule; next.minBrightness = $0; onStageChange(next) }
-                    ),
-                    range: 0.05...0.70,
-                    step: 0.05,
-                    readout: "\(Int((rule.minBrightness * 100).rounded()))%"
-                )
-            }
-            fineSlider(
-                title: rule.style == .steady ? "常亮亮度" : "最高亮度",
-                value: Binding(
-                    get: { rule.maxBrightness },
-                    set: { var next = rule; next.maxBrightness = $0; onStageChange(next) }
-                ),
-                range: 0.20...1.00,
-                step: 0.05,
-                readout: "\(Int((rule.maxBrightness * 100).rounded()))%"
-            )
-        }
-    }
-
-    private func fineSlider(title: String, value: Binding<Double>, range: ClosedRange<Double>, step: Double, readout: String) -> some View {
-        HStack(spacing: 10) {
-            Text(title)
-                .font(.system(size: 11.5))
-                .foregroundStyle(DeckPalette.textSecondary)
-                .frame(width: 72, alignment: .leading)
-            Slider(value: value, in: range, step: step) { editing in
-                if !editing { onCommitChange() }
-            }
-            Text(readout)
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                .foregroundStyle(DeckPalette.textPrimary)
-                .frame(width: 44, alignment: .trailing)
         }
     }
 }

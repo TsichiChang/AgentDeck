@@ -5,7 +5,12 @@ import SwiftUI
 struct CommandsView: View {
     @Environment(\.colorScheme) private var scheme
     @ObservedObject var store: DeckStore
+    @State private var resetGeneration = 0
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 14), count: 2)
+
+    init(store: DeckStore) {
+        self.store = store
+    }
 
     var body: some View {
         ScrollView {
@@ -37,6 +42,7 @@ struct CommandsView: View {
                     Spacer()
 
                     Button {
+                        resetGeneration &+= 1
                         store.edit(.resetCommands)
                     } label: {
                         HStack(spacing: 5) {
@@ -57,13 +63,17 @@ struct CommandsView: View {
                             command: command,
                             hotkeyDisplay: store.preferences.hotkeyBindings.t3Commands[command.id]?.displayString,
                             canDraft: canDraft,
-                            onSaveTitle: { value in
-                                guard store.preferences.commands.contains(where: { $0.id == command.id }) else { return }
-                                store.edit(.commandTitle(command.id, value))
-                            },
-                            onSavePrompt: { value in
-                                guard store.preferences.commands.contains(where: { $0.id == command.id }) else { return }
-                                store.edit(.commandPrompt(command.id, value))
+                            resetGeneration: resetGeneration,
+                            onSave: { [weak store = self.store] updated in
+                                guard let store,
+                                      let current = store.preferences.commands.first(where: { $0.id == command.id })
+                                else { return }
+                                if updated.title != current.title {
+                                    store.edit(.commandTitle(command.id, updated.title))
+                                }
+                                if updated.prompt != current.prompt {
+                                    store.edit(.commandPrompt(command.id, updated.prompt))
+                                }
                             },
                             onTestDraft: { store.input(.command(index)) }
                         )
@@ -120,6 +130,16 @@ struct CommandsView: View {
     }
 }
 
+private struct HostActionDraft: Equatable {
+    var title: String
+    var prompt: String
+
+    init(_ command: DeckCommand) {
+        self.title = command.title
+        self.prompt = command.prompt
+    }
+}
+
 /// Debounced editor card for a single preset Host Action so typing stays silky-smooth
 /// instead of performing synchronous atomic `preferences.json` writes on every character.
 private struct HostActionEditorCard: View {
@@ -128,32 +148,31 @@ private struct HostActionEditorCard: View {
     let command: DeckCommand
     let hotkeyDisplay: String?
     let canDraft: Bool
-    let onSaveTitle: (String) -> Void
-    let onSavePrompt: (String) -> Void
+    let resetGeneration: Int
     let onTestDraft: () -> Void
 
-    @State private var draftTitle: String
-    @State private var draftPrompt: String
-    @State private var saveTask: Task<Void, Never>?
+    @StateObject private var draft: DebouncedPreferenceDraft<HostActionDraft>
 
     init(
         index: Int,
         command: DeckCommand,
         hotkeyDisplay: String?,
         canDraft: Bool,
-        onSaveTitle: @escaping (String) -> Void,
-        onSavePrompt: @escaping (String) -> Void,
+        resetGeneration: Int,
+        onSave: @escaping (HostActionDraft) -> Void,
         onTestDraft: @escaping () -> Void
     ) {
         self.index = index
         self.command = command
         self.hotkeyDisplay = hotkeyDisplay
         self.canDraft = canDraft
-        self.onSaveTitle = onSaveTitle
-        self.onSavePrompt = onSavePrompt
+        self.resetGeneration = resetGeneration
         self.onTestDraft = onTestDraft
-        _draftTitle = State(initialValue: command.title)
-        _draftPrompt = State(initialValue: command.prompt)
+        _draft = StateObject(wrappedValue: DebouncedPreferenceDraft(
+            initialValue: HostActionDraft(command),
+            debounceInterval: .milliseconds(350),
+            onCommit: onSave
+        ))
     }
 
     var body: some View {
@@ -171,7 +190,7 @@ private struct HostActionEditorCard: View {
                 }
                 Spacer()
                 Button {
-                    flushPendingSaves()
+                    draft.flush()
                     onTestDraft()
                 } label: {
                     HStack(spacing: 4) {
@@ -190,11 +209,11 @@ private struct HostActionEditorCard: View {
                 Image(systemName: "tag")
                     .font(.system(size: 10.5))
                     .foregroundStyle(DeckPalette.textTertiary)
-                TextField("命令名称", text: $draftTitle)
+                TextField("命令名称", text: draft.stagedBinding(\.title))
                     .textFieldStyle(.plain)
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(DeckPalette.textPrimary)
-                    .onSubmit { flushPendingSaves() }
+                    .onSubmit { draft.flush() }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
@@ -202,7 +221,7 @@ private struct HostActionEditorCard: View {
             .overlay(RoundedRectangle(cornerRadius: 8.5, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 1))
 
             // Prompt input
-            TextEditor(text: $draftPrompt)
+            TextEditor(text: draft.stagedBinding(\.prompt))
                 .font(.system(size: 12))
                 .foregroundStyle(DeckPalette.textPrimary)
                 .scrollContentBackground(.hidden)
@@ -223,39 +242,15 @@ private struct HostActionEditorCard: View {
         .overlay(SpecularRimBorder(cornerRadius: 14, lineWidth: 0.9, emphasis: 1.0))
         .shadow(color: DeckPalette.contactShadow(for: scheme).opacity(0.5), radius: 1, x: 0, y: 0.6)
         .shadow(color: DeckPalette.cardShadow(for: scheme), radius: scheme == .dark ? 8 : 5, x: 0, y: 2)
-        .onChange(of: draftTitle) { _, _ in scheduleSave() }
-        .onChange(of: draftPrompt) { _, _ in scheduleSave() }
+        .onAppear {
+            draft.syncExternal(HostActionDraft(command))
+        }
         .onChange(of: command) { _, updated in
-            if saveTask == nil {
-                if draftTitle != updated.title { draftTitle = updated.title }
-                if draftPrompt != updated.prompt { draftPrompt = updated.prompt }
-            }
+            draft.syncExternal(HostActionDraft(updated))
         }
-        .onDisappear { flushPendingSaves() }
-    }
-
-    private func scheduleSave() {
-        guard draftTitle != command.title || draftPrompt != command.prompt else {
-            saveTask?.cancel()
-            saveTask = nil
-            return
+        .onChange(of: resetGeneration) { _, _ in
+            draft.reset(to: HostActionDraft(command))
         }
-        saveTask?.cancel()
-        saveTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(350))
-            guard !Task.isCancelled else { return }
-            flushPendingSaves()
-        }
-    }
-
-    private func flushPendingSaves() {
-        saveTask?.cancel()
-        saveTask = nil
-        if draftTitle != command.title {
-            onSaveTitle(draftTitle)
-        }
-        if draftPrompt != command.prompt {
-            onSavePrompt(draftPrompt)
-        }
+        .onDisappear { draft.flush() }
     }
 }

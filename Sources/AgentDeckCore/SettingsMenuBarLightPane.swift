@@ -10,14 +10,26 @@ struct SettingsMenuBarLightPane: View {
     @ObservedObject var store: DeckStore
     @ObservedObject var navigation: SettingsNavigationState
 
-    @State private var draftLighting: AmbientLightingConfig?
-    @State private var saveTask: Task<Void, Never>?
+    @StateObject private var lightingDraft: DebouncedPreferenceDraft<AmbientLightingConfig>
     @State private var previewState: AmbientStateKey?
     @State private var previewResetTask: Task<Void, Never>?
     @State private var lastNonLightStyle: MenuBarDisplayStyle = .smartCount
 
+    init(store: DeckStore, navigation: SettingsNavigationState) {
+        self.store = store
+        self.navigation = navigation
+        _lightingDraft = StateObject(wrappedValue: DebouncedPreferenceDraft(
+            initialValue: store.preferences.menuBarLighting,
+            debounceInterval: .milliseconds(160),
+            normalize: { $0.normalized() },
+            onCommit: { [weak store] updated in
+                _ = store?.edit(.updateMenuBarLighting(updated))
+            }
+        ))
+    }
+
     private var menuBarLighting: AmbientLightingConfig {
-        draftLighting ?? store.preferences.menuBarLighting
+        lightingDraft.value
     }
 
     private var isEnabled: Bool {
@@ -49,6 +61,7 @@ struct SettingsMenuBarLightPane: View {
                 .settingsSearchHighlight(["menubar-light-transition"], highlightedID: navigation.highlightedEntryID)
         }
         .onAppear {
+            lightingDraft.syncExternal(store.preferences.menuBarLighting)
             if store.preferences.menuBarStyle != .lightBar {
                 lastNonLightStyle = store.preferences.menuBarStyle
             }
@@ -59,14 +72,10 @@ struct SettingsMenuBarLightPane: View {
             }
         }
         .onChange(of: store.preferences.menuBarLighting) { _, updated in
-            if let draft = draftLighting, draft == updated {
-                draftLighting = nil
-            } else if saveTask == nil {
-                draftLighting = nil
-            }
+            lightingDraft.syncExternal(updated)
         }
         .onDisappear {
-            flushDraft()
+            lightingDraft.flush()
             previewResetTask?.cancel()
         }
     }
@@ -80,10 +89,9 @@ struct SettingsMenuBarLightPane: View {
             icon: "rectangle.topthird.inset.filled",
             trailing: {
                 Button("恢复默认") {
-                    saveTask?.cancel()
-                    saveTask = nil
-                    draftLighting = nil
+                    lightingDraft.discard()
                     if store.edit(.resetMenuBarLighting) {
+                        lightingDraft.reset(to: store.preferences.menuBarLighting)
                         navigation.showNotice("已恢复 Mac 顶部灯带默认设置")
                     }
                 }
@@ -277,10 +285,9 @@ struct SettingsMenuBarLightPane: View {
     private func presetCard(title: String, subtitle: String, preset: AmbientLightingConfig) -> some View {
         let selected = menuBarLighting.matchesMenuBarPreset(preset)
         return Button {
-            saveTask?.cancel()
-            saveTask = nil
-            draftLighting = nil
+            lightingDraft.discard()
             if store.edit(.applyMenuBarLightingPreset(preset)) {
+                lightingDraft.reset(to: store.preferences.menuBarLighting)
                 navigation.showNotice("已应用 Mac 顶部灯带「\(title)」预设")
             }
         } label: {
@@ -326,11 +333,12 @@ struct SettingsMenuBarLightPane: View {
         ) {
             VStack(spacing: 8) {
                 ForEach(Array(orderedActiveStates.enumerated()), id: \.element) { idx, key in
-                    MenuBarStateRuleRow(
+                    AmbientStateRuleEditorRow(
                         rank: idx + 1,
                         total: orderedActiveStates.count,
                         stateKey: key,
                         rule: menuBarLighting.rule(for: key),
+                        layout: .compact,
                         onMoveUp: { moveActivePriority(key, by: -1) },
                         onMoveDown: { moveActivePriority(key, by: 1) },
                         onChange: { updated in mutateLighting { $0.setRule(updated, for: key) } },
@@ -351,66 +359,13 @@ struct SettingsMenuBarLightPane: View {
             subtitle: "控制状态切换时屏幕顶部灯带的颜色渐变速度。",
             icon: "waveform.path.ecg"
         ) {
-            HStack(spacing: 8) {
-                transitionPill(index: 0, title: "立即", detail: "0s")
-                transitionPill(index: 1, title: "轻快", detail: "0.35s")
-                transitionPill(index: 2, title: "柔和", detail: "0.85s")
-                transitionPill(index: 3, title: "极柔", detail: "1.40s")
+            LightingTransitionPresetPicker(
+                selected: LightingTransitionPreset.matching(menuBarLighting),
+                style: .compact
+            ) { preset in
+                mutateLighting { preset.apply(to: &$0) }
             }
         }
-    }
-
-    private var transitionPresetIndex: Int {
-        if menuBarLighting.transitionCurve == .none || menuBarLighting.transitionSeconds < 0.05 { return 0 }
-        if menuBarLighting.transitionSeconds < 0.6 { return 1 }
-        if menuBarLighting.transitionSeconds < 1.15 { return 2 }
-        return 3
-    }
-
-    private func transitionPill(index: Int, title: String, detail: String) -> some View {
-        let active = transitionPresetIndex == index
-        return Button {
-            mutateLighting { cfg in
-                switch index {
-                case 0:
-                    cfg.transitionSeconds = 0.0
-                    cfg.urgentTransitionSeconds = 0.0
-                    cfg.transitionCurve = .none
-                case 1:
-                    cfg.transitionSeconds = 0.35
-                    cfg.urgentTransitionSeconds = 0.10
-                    cfg.transitionCurve = .smoothstep
-                case 2:
-                    cfg.transitionSeconds = 0.85
-                    cfg.urgentTransitionSeconds = 0.18
-                    cfg.transitionCurve = .smootherstep
-                default:
-                    cfg.transitionSeconds = 1.40
-                    cfg.urgentTransitionSeconds = 0.26
-                    cfg.transitionCurve = .smootherstep
-                }
-            }
-        } label: {
-            VStack(spacing: 2) {
-                Text(title)
-                    .font(.system(size: 12, weight: active ? .semibold : .medium))
-                    .foregroundStyle(active ? DeckPalette.textPrimary : DeckPalette.textSecondary)
-                Text(detail)
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(active ? DeckPalette.textSecondary : DeckPalette.textTertiary)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 7.5)
-            .background(
-                active ? DeckPalette.surfaceElevated : DeckPalette.surfaceRecessed.opacity(0.65),
-                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(active ? DeckPalette.accent : DeckPalette.border, lineWidth: active ? 1.35 : 0.8)
-            )
-        }
-        .buttonStyle(TactilePadStyle(scale: 0.98))
     }
 
     // MARK: - Helpers
@@ -428,37 +383,15 @@ struct SettingsMenuBarLightPane: View {
     }
 
     private func mutateLighting(_ transform: (inout AmbientLightingConfig) -> Void) {
-        saveTask?.cancel()
-        saveTask = nil
-        var next = menuBarLighting
-        transform(&next)
-        let normalized = next.normalized()
-        draftLighting = nil
-        if normalized != store.preferences.menuBarLighting {
-            _ = store.edit(.updateMenuBarLighting(normalized))
-        }
+        lightingDraft.commit(transform)
     }
 
     private func stageLighting(_ transform: (inout AmbientLightingConfig) -> Void) {
-        var next = menuBarLighting
-        transform(&next)
-        draftLighting = next.normalized()
-        saveTask?.cancel()
-        saveTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(160))
-            guard !Task.isCancelled else { return }
-            flushDraft()
-        }
+        lightingDraft.stage(transform)
     }
 
     private func flushDraft() {
-        saveTask?.cancel()
-        saveTask = nil
-        guard let pending = draftLighting else { return }
-        draftLighting = nil
-        if pending != store.preferences.menuBarLighting {
-            _ = store.edit(.updateMenuBarLighting(pending))
-        }
+        lightingDraft.flush()
     }
 
     private func triggerPreview(for key: AmbientStateKey) {
@@ -469,235 +402,5 @@ struct SettingsMenuBarLightPane: View {
             guard !Task.isCancelled else { return }
             previewState = nil
         }
-    }
-}
-
-// MARK: - Compact Per-State Row for Settings Column
-
-private struct MenuBarStateRuleRow: View {
-    @Environment(\.colorScheme) private var scheme
-    let rank: Int
-    let total: Int
-    let stateKey: AmbientStateKey
-    let rule: AmbientStateRule
-    let onMoveUp: () -> Void
-    let onMoveDown: () -> Void
-    let onChange: (AmbientStateRule) -> Void
-    let onStageChange: (AmbientStateRule) -> Void
-    let onCommitChange: () -> Void
-    let onPreview: () -> Void
-    @State private var expanded = false
-
-    private var motionOptions: [AmbientMotionStyle] {
-        AmbientMotionStyle.options(for: stateKey).filter { $0 != .releaseNative }
-    }
-
-    private var speedPresets: (slow: Double, medium: Double, fast: Double) {
-        switch rule.style {
-        case .pingPong, .flowRight: return (4.6, 3.4, 1.8)
-        default: return (4.4, 2.2, 0.95)
-        }
-    }
-
-    private var activeSpeedTag: Int {
-        let p = speedPresets
-        let dSlow = abs(rule.periodSeconds - p.slow)
-        let dMed = abs(rule.periodSeconds - p.medium)
-        let dFast = abs(rule.periodSeconds - p.fast)
-        if dFast <= dMed && dFast <= dSlow { return 2 }
-        if dMed <= dSlow { return 1 }
-        return 0
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(rule.enabled ? Color(deckHex: rule.color) : DeckPalette.textTertiary.opacity(0.35))
-                    .frame(width: 3, height: 24)
-
-                HStack(spacing: 3) {
-                    Text("\(rank)")
-                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(DeckPalette.textSecondary)
-                        .frame(width: 18, height: 18)
-                        .background(DeckPalette.surface, in: Circle())
-                        .overlay(Circle().strokeBorder(DeckPalette.border, lineWidth: 0.75))
-
-                    VStack(spacing: 1) {
-                        Button(action: onMoveUp) {
-                            Image(systemName: "chevron.up")
-                                .font(.system(size: 8, weight: .bold))
-                                .foregroundStyle(rank == 1 ? DeckPalette.textTertiary.opacity(0.35) : DeckPalette.textSecondary)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(rank == 1)
-
-                        Button(action: onMoveDown) {
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 8, weight: .bold))
-                                .foregroundStyle(rank == total ? DeckPalette.textTertiary.opacity(0.35) : DeckPalette.textSecondary)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(rank == total)
-                    }
-                }
-
-                StudioSwitch(
-                    isOn: Binding(
-                        get: { rule.enabled },
-                        set: { var next = rule; next.enabled = $0; onChange(next) }
-                    ),
-                    mini: true
-                )
-
-                Text(stateKey.shortTitle)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(DeckPalette.textPrimary)
-                    .frame(width: 68, alignment: .leading)
-                    .lineLimit(1)
-
-                ColorPicker("", selection: Binding(
-                    get: { Color(deckHex: rule.color) },
-                    set: { var next = rule; next.color = $0.deckHex; onStageChange(next) }
-                ), supportsOpacity: false)
-                .labelsHidden()
-                .frame(width: 28)
-
-                Picker("", selection: Binding(
-                    get: { rule.style },
-                    set: { style in
-                        var next = rule
-                        next.style = style
-                        if style == .pingPong || style == .flowRight {
-                            next.periodSeconds = max(1.4, min(5.0, next.periodSeconds))
-                        }
-                        onChange(next)
-                    }
-                )) {
-                    ForEach(motionOptions) { style in
-                        Text(style.title).tag(style)
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 108)
-
-                Spacer(minLength: 4)
-
-                Button(action: onPreview) {
-                    Image(systemName: "play.fill")
-                        .font(.system(size: 9))
-                }
-                .buttonStyle(DeckSecondaryButtonStyle(compact: true))
-                .disabled(!rule.enabled)
-                .help("在顶部预览栏查看此状态")
-
-                if rule.enabled {
-                    Button {
-                        withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
-                            expanded.toggle()
-                        }
-                    } label: {
-                        Image(systemName: expanded ? "chevron.up" : "slider.horizontal.3")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(expanded ? DeckPalette.accent : DeckPalette.textSecondary)
-                            .frame(width: 24, height: 24)
-                            .background(
-                                expanded ? DeckPalette.accentSoft : DeckPalette.surface,
-                                in: RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                                    .strokeBorder(expanded ? DeckPalette.accent.opacity(0.4) : DeckPalette.border, lineWidth: 0.8)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .help("微调速度与亮度")
-                }
-            }
-
-            if expanded && rule.enabled {
-                StudioDivider()
-                VStack(alignment: .leading, spacing: 8) {
-                    if rule.style == .flash {
-                        HStack(spacing: 8) {
-                            Text("脉冲次数")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(DeckPalette.textSecondary)
-                                .frame(width: 64, alignment: .leading)
-                            Stepper("\(rule.flashCount) 次", value: Binding(
-                                get: { rule.flashCount },
-                                set: { var next = rule; next.flashCount = $0; onChange(next) }
-                            ), in: 1...10)
-                            .font(.system(size: 11.5, design: .monospaced))
-                        }
-                    } else if rule.style.usesPeriod {
-                        HStack(spacing: 8) {
-                            Text("动效速度")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(DeckPalette.textSecondary)
-                                .frame(width: 64, alignment: .leading)
-                            HStack(spacing: 6) {
-                                speedChip("慢", tag: 0, value: speedPresets.slow)
-                                speedChip("中", tag: 1, value: speedPresets.medium)
-                                speedChip("快", tag: 2, value: speedPresets.fast)
-                            }
-                        }
-                    }
-
-                    HStack(spacing: 8) {
-                        Text("最高亮度")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(DeckPalette.textSecondary)
-                            .frame(width: 64, alignment: .leading)
-                        Slider(value: Binding(
-                            get: { rule.maxBrightness },
-                            set: { var next = rule; next.maxBrightness = $0; onStageChange(next) }
-                        ), in: 0.20...1.0, step: 0.05) { editing in
-                            if !editing { onCommitChange() }
-                        }
-                        Text("\(Int((rule.maxBrightness * 100).rounded()))%")
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(DeckPalette.textSecondary)
-                            .frame(width: 34, alignment: .trailing)
-                    }
-                }
-                .padding(.leading, 12)
-                .padding(.top, 2)
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8.5)
-        .opacity(rule.enabled ? 1.0 : 0.55)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(DeckPalette.surfaceRecessed.opacity(scheme == .dark ? 0.72 : 0.60))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(DeckPalette.border, lineWidth: 0.9)
-        )
-    }
-
-    private func speedChip(_ title: String, tag: Int, value: Double) -> some View {
-        let active = activeSpeedTag == tag
-        return Button(title) {
-            var next = rule
-            next.periodSeconds = value
-            onChange(next)
-        }
-        .font(.system(size: 11, weight: active ? .semibold : .medium))
-        .foregroundStyle(active ? DeckPalette.accent : DeckPalette.textSecondary)
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
-        .background(
-            active ? DeckPalette.accentSoft : DeckPalette.surface,
-            in: RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                .strokeBorder(active ? DeckPalette.accent.opacity(0.45) : DeckPalette.border, lineWidth: 0.8)
-        )
-        .buttonStyle(.plain)
     }
 }
