@@ -1,246 +1,198 @@
 import AppKit
 import SwiftUI
 
-public enum PopoverFilter: String, CaseIterable, Identifiable, Sendable {
-    case all
-    case attention
-    case running
-
-    public var id: String { rawValue }
-
-    public var title: String {
-        switch self {
-        case .all: "全部"
-        case .attention: "待处理"
-        case .running: "工作中"
-        }
-    }
-
-    public var next: PopoverFilter {
-        switch self {
-        case .all: .attention
-        case .attention: .running
-        case .running: .all
-        }
-    }
-}
-
-@MainActor
-public final class PopoverInteractionModel: ObservableObject, DisplaySurface {
-    public let surfaceID: String = "menubar-popover"
-    @Published public private(set) var snapshot: DeckSurfaceSnapshot = .empty
-    @Published public var filter: PopoverFilter = .all {
-        didSet { if oldValue != filter { cachedPartition = nil } }
-    }
-    @Published public var selectedProjectID: UUID? = nil {
-        didSet { if oldValue != selectedProjectID { cachedPartition = nil } }
-    }
-    @Published public var selectedHostKind: DeckHostKind? = nil {
-        didSet { if oldValue != selectedHostKind { cachedPartition = nil } }
-    }
-    @Published public var focusedSessionID: String? = nil
-    @Published public var quickCommandSessionID: String? = nil
-    @Published public var quickPromptText: String = ""
-    @Published public var isPinned: Bool = false
-
-    private struct CachedPartition {
-        let snapshotVersion: UInt64
-        let usedStoreFallback: Bool
-        let fallbackSnapshot: DeckSurfaceSnapshot?
-        let filter: PopoverFilter
-        let effectiveProjectID: UUID?
-        let selectedHostKind: DeckHostKind?
-        let attention: [DeckSurfaceSessionItem]
-        let secondary: [DeckSurfaceSessionItem]
-    }
-
-    private var hasRenderedSnapshot = false
-    private var snapshotVersion: UInt64 = 0
-    private var cachedPartition: CachedPartition?
-    private(set) var partitionRebuildCount: Int = 0
-
-    public init() {}
-
-    public func render(snapshot: DeckSurfaceSnapshot) {
-        if hasRenderedSnapshot && self.snapshot == snapshot {
-            return
-        }
-        hasRenderedSnapshot = true
-        snapshotVersion &+= 1
-        cachedPartition = nil
-        self.snapshot = snapshot
-        if let focused = focusedSessionID,
-           !snapshot.sessions.contains(where: { $0.id == focused }) {
-            focusedSessionID = nil
-        }
-        if let cmdID = quickCommandSessionID,
-           !snapshot.sessions.contains(where: { $0.id == cmdID }) {
-            quickCommandSessionID = nil
-            quickPromptText = ""
-        }
-    }
-
-    public func resetTransientOnClose() {
-        quickCommandSessionID = nil
-        quickPromptText = ""
-        focusedSessionID = nil
-    }
-
-    public func toggleFilter(_ target: PopoverFilter) {
-        filter = (filter == target) ? .all : target
-        quickCommandSessionID = nil
-    }
-
-    public func toggleQuickCommands(for sessionID: String) {
-        if quickCommandSessionID == sessionID {
-            quickCommandSessionID = nil
-            quickPromptText = ""
-        } else {
-            focusedSessionID = sessionID
-            quickCommandSessionID = sessionID
-            quickPromptText = ""
-        }
-    }
-
-    /// Returns `true` if Escape cleared an inner state; `false` if the popover should dismiss.
-    public func handleEscape() -> Bool {
-        if quickCommandSessionID != nil {
-            quickCommandSessionID = nil
-            quickPromptText = ""
-            return true
-        }
-        if filter != .all || selectedProjectID != nil || selectedHostKind != nil {
-            filter = .all
-            selectedProjectID = nil
-            selectedHostKind = nil
-            return true
-        }
-        return false
-    }
-
-    public func effectiveProjectID(in store: DeckStore) -> UUID? {
-        guard let selectedProjectID else { return nil }
-        return store.allProjects.contains(where: { $0.id == selectedProjectID }) ? selectedProjectID : nil
-    }
-
-    public func partitionItems(in store: DeckStore? = nil) -> (attention: [DeckSurfaceSessionItem], secondary: [DeckSurfaceSessionItem]) {
-        let usedStoreFallback: Bool
-        let sourceSnapshot: DeckSurfaceSnapshot
-        if hasRenderedSnapshot {
-            usedStoreFallback = false
-            sourceSnapshot = snapshot
-        } else if let store {
-            usedStoreFallback = true
-            sourceSnapshot = store.surfaceSnapshot
-        } else {
-            usedStoreFallback = false
-            sourceSnapshot = snapshot
-        }
-        let activeProjectID = store.map { effectiveProjectID(in: $0) } ?? selectedProjectID
-        let activeHost = selectedHostKind
-
-        if let cached = cachedPartition,
-           cached.snapshotVersion == snapshotVersion,
-           cached.usedStoreFallback == usedStoreFallback,
-           cached.filter == filter,
-           cached.effectiveProjectID == activeProjectID,
-           cached.selectedHostKind == activeHost,
-           (!usedStoreFallback || cached.fallbackSnapshot == sourceSnapshot) {
-            return (cached.attention, cached.secondary)
-        }
-
-        func matches(_ item: DeckSurfaceSessionItem) -> Bool {
-            let projectOK = (activeProjectID == nil || item.session.project.id == activeProjectID)
-            let hostOK = (activeHost == nil || item.session.host.kind == activeHost)
-            return projectOK && hostOK
-        }
-        let attentionItems: [DeckSurfaceSessionItem] = filter == .running
-            ? []
-            : sourceSnapshot.projectedAttentionItems.filter(matches)
-        let secondaryItems: [DeckSurfaceSessionItem]
-        switch filter {
-        case .attention:
-            secondaryItems = []
-        case .running:
-            secondaryItems = sourceSnapshot.projectedItems.filter { $0.state == .working && matches($0) }
-        case .all:
-            let attentionIDs = Set(attentionItems.map(\.id))
-            secondaryItems = sourceSnapshot.projectedItems.filter { !attentionIDs.contains($0.id) && matches($0) }
-        }
-
-        partitionRebuildCount += 1
-        cachedPartition = CachedPartition(
-            snapshotVersion: snapshotVersion,
-            usedStoreFallback: usedStoreFallback,
-            fallbackSnapshot: usedStoreFallback ? sourceSnapshot : nil,
-            filter: filter,
-            effectiveProjectID: activeProjectID,
-            selectedHostKind: activeHost,
-            attention: attentionItems,
-            secondary: secondaryItems
-        )
-        return (attentionItems, secondaryItems)
-    }
-
-    public func partitionSessions(in store: DeckStore) -> (attention: [DeckSession], secondary: [DeckSession]) {
-        let parts = partitionItems(in: store)
-        return (parts.attention.map(\.session), parts.secondary.map(\.session))
-    }
-
-    public var visibleItems: [DeckSurfaceSessionItem] {
-        let parts = partitionItems()
-        return parts.attention + parts.secondary
-    }
-
-    public func visibleSessions(in store: DeckStore) -> [DeckSession] {
-        let parts = partitionSessions(in: store)
-        return parts.attention + parts.secondary
-    }
-
-    public func moveFocus(by delta: Int, store: DeckStore? = nil) {
-        let parts = partitionItems(in: store)
-        let list = parts.attention + parts.secondary
-        guard !list.isEmpty else {
-            focusedSessionID = nil
-            return
-        }
-        guard let currentID = focusedSessionID,
-              let idx = list.firstIndex(where: { $0.id == currentID }) else {
-            focusedSessionID = delta >= 0 ? list.first?.id : list.last?.id
-            return
-        }
-        let nextIndex = (idx + delta + list.count) % list.count
-        focusedSessionID = list[nextIndex].id
-    }
-
-    public func focusedSession(in store: DeckStore? = nil) -> DeckSession? {
-        let parts = partitionItems(in: store)
-        let list = parts.attention + parts.secondary
-        if let id = focusedSessionID, let found = list.first(where: { $0.id == id }) {
-            return found.session
-        }
-        return list.first?.session
-    }
-}
-
 struct MenuBarPopoverView: View {
     @Environment(\.colorScheme) private var scheme
-    @ObservedObject var store: DeckStore
+    let store: DeckStore
     @ObservedObject var visibility: DeckWindowVisibility
     @ObservedObject var permissions: DeckPermissionsMonitor
     @ObservedObject var interaction: PopoverInteractionModel
     @ObservedObject var updater: AppUpdater
-    @AppStorage("agentdeck.appearance") private var appearanceRaw = DeckAppearance.system.rawValue
+    @ObservedObject private var preferencesSlice: DeckPreferencesSlice
+    @ObservedObject private var commandGateSlice: CommandGateSlice
+    @ObservedObject private var monitorStatusSlice: MonitorStatusSlice
+    @AppStorage(DeckAppearance.storageKey) private var appearanceRaw = DeckAppearance.system.rawValue
 
     let onOpenDashboard: () -> Void
-    var onOpenQuickSwitcher: () -> Void = {}
+    let onOpenQuickSwitcher: () -> Void
     let onInspectSession: (DeckSession) -> Void
     let onPrepareCommand: (DeckSession, String) -> Void
     let onOpenSettings: (SettingsPane) -> Void
-    var onOpenUpdates: (Bool) -> Void = { _ in }
+    let onOpenUpdates: (Bool) -> Void
     let onOpenLighting: () -> Void
     let onDismissIfUnpinned: () -> Void
     let onQuit: () -> Void
+
+    @MainActor
+    init(
+        store: DeckStore,
+        visibility: DeckWindowVisibility,
+        permissions: DeckPermissionsMonitor,
+        interaction: PopoverInteractionModel,
+        updater: AppUpdater,
+        onOpenDashboard: @escaping () -> Void,
+        onOpenQuickSwitcher: @escaping () -> Void = {},
+        onInspectSession: @escaping (DeckSession) -> Void,
+        onPrepareCommand: @escaping (DeckSession, String) -> Void,
+        onOpenSettings: @escaping (SettingsPane) -> Void,
+        onOpenUpdates: @escaping (Bool) -> Void = { _ in },
+        onOpenLighting: @escaping () -> Void,
+        onDismissIfUnpinned: @escaping () -> Void,
+        onQuit: @escaping () -> Void
+    ) {
+        self.store = store
+        self.visibility = visibility
+        self.permissions = permissions
+        self.interaction = interaction
+        self.updater = updater
+        self.preferencesSlice = store.preferencesSlice
+        self.commandGateSlice = store.commandGateSlice
+        self.monitorStatusSlice = store.monitorStatusSlice
+        self.onOpenDashboard = onOpenDashboard
+        self.onOpenQuickSwitcher = onOpenQuickSwitcher
+        self.onInspectSession = onInspectSession
+        self.onPrepareCommand = onPrepareCommand
+        self.onOpenSettings = onOpenSettings
+        self.onOpenUpdates = onOpenUpdates
+        self.onOpenLighting = onOpenLighting
+        self.onDismissIfUnpinned = onDismissIfUnpinned
+        self.onQuit = onQuit
+    }
+
+    private var appearance: DeckAppearance {
+        DeckAppearance(rawValue: appearanceRaw) ?? .system
+    }
+
+    private var preferences: DeckPreferences {
+        preferencesSlice.preferences
+    }
+
+    private var allProjects: [DeckProject] {
+        var result = preferences.projects
+        var seen = Set(result.map(\.path))
+        if preferencesSlice.isT3Enabled && preferences.watchAllT3Projects {
+            for project in preferencesSlice.discoveredProjects where seen.insert(project.path).inserted {
+                result.append(project)
+            }
+        }
+        for session in interaction.snapshot.sessions where seen.insert(session.project.path).inserted {
+            result.append(session.project)
+        }
+        return result
+    }
+
+    private var activeHostKinds: [DeckHostKind] {
+        let present = Set(interaction.snapshot.sessions.map(\.host.kind))
+        return DeckHostKind.allCases.filter { present.contains($0) }
+    }
+
+    private var permissionSummary: DeckPermissionSummary {
+        permissions.requirementsSummary(
+            for: preferences,
+            t3DetectedAvailable: preferencesSlice.t3Available
+        )
+    }
+
+    private var missingPermissions: [DeckPermissionRequirement] {
+        permissionSummary.missing
+    }
+
+    private var missingPermissionCount: Int {
+        permissionSummary.missingCount
+    }
+
+    private var activeProjectName: String {
+        guard let id = interaction.effectiveProjectID(in: store),
+              let project = allProjects.first(where: { $0.id == id }) else {
+            return "全部工作区"
+        }
+        return project.name
+    }
+
+    private var currentLightingLabel: String {
+        if !preferences.ambientEnabled { return "已关闭" }
+        let cfg = preferences.lighting
+        if cfg.matchesPreset(.standard) { return "默认" }
+        if cfg.matchesPreset(.focus) { return "静谧专注" }
+        if cfg.matchesPreset(.minimal) { return "极简纯色" }
+        return "自定义"
+    }
+
+    private var totalAttentionCount: Int {
+        interaction.snapshot.attentionQueue.count
+    }
+
+    /// Show segmented filter pills only when there is active activity to slice.
+    private var showFilterSegments: Bool {
+        totalAttentionCount > 0 || interaction.snapshot.workingCount > 0 || interaction.filter != .all
+    }
+
+    private var showToolbarRow: Bool {
+        showFilterSegments
+            || activeHostKinds.count > 1
+            || interaction.selectedHostKind != nil
+            || allProjects.count > 1
+    }
+
+    private var showAmbientStrip: Bool {
+        interaction.snapshot.ambientEnabled && !interaction.snapshot.sessions.isEmpty
+    }
+
+    private var refreshTooltip: String {
+        if let last = monitorStatusSlice.lastRefresh {
+            return "立即刷新（⌘R）· 上次同步 \(last.formatted(date: .omitted, time: .shortened))"
+        }
+        return "刷新会话和工作区（⌘R）"
+    }
+
+    private func canSendHostAction(to session: DeckSession) -> Bool {
+        !session.isStale
+            && commandGateSlice.enabledActionHosts.contains(session.host.kind)
+            && session.host.supportsSessionHostAction
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            headerSection
+            if showAmbientStrip {
+                ambientHairlineStrip
+            } else {
+                popoverDivider
+            }
+            if showToolbarRow {
+                filterToolbarSection
+            }
+            if !monitorStatusSlice.errors.isEmpty || missingPermissionCount > 0 {
+                alertStripSection
+            }
+            sessionListSection
+            if updater.hasUnignoredUpdate, let update = updater.availableUpdate {
+                popoverDivider
+                updateAvailableStrip(update)
+            }
+            popoverDivider
+            quickControlsSection
+            popoverDivider
+            footerSection
+        }
+        .frame(width: 376)
+        .frostedPanelChrome(
+            cornerRadius: 18,
+            darkTintOpacity: 0.76,
+            lightTintOpacity: 0.72,
+            showSheen: true
+        )
+        .environment(\.deckWindowVisible, visibility.isVisible)
+        .preferredColorScheme(appearance.colorScheme)
+        .onChange(of: allProjects) { _, projects in
+            if let selected = interaction.selectedProjectID,
+               !projects.contains(where: { $0.id == selected }) {
+                interaction.selectedProjectID = nil
+            }
+        }
+    }
+
+    // MARK: - Update Banner
 
     private func updateAvailableStrip(_ update: AvailableUpdate) -> some View {
         HStack(spacing: 8) {
@@ -270,128 +222,6 @@ struct MenuBarPopoverView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
         .background(DeckPalette.signalGreen.opacity(scheme == .dark ? 0.12 : 0.08))
-    }
-
-    private var appearance: DeckAppearance {
-        DeckAppearance(rawValue: appearanceRaw) ?? .system
-    }
-
-    private var permissionSummary: DeckPermissionSummary {
-        permissions.requirementsSummary(for: store)
-    }
-
-    private var missingPermissions: [DeckPermissionRequirement] {
-        permissionSummary.missing
-    }
-
-    private var missingPermissionCount: Int {
-        permissionSummary.missingCount
-    }
-
-    private var activeProjectName: String {
-        guard let id = interaction.effectiveProjectID(in: store),
-              let project = store.allProjects.first(where: { $0.id == id }) else {
-            return "全部工作区"
-        }
-        return project.name
-    }
-
-    private var currentLightingLabel: String {
-        if !store.preferences.ambientEnabled { return "已关闭" }
-        let cfg = store.preferences.lighting
-        if cfg.matchesPreset(.standard) { return "默认" }
-        if cfg.matchesPreset(.focus) { return "静谧专注" }
-        if cfg.matchesPreset(.minimal) { return "极简纯色" }
-        return "自定义"
-    }
-
-    private var totalAttentionCount: Int {
-        interaction.snapshot.attentionQueue.count
-    }
-
-    /// Show segmented filter pills only when there is active activity to slice.
-    private var showFilterSegments: Bool {
-        totalAttentionCount > 0 || interaction.snapshot.workingCount > 0 || interaction.filter != .all
-    }
-
-    private var showToolbarRow: Bool {
-        showFilterSegments
-            || store.activeHostKinds.count > 1
-            || interaction.selectedHostKind != nil
-            || store.allProjects.count > 1
-    }
-
-    private var showAmbientStrip: Bool {
-        interaction.snapshot.ambientEnabled && !interaction.snapshot.sessions.isEmpty
-    }
-
-    private var refreshTooltip: String {
-        if let last = store.lastRefresh {
-            return "立即刷新（⌘R）· 上次同步 \(last.formatted(date: .omitted, time: .shortened))"
-        }
-        return "刷新会话和工作区（⌘R）"
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            headerSection
-            if showAmbientStrip {
-                ambientHairlineStrip
-            } else {
-                popoverDivider
-            }
-            if showToolbarRow {
-                filterToolbarSection
-            }
-            if !store.errors.isEmpty || missingPermissionCount > 0 {
-                alertStripSection
-            }
-            sessionListSection
-            if updater.hasUnignoredUpdate, let update = updater.availableUpdate {
-                popoverDivider
-                updateAvailableStrip(update)
-            }
-            popoverDivider
-            quickControlsSection
-            popoverDivider
-            footerSection
-        }
-        .frame(width: 376)
-        .background(
-            ZStack {
-                StudioVisualEffectView(material: .popover, blendingMode: .behindWindow, state: .active)
-                (scheme == .dark ? Color(red: 0.11, green: 0.11, blue: 0.12).opacity(0.76) : Color(red: 0.965, green: 0.968, blue: 0.978).opacity(0.72))
-                LinearGradient(
-                    colors: scheme == .dark
-                        ? [Color.white.opacity(0.045), Color.clear, Color.black.opacity(0.10)]
-                        : [Color.white.opacity(0.55), Color.clear, Color.black.opacity(0.02)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            }
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(
-                    LinearGradient(
-                        colors: scheme == .dark
-                            ? [Color.white.opacity(0.22), Color.white.opacity(0.08), Color.white.opacity(0.05)]
-                            : [Color.white.opacity(0.90), Color.black.opacity(0.08), Color.black.opacity(0.12)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    lineWidth: 1
-                )
-        )
-        .environment(\.deckWindowVisible, visibility.isVisible)
-        .preferredColorScheme(appearance.colorScheme)
-        .onChange(of: store.allProjects) { _, projects in
-            if let selected = interaction.selectedProjectID,
-               !projects.contains(where: { $0.id == selected }) {
-                interaction.selectedProjectID = nil
-            }
-        }
     }
 
     // MARK: - Header
@@ -462,12 +292,12 @@ struct MenuBarPopoverView: View {
         .help("打开灯光设置")
     }
 
-    // MARK: - Adaptive Filter Toolbar (Appears Only When Needed)
+    // MARK: - Adaptive Filter Toolbar
 
     private var filterToolbarSection: some View {
         HStack(spacing: 6) {
             if showFilterSegments {
-                HStack(spacing: 2) {
+                SegmentedPillBar(style: .translucent, spacing: 2, padding: 2, cornerRadius: 8) {
                     segmentedFilterTab(
                         title: "全部",
                         count: nil,
@@ -508,13 +338,11 @@ struct MenuBarPopoverView: View {
                         }
                     }
                 }
-                .padding(2)
-                .background(neutralTrackFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
             Spacer(minLength: 4)
 
-            if store.activeHostKinds.count > 1 || interaction.selectedHostKind != nil {
+            if activeHostKinds.count > 1 || interaction.selectedHostKind != nil {
                 Menu {
                     Button {
                         interaction.selectedHostKind = nil
@@ -525,7 +353,7 @@ struct MenuBarPopoverView: View {
                         }
                     }
                     Divider()
-                    ForEach(store.activeHostKinds) { hostKind in
+                    ForEach(activeHostKinds) { hostKind in
                         Button {
                             interaction.selectedHostKind = hostKind
                         } label: {
@@ -558,7 +386,7 @@ struct MenuBarPopoverView: View {
                 .fixedSize()
             }
 
-            if store.allProjects.count > 1 {
+            if allProjects.count > 1 {
                 Menu {
                     Button {
                         interaction.selectedProjectID = nil
@@ -569,7 +397,7 @@ struct MenuBarPopoverView: View {
                         }
                     }
                     Divider()
-                    ForEach(store.allProjects) { project in
+                    ForEach(allProjects) { project in
                         Button {
                             interaction.selectedProjectID = project.id
                         } label: {
@@ -645,7 +473,7 @@ struct MenuBarPopoverView: View {
 
     private var alertStripSection: some View {
         VStack(spacing: 4) {
-            if let firstError = store.errors.first {
+            if let firstError = monitorStatusSlice.errors.first {
                 HStack(spacing: 7) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 11))
@@ -707,8 +535,8 @@ struct MenuBarPopoverView: View {
 
         return VStack(spacing: 0) {
             if interaction.snapshot.sessions.isEmpty {
-                if store.errors.isEmpty {
-                    if store.lastRefresh == nil {
+                if monitorStatusSlice.errors.isEmpty {
+                    if monitorStatusSlice.lastRefresh == nil {
                         ProgressView("正在同步会话…")
                             .controlSize(.small)
                             .padding()
@@ -747,13 +575,12 @@ struct MenuBarPopoverView: View {
                 }
                 .frame(maxHeight: 332)
 
-                // Progressive keyboard/filter hint: invisible at rest, appears only when actively navigating or filtering
                 if showContextualBar {
                     popoverDivider
                         .opacity(0.6)
                     HStack(spacing: 10) {
                         if let focused = interaction.focusedSession(in: store), interaction.focusedSessionID != nil {
-                            let hint = store.canSendHostAction(to: focused)
+                            let hint = canSendHostAction(to: focused)
                                 ? "↩ 打开会话 · ⌘K 指令 · Esc 返回"
                                 : "↩ 打开会话 · Esc 返回"
                             Text(hint)
@@ -784,7 +611,7 @@ struct MenuBarPopoverView: View {
     private func sessionItemWithDrawer(item: DeckSurfaceSessionItem, emphasized: Bool) -> some View {
         let session = item.session
         let isFocused = interaction.focusedSessionID == session.id
-        let canSend = store.canSendHostAction(to: session)
+        let canSend = canSendHostAction(to: session)
         let isExpanded = canSend && interaction.quickCommandSessionID == session.id
 
         return VStack(spacing: 0) {
@@ -821,9 +648,9 @@ struct MenuBarPopoverView: View {
             if isExpanded {
                 QuickCommandDrawerView(
                     session: session,
-                    commands: store.preferences.commands,
+                    commands: preferences.commands,
                     promptText: $interaction.quickPromptText,
-                    disabled: session.isStale || store.isSending,
+                    disabled: session.isStale || commandGateSlice.isSending,
                     onSelectCommand: { prompt in
                         interaction.quickCommandSessionID = nil
                         interaction.quickPromptText = ""
@@ -896,7 +723,7 @@ struct MenuBarPopoverView: View {
                     } label: {
                         HStack {
                             Text("默认")
-                            if store.preferences.ambientEnabled && store.preferences.lighting.matchesPreset(.standard) {
+                            if preferences.ambientEnabled && preferences.lighting.matchesPreset(.standard) {
                                 Image(systemName: "checkmark")
                             }
                         }
@@ -906,7 +733,7 @@ struct MenuBarPopoverView: View {
                     } label: {
                         HStack {
                             Text("静谧专注")
-                            if store.preferences.ambientEnabled && store.preferences.lighting.matchesPreset(.focus) {
+                            if preferences.ambientEnabled && preferences.lighting.matchesPreset(.focus) {
                                 Image(systemName: "checkmark")
                             }
                         }
@@ -916,7 +743,7 @@ struct MenuBarPopoverView: View {
                     } label: {
                         HStack {
                             Text("极简纯色")
-                            if store.preferences.ambientEnabled && store.preferences.lighting.matchesPreset(.minimal) {
+                            if preferences.ambientEnabled && preferences.lighting.matchesPreset(.minimal) {
                                 Image(systemName: "checkmark")
                             }
                         }
@@ -927,7 +754,7 @@ struct MenuBarPopoverView: View {
                     } label: {
                         HStack {
                             Text("关闭灯效")
-                            if !store.preferences.ambientEnabled { Image(systemName: "checkmark") }
+                            if !preferences.ambientEnabled { Image(systemName: "checkmark") }
                         }
                     }
                     Divider()
@@ -938,7 +765,7 @@ struct MenuBarPopoverView: View {
                         icon: "sparkles",
                         title: "灯效",
                         value: currentLightingLabel,
-                        active: store.preferences.ambientEnabled,
+                        active: preferences.ambientEnabled,
                         hasChevron: true
                     )
                 }
@@ -947,41 +774,41 @@ struct MenuBarPopoverView: View {
                 .menuIndicator(.hidden)
 
                 Button {
-                    store.edit(.hotkeys(!store.preferences.globalHotkeys))
+                    store.edit(.hotkeys(!preferences.globalHotkeys))
                 } label: {
                     controlCenterModule(
                         icon: "command",
                         title: "快捷键",
-                        value: store.preferences.globalHotkeys ? "已开启" : "已关闭",
-                        active: store.preferences.globalHotkeys,
+                        value: preferences.globalHotkeys ? "已开启" : "已关闭",
+                        active: preferences.globalHotkeys,
                         hasChevron: false
                     )
                 }
                 .buttonStyle(TactilePadStyle(scale: 0.97))
 
                 Button {
-                    store.edit(.notifications(!store.preferences.notifications))
+                    store.edit(.notifications(!preferences.notifications))
                 } label: {
                     controlCenterModule(
-                        icon: store.preferences.notifications ? "bell.fill" : "bell.slash",
+                        icon: preferences.notifications ? "bell.fill" : "bell.slash",
                         title: "通知",
-                        value: store.preferences.notifications ? "已开启" : "已关闭",
-                        active: store.preferences.notifications,
+                        value: preferences.notifications ? "已开启" : "已关闭",
+                        active: preferences.notifications,
                         hasChevron: false
                     )
                 }
                 .buttonStyle(TactilePadStyle(scale: 0.97))
             }
 
-            if !store.preferences.profiles.isEmpty {
+            if !preferences.profiles.isEmpty {
                 HStack(spacing: 6) {
                     Image(systemName: "tray.full")
                         .font(.system(size: 10))
                         .foregroundStyle(DeckPalette.textTertiary)
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 4) {
-                            ForEach(store.preferences.profiles) { profile in
-                                let matched = profile.matches(store.preferences)
+                            ForEach(preferences.profiles) { profile in
+                                let matched = profile.matches(preferences)
                                 Button {
                                     store.edit(.applyProfile(profile.id))
                                 } label: {
@@ -1166,365 +993,6 @@ struct MenuBarPopoverView: View {
         .buttonStyle(TactilePadStyle(scale: 0.94))
         .help(help)
         .accessibilityLabel(help)
-    }
-}
-
-// MARK: - Two-Tier Progressive Session Row & Inline Quick Command Drawer
-
-private struct PopoverSessionRow: View {
-    @Environment(\.colorScheme) private var scheme
-    let item: DeckSurfaceSessionItem
-    let emphasized: Bool
-    let focused: Bool
-    let drawerOpen: Bool
-    let canSendCommand: Bool
-    let onOpenSession: () -> Void
-    let onToggleQuickCommands: () -> Void
-    let onInspect: () -> Void
-    let onToggleFavorite: () -> Void
-    var onPinSessionAnchor: () -> Void = {}
-
-    @State private var hovered = false
-    @State private var cmdHovered = false
-
-    private var session: DeckSession { item.session }
-    private var anchorLabels: [String] { item.anchorLabels }
-    private var isFavorite: Bool { item.isFavorite }
-
-    private var signal: DeckSessionSignal {
-        DeckSessionSignal(session: session, mutedTextColor: DeckPalette.textTertiary)
-    }
-
-    private var isActiveOrUrgent: Bool {
-        emphasized || signal.hasActiveSignal || session.isStale
-    }
-
-    private var isCompactQuietRow: Bool {
-        !isActiveOrUrgent && !focused && !drawerOpen && item.blockingSummary == nil
-    }
-
-    private var showQuickCommandTrigger: Bool {
-        canSendCommand && (hovered || focused || drawerOpen)
-    }
-
-    private var signalDotColor: Color { signal.dotColor }
-    private var statusText: String { signal.compactLabel }
-    private var statusTextColor: Color { signal.textColor }
-
-    private var subtitleLine: String? {
-        [item.subtitle, DeckTimeFormatter.shortRelative(session.updatedAt)]
-            .compactMap { $0 }.joined(separator: " · ").nonEmptyTrimmed
-    }
-
-    var body: some View {
-        HStack(spacing: 7) {
-            Button(action: onOpenSession) {
-                HStack(spacing: 8) {
-                    harnessIndicator
-
-                    if isCompactQuietRow {
-                        HStack(spacing: 5) {
-                            Text(session.title)
-                                .font(.system(size: 12, weight: .regular))
-                                .foregroundStyle(DeckPalette.textPrimary.opacity(0.92))
-                                .lineLimit(1)
-                            if let firstAnchor = anchorLabels.first {
-                                Text(firstAnchor)
-                                    .font(.system(size: 9, weight: .semibold))
-                                    .foregroundStyle(DeckPalette.accent)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(DeckPalette.accentSoft, in: Capsule())
-                            }
-                            if let subtitle = item.subtitle {
-                                Text("· \(subtitle)")
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(DeckPalette.textTertiary)
-                                    .lineLimit(1)
-                            }
-                            if isFavorite {
-                                Image(systemName: "pin.fill")
-                                    .font(.system(size: 7.5))
-                                    .foregroundStyle(DeckPalette.textTertiary)
-                            }
-                        }
-
-                        Spacer(minLength: 4)
-
-                        if !showQuickCommandTrigger {
-                            HStack(spacing: 3.5) {
-                                if session.state == .finished {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 8.5, weight: .semibold))
-                                        .foregroundStyle(DeckPalette.textTertiary)
-                                }
-                                Text(DeckTimeFormatter.shortRelative(session.updatedAt) ?? session.state.title)
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundStyle(DeckPalette.textTertiary)
-                            }
-                            .fixedSize()
-                        }
-                    } else {
-                        VStack(alignment: .leading, spacing: 2.5) {
-                            HStack(spacing: 4) {
-                                Text(session.title)
-                                    .font(.system(size: 12, weight: emphasized ? .semibold : .medium))
-                                    .foregroundStyle(DeckPalette.textPrimary)
-                                    .lineLimit(1)
-                                if let firstAnchor = anchorLabels.first {
-                                    Text(firstAnchor)
-                                        .font(.system(size: 9, weight: .semibold))
-                                        .foregroundStyle(DeckPalette.accent)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(DeckPalette.accentSoft, in: Capsule())
-                                }
-                                if isFavorite {
-                                    Image(systemName: "pin.fill")
-                                        .font(.system(size: 8))
-                                        .foregroundStyle(DeckPalette.textTertiary)
-                                }
-                            }
-
-                            if let subtitleLine {
-                                Text(subtitleLine)
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(DeckPalette.textSecondary)
-                                    .lineLimit(1)
-                            }
-
-                            if let blocking = item.blockingSummary {
-                                Text(blocking)
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(
-                                        session.state == .error
-                                            ? DeckPalette.signalRed
-                                            : (session.state == .waitingInput ? DeckPalette.signalAmber : DeckPalette.textTertiary)
-                                    )
-                                    .lineLimit(1)
-                            }
-                        }
-
-                        Spacer(minLength: 4)
-
-                        QuietStatusLabel(title: statusText, dotColor: signalDotColor, textColor: statusTextColor)
-                    }
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help(
-                session.host.supportsJump
-                    ? item.sessionHelp
-                    : "\(item.sessionHelp) · 仅可查看状态"
-            )
-
-            if showQuickCommandTrigger {
-                Button(action: onToggleQuickCommands) {
-                    Image(systemName: drawerOpen ? "chevron.up" : "paperplane")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle((drawerOpen || cmdHovered) ? DeckPalette.accent : DeckPalette.textSecondary)
-                        .frame(width: 22, height: 22)
-                        .background(
-                            (drawerOpen || cmdHovered)
-                                ? DeckPalette.accentSoft
-                                : (scheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.06)),
-                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        )
-                }
-                .buttonStyle(.plain)
-                .onHover { cmdHovered = $0 }
-                .help(drawerOpen ? "收起快捷命令（Esc）" : "发送快捷命令（⌘K）")
-                .transition(.opacity)
-            }
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, isCompactQuietRow ? 6 : 8)
-        .background(
-            ZStack {
-                RoundedRectangle(cornerRadius: 10.5, style: .continuous)
-                    .fill(rowBackground)
-                if emphasized || focused {
-                    RoundedRectangle(cornerRadius: 10.5, style: .continuous)
-                        .fill(DeckPalette.surfaceSheen(for: scheme, elevated: focused))
-                }
-            }
-        )
-        .overlay(
-            Group {
-                if focused {
-                    RoundedRectangle(cornerRadius: 10.5, style: .continuous)
-                        .strokeBorder(DeckPalette.accent.opacity(0.80), lineWidth: 1.2)
-                } else if emphasized {
-                    SpecularRimBorder(cornerRadius: 10.5, lineWidth: 0.8, emphasis: 1.0)
-                }
-            }
-        )
-        .shadow(
-            color: (emphasized || focused) ? DeckPalette.contactShadow(for: scheme).opacity(0.45) : .clear,
-            radius: focused ? 4 : 2,
-            x: 0,
-            y: 1
-        )
-        .onHover { hovered = $0 }
-        .contextMenu {
-            if session.host.supportsJump {
-                Button("在 \(session.host.shortLabel) 中打开", action: onOpenSession)
-            } else {
-                Button("\(session.host.displayName) 仅可查看状态", action: {}).disabled(true)
-            }
-            if canSendCommand {
-                Button("发送快捷命令…", action: onToggleQuickCommands)
-            }
-            Button("在控制台查看", action: onInspect)
-            Divider()
-            Button(isFavorite ? "取消置顶" : "置顶会话", action: onToggleFavorite)
-            Button("添加到快捷入口", action: onPinSessionAnchor)
-            Button("复制会话标题") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(session.title, forType: .string)
-            }
-        }
-    }
-
-    private var harnessIndicator: some View {
-        HStack(spacing: 3.5) {
-            Circle()
-                .fill(signalDotColor)
-                .frame(width: 5.5, height: 5.5)
-            Text(item.harnessLabel)
-                .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                .foregroundStyle(focused ? .white : (emphasized ? DeckPalette.textPrimary : DeckPalette.textSecondary))
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 5.5)
-        .frame(height: 19)
-        .background(
-            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                .fill(
-                    focused
-                        ? DeckPalette.accent
-                        : (scheme == .dark ? Color.white.opacity(0.065) : Color.black.opacity(0.045))
-                )
-        )
-    }
-
-    private var rowBackground: Color {
-        if focused {
-            return scheme == .dark ? Color.white.opacity(0.11) : Color.white.opacity(0.95)
-        }
-        if hovered {
-            return scheme == .dark ? Color.white.opacity(0.075) : Color.black.opacity(0.045)
-        }
-        if emphasized {
-            return scheme == .dark ? Color.white.opacity(0.05) : Color.white.opacity(0.78)
-        }
-        return Color.clear
-    }
-}
-
-private struct QuickCommandDrawerView: View {
-    @Environment(\.colorScheme) private var scheme
-    let session: DeckSession
-    let commands: [DeckCommand]
-    @Binding var promptText: String
-    let disabled: Bool
-    let onSelectCommand: (String) -> Void
-    let onInspectInDeck: () -> Void
-
-    private var canSubmitCustom: Bool {
-        !disabled && !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                Text("快捷命令")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(DeckPalette.textSecondary)
-                Spacer()
-                Button("在控制台展开") { onInspectInDeck() }
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(DeckPalette.accent)
-                    .buttonStyle(.plain)
-            }
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 5) {
-                    ForEach(Array(commands.enumerated()), id: \.element.id) { idx, cmd in
-                        Button {
-                            onSelectCommand(cmd.prompt)
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text("C\(idx + 1)")
-                                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(DeckPalette.textTertiary)
-                                Text(cmd.title)
-                                    .font(.system(size: 10.5, weight: .medium))
-                                    .foregroundStyle(DeckPalette.textPrimary)
-                                    .lineLimit(1)
-                            }
-                            .padding(.horizontal, 7.5)
-                            .padding(.vertical, 4.5)
-                            .background(DeckPalette.surface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(DeckPalette.borderStrong, lineWidth: 0.75))
-                        }
-                        .buttonStyle(TactilePadStyle(scale: 0.96))
-                        .disabled(disabled)
-                        .help(cmd.prompt)
-                    }
-                }
-                .padding(.trailing, 14)
-            }
-            .mask(
-                HStack(spacing: 0) {
-                    Rectangle().fill(.black)
-                    LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
-                        .frame(width: 18)
-                }
-            )
-
-            HStack(spacing: 6) {
-                TextField("输入指令…", text: $promptText)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(DeckPalette.textPrimary)
-                    .onSubmit {
-                        if canSubmitCustom {
-                            onSelectCommand(promptText)
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5.5)
-                    .background(DeckPalette.inputWell, in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 7.5, style: .continuous).strokeBorder(DeckPalette.borderStrong, lineWidth: 0.8))
-
-                Button {
-                    onSelectCommand(promptText)
-                } label: {
-                    Image(systemName: "paperplane.fill")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 26, height: 24)
-                        .background(
-                            canSubmitCustom ? DeckPalette.accent : DeckPalette.textTertiary.opacity(0.35),
-                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        )
-                }
-                .buttonStyle(.plain)
-                .disabled(!canSubmitCustom)
-            }
-        }
-        .padding(9)
-        .background(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(scheme == .dark ? Color.black.opacity(0.24) : Color.black.opacity(0.03))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(DeckPalette.borderStrong, lineWidth: 0.75)
-        )
-        .padding(.top, 4)
     }
 }
 

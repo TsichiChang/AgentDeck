@@ -694,7 +694,7 @@ final class MenuBarController: NSObject, DisplaySurface {
 
         let appearanceRoot = NSMenuItem(title: "外观主题", action: nil, keyEquivalent: "")
         let appearanceSub = NSMenu()
-        let currentRaw = UserDefaults.standard.string(forKey: "agentdeck.appearance") ?? DeckAppearance.system.rawValue
+        let currentRaw = UserDefaults.standard.string(forKey: DeckAppearance.storageKey) ?? DeckAppearance.system.rawValue
         for mode in DeckAppearance.allCases {
             let item = NSMenuItem(title: mode.title, action: #selector(contextSelectAppearance(_:)), keyEquivalent: "")
             item.target = self
@@ -753,7 +753,7 @@ final class MenuBarController: NSObject, DisplaySurface {
     }
     @objc private func contextSelectAppearance(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String else { return }
-        UserDefaults.standard.set(raw, forKey: "agentdeck.appearance")
+        UserDefaults.standard.set(raw, forKey: DeckAppearance.storageKey)
     }
     @objc private func contextCheckForUpdates() { actions.openUpdates(true) }
     @objc private func contextOpenSettings() { actions.openSettings(.general) }

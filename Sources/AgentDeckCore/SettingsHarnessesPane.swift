@@ -4,10 +4,23 @@ import SwiftUI
 // MARK: - Pane 2: Managed Setup, Per-Launch Plugins & T3 Host Integration
 
 struct SettingsHarnessesPane: View {
-    @ObservedObject var store: DeckStore
+    let store: DeckStore
+    @ObservedObject private var preferencesSlice: DeckPreferencesSlice
     @ObservedObject var navigation: SettingsNavigationState
     @ObservedObject var harnessOnboarding: HarnessOnboardingController
     @State private var expandedPreviewPaths: Set<String> = []
+
+    @MainActor
+    init(
+        store: DeckStore,
+        navigation: SettingsNavigationState,
+        harnessOnboarding: HarnessOnboardingController
+    ) {
+        self.store = store
+        self.preferencesSlice = store.preferencesSlice
+        self.navigation = navigation
+        self.harnessOnboarding = harnessOnboarding
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -157,8 +170,8 @@ struct SettingsHarnessesPane: View {
     }
 
     private var t3HostIntegrationCard: some View {
-        let detected = store.t3Availability
-        let isAuto = (store.preferences.t3IntegrationEnabled == nil)
+        let detected = preferencesSlice.t3Availability
+        let isAuto = (preferencesSlice.preferences.t3IntegrationEnabled == nil)
 
         return StudioSectionCard(
             "T3 集成",
@@ -175,8 +188,10 @@ struct SettingsHarnessesPane: View {
                         .buttonStyle(DeckSecondaryButtonStyle(compact: true))
                     }
                     Button("重新检测") {
-                        store.refreshT3Availability()
-                        navigation.showNotice(store.t3Availability.isAvailable ? "已检测到 T3" : "未检测到 T3")
+                        Task {
+                            await store.refreshT3AvailabilityAsync()
+                            navigation.showNotice(preferencesSlice.t3Availability.isAvailable ? "已检测到 T3" : "未检测到 T3")
+                        }
                     }
                     .buttonStyle(DeckSecondaryButtonStyle(compact: true))
                 }
@@ -187,9 +202,9 @@ struct SettingsHarnessesPane: View {
                     title: "启用 T3 集成",
                     subtitle: isAuto
                         ? (detected.isAvailable ? "已检测到 T3，自动开启。" : "未检测到 T3，可手动开启。")
-                        : (store.isT3Enabled ? "已手动开启。" : "已手动关闭，发送和新建会话的入口已隐藏。"),
+                        : (preferencesSlice.isT3Enabled ? "已手动开启。" : "已手动关闭，发送和新建会话的入口已隐藏。"),
                     isOn: Binding(
-                        get: { store.isT3Enabled },
+                        get: { preferencesSlice.isT3Enabled },
                         set: { value in
                             if store.edit(.t3IntegrationEnabled(value)) {
                                 navigation.showNotice(value ? "已开启 T3 集成" : "已关闭 T3 集成")

@@ -20,11 +20,23 @@ public enum SettingsPermissionsOrdering {
 // MARK: - Pane 6: Profiles
 
 struct SettingsProfilesPane: View {
-    @ObservedObject var store: DeckStore
+    let store: DeckStore
+    @ObservedObject private var preferencesSlice: DeckPreferencesSlice
     @ObservedObject var navigation: SettingsNavigationState
 
     @State private var profileName = ""
     @State private var pendingDeleteProfile: DeckProfile?
+
+    @MainActor
+    init(store: DeckStore, navigation: SettingsNavigationState) {
+        self.store = store
+        self.preferencesSlice = store.preferencesSlice
+        self.navigation = navigation
+    }
+
+    private var preferences: DeckPreferences {
+        preferencesSlice.preferences
+    }
 
     var body: some View {
         StudioSectionCard(
@@ -58,7 +70,7 @@ struct SettingsProfilesPane: View {
                     .disabled(profileName.nonEmptyTrimmed == nil)
                 }
 
-                if store.preferences.profiles.isEmpty {
+                if preferences.profiles.isEmpty {
                     VStack(spacing: 6) {
                         Image(systemName: "tray")
                             .font(.system(size: 18))
@@ -72,9 +84,9 @@ struct SettingsProfilesPane: View {
                     .background(DeckPalette.surfaceRecessed.opacity(0.45), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                 } else {
                     VStack(spacing: 7) {
-                        ForEach(store.preferences.profiles) { profile in
+                        ForEach(preferences.profiles) { profile in
                             let cfg = profile.lighting ?? .standard
-                            let isCurrentMatch = profile.matches(store.preferences)
+                            let isCurrentMatch = profile.matches(preferences)
                             HStack(spacing: 10) {
                                 HStack(spacing: 4) {
                                     ForEach([AmbientStateKey.error, .waitingInput, .finished, .working, .idle], id: \.self) { k in

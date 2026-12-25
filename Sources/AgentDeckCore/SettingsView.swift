@@ -5,7 +5,8 @@ import SwiftUI
 
 struct SettingsWindowView: View {
     @Environment(\.colorScheme) private var scheme
-    @ObservedObject var store: DeckStore
+    let store: DeckStore
+    @ObservedObject private var preferencesSlice: DeckPreferencesSlice
     @ObservedObject var permissions: DeckPermissionsMonitor
     @ObservedObject var hotkeyCenter: HotkeyCenter
     @ObservedObject var navigation: SettingsNavigationState
@@ -13,19 +14,48 @@ struct SettingsWindowView: View {
     @ObservedObject var harnessOnboarding: HarnessOnboardingController
     @ObservedObject var updater: AppUpdater
     @ObservedObject var visibility: DeckWindowVisibility
-    @AppStorage("agentdeck.appearance") private var appearanceRaw = DeckAppearance.system.rawValue
+    @AppStorage(DeckAppearance.storageKey) private var appearanceRaw = DeckAppearance.system.rawValue
     @FocusState private var searchFocused: Bool
     @State private var hoveredPane: SettingsPane?
 
-    var openQuickSwitcher: () -> Void = {}
+    let openQuickSwitcher: () -> Void
     let openLighting: () -> Void
+
+    @MainActor
+    init(
+        store: DeckStore,
+        permissions: DeckPermissionsMonitor,
+        hotkeyCenter: HotkeyCenter,
+        navigation: SettingsNavigationState,
+        loginManager: LaunchAtLoginManager,
+        harnessOnboarding: HarnessOnboardingController,
+        updater: AppUpdater,
+        visibility: DeckWindowVisibility,
+        openQuickSwitcher: @escaping () -> Void = {},
+        openLighting: @escaping () -> Void
+    ) {
+        self.store = store
+        self.preferencesSlice = store.preferencesSlice
+        self.permissions = permissions
+        self.hotkeyCenter = hotkeyCenter
+        self.navigation = navigation
+        self.loginManager = loginManager
+        self.harnessOnboarding = harnessOnboarding
+        self.updater = updater
+        self.visibility = visibility
+        self.openQuickSwitcher = openQuickSwitcher
+        self.openLighting = openLighting
+    }
 
     private var appearance: DeckAppearance {
         DeckAppearance(rawValue: appearanceRaw) ?? .system
     }
 
     private var permissionSummary: DeckPermissionSummary {
-        permissions.requirementsSummary(for: store)
+        permissions.requirementsSummary(
+            for: preferencesSlice.preferences,
+            t3DetectedAvailable: preferencesSlice.t3Available
+        )
     }
 
     private var permissionRequirements: [DeckPermissionRequirement] {
@@ -39,7 +69,7 @@ struct SettingsWindowView: View {
     private var searchResults: [SettingsSearchEntry] {
         SettingsSearchIndex.search(
             navigation.searchQuery,
-            includeT3: store.isT3Enabled,
+            includeT3: preferencesSlice.isT3Enabled,
             catalog: harnessOnboarding.harnessCatalog
         )
     }
@@ -295,7 +325,7 @@ struct SettingsWindowView: View {
                 }
             }
         case .menuBarLight:
-            if store.preferences.menuBarStyle == .lightBar {
+            if preferencesSlice.preferences.menuBarStyle == .lightBar {
                 Circle()
                     .fill(DeckPalette.signalGreen)
                     .frame(width: 5.5, height: 5.5)
@@ -308,21 +338,15 @@ struct SettingsWindowView: View {
                     .foregroundStyle(installed == report.harnesses.count ? DeckPalette.signalGreen : DeckPalette.textTertiary)
             }
         case .workspaces:
-            if store.allProjects.count > 0 {
-                Text("\(store.allProjects.count)")
-                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(DeckPalette.textTertiary)
-            }
+            SettingsWorkspacesCountBadge(
+                surface: store.dashboardSurface,
+                preferencesSlice: preferencesSlice
+            )
         case .hardware:
-            let status = store.surfaceSnapshot.keyboardLightStatus
-            if status == .waiting || status == .connected {
-                Circle()
-                    .fill(status == .connected ? DeckPalette.signalGreen : DeckPalette.signalAmber)
-                    .frame(width: 5.5, height: 5.5)
-            }
+            SettingsHardwareSidebarDot(surface: store.dashboardSurface)
         case .profiles:
-            if !store.preferences.profiles.isEmpty {
-                Text("\(store.preferences.profiles.count)")
+            if !preferencesSlice.preferences.profiles.isEmpty {
+                Text("\(preferencesSlice.preferences.profiles.count)")
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                     .foregroundStyle(DeckPalette.textTertiary)
             }
@@ -491,15 +515,7 @@ struct SettingsWindowView: View {
         switch navigation.selectedPane {
         case .harnesses:
             HStack(spacing: 8) {
-                QuietStatusLabel(
-                    title: store.isMonitorConnected ? "监控已连接" : "监控未连接",
-                    dotColor: store.isMonitorConnected ? DeckPalette.signalGreen : DeckPalette.signalAmber,
-                    textColor: store.isMonitorConnected ? DeckPalette.textSecondary : DeckPalette.signalAmber
-                )
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(DeckPalette.surfaceRecessed, in: Capsule())
-                .overlay(Capsule().strokeBorder(DeckPalette.border, lineWidth: 0.75))
+                SettingsMonitorStatusPill(monitorStatusSlice: store.monitorStatusSlice)
 
                 Button {
                     Task {
@@ -518,7 +534,7 @@ struct SettingsWindowView: View {
             }
 
         case .menuBarLight:
-            let enabled = store.preferences.menuBarStyle == .lightBar
+            let enabled = preferencesSlice.preferences.menuBarStyle == .lightBar
             QuietStatusLabel(
                 title: enabled ? "已开启" : "未开启",
                 dotColor: enabled ? DeckPalette.signalGreen : DeckPalette.textTertiary.opacity(0.5),
@@ -530,12 +546,9 @@ struct SettingsWindowView: View {
             .overlay(Capsule().strokeBorder(DeckPalette.border, lineWidth: 0.75))
 
         case .hardware:
-            let status = store.surfaceSnapshot.keyboardLightStatus
-            SettingsHardwareStatusBadge(
-                label: status.title,
-                enabled: status == .waiting,
-                active: status == .connected,
-                help: store.ambientMessage
+            SettingsHardwareHeaderBadge(
+                surface: store.dashboardSurface,
+                feedbackBannerSlice: store.feedbackBannerSlice
             )
 
         case .permissions:
@@ -619,6 +632,78 @@ struct SettingsWindowView: View {
                 navigation: navigation,
                 permissionRequirements: permissionRequirements
             )
+        }
+    }
+}
+
+// MARK: - Narrow Leaf Observers for Dynamic Settings Chrome
+
+private struct SettingsMonitorStatusPill: View {
+    @ObservedObject var monitorStatusSlice: MonitorStatusSlice
+
+    var body: some View {
+        QuietStatusLabel(
+            title: monitorStatusSlice.isMonitorConnected ? "监控已连接" : "监控未连接",
+            dotColor: monitorStatusSlice.isMonitorConnected ? DeckPalette.signalGreen : DeckPalette.signalAmber,
+            textColor: monitorStatusSlice.isMonitorConnected ? DeckPalette.textSecondary : DeckPalette.signalAmber
+        )
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(DeckPalette.surfaceRecessed, in: Capsule())
+        .overlay(Capsule().strokeBorder(DeckPalette.border, lineWidth: 0.75))
+    }
+}
+
+private struct SettingsHardwareSidebarDot: View {
+    @ObservedObject var surface: DashboardSurfaceModel
+
+    var body: some View {
+        let status = surface.snapshot.keyboardLightStatus
+        if status == .waiting || status == .connected {
+            Circle()
+                .fill(status == .connected ? DeckPalette.signalGreen : DeckPalette.signalAmber)
+                .frame(width: 5.5, height: 5.5)
+        }
+    }
+}
+
+private struct SettingsHardwareHeaderBadge: View {
+    @ObservedObject var surface: DashboardSurfaceModel
+    @ObservedObject var feedbackBannerSlice: FeedbackBannerSlice
+
+    var body: some View {
+        let status = surface.snapshot.keyboardLightStatus
+        SettingsHardwareStatusBadge(
+            label: status.title,
+            enabled: status == .waiting,
+            active: status == .connected,
+            help: feedbackBannerSlice.ambientMessage
+        )
+    }
+}
+
+private struct SettingsWorkspacesCountBadge: View {
+    @ObservedObject var surface: DashboardSurfaceModel
+    @ObservedObject var preferencesSlice: DeckPreferencesSlice
+
+    private var totalCount: Int {
+        var seen = Set(preferencesSlice.preferences.projects.map(\.path))
+        if preferencesSlice.isT3Enabled && preferencesSlice.preferences.watchAllT3Projects {
+            for project in preferencesSlice.discoveredProjects {
+                seen.insert(project.path)
+            }
+        }
+        for session in surface.snapshot.sessions {
+            seen.insert(session.project.path)
+        }
+        return seen.count
+    }
+
+    var body: some View {
+        if totalCount > 0 {
+            Text("\(totalCount)")
+                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .foregroundStyle(DeckPalette.textTertiary)
         }
     }
 }

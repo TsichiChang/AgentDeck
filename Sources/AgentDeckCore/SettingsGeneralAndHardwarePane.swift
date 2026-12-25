@@ -6,11 +6,32 @@ import SwiftUI
 struct SettingsGeneralPane: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var scheme
-    @ObservedObject var store: DeckStore
+    let store: DeckStore
+    @ObservedObject private var preferencesSlice: DeckPreferencesSlice
     @ObservedObject var navigation: SettingsNavigationState
     @ObservedObject var loginManager: LaunchAtLoginManager
     @ObservedObject var updater: AppUpdater
     @Binding var appearanceRaw: String
+
+    @MainActor
+    init(
+        store: DeckStore,
+        navigation: SettingsNavigationState,
+        loginManager: LaunchAtLoginManager,
+        updater: AppUpdater,
+        appearanceRaw: Binding<String>
+    ) {
+        self.store = store
+        self.preferencesSlice = store.preferencesSlice
+        self.navigation = navigation
+        self.loginManager = loginManager
+        self.updater = updater
+        self._appearanceRaw = appearanceRaw
+    }
+
+    private var preferences: DeckPreferences {
+        preferencesSlice.preferences
+    }
 
     private var appearance: DeckAppearance {
         DeckAppearance(rawValue: appearanceRaw) ?? .system
@@ -42,7 +63,7 @@ struct SettingsGeneralPane: View {
                         }
                     }
                     .fixedSize(horizontal: false, vertical: true)
-                    if store.preferences.menuBarStyle == .lightBar {
+                    if preferences.menuBarStyle == .lightBar {
                         HStack {
                             Text(lightBarHint(status))
                                 .font(.system(size: 11.5))
@@ -67,7 +88,7 @@ struct SettingsGeneralPane: View {
                         title: "启动时打开控制台",
                         subtitle: "关闭此选项后，启动时只显示菜单栏图标。",
                         isOn: Binding(
-                            get: { store.preferences.openWindowOnLaunch },
+                            get: { preferences.openWindowOnLaunch },
                             set: { value in
                                 if store.edit(.openWindowOnLaunch(value)) {
                                     navigation.showNotice(value ? "已设为启动时打开控制台" : "启动时仅显示菜单栏图标")
@@ -127,7 +148,7 @@ struct SettingsGeneralPane: View {
                     title: "自动检查更新",
                     subtitle: "启动后与后台定期检查 GitHub Releases 新版本。",
                     isOn: Binding(
-                        get: { store.preferences.autoCheckUpdates },
+                        get: { preferences.autoCheckUpdates },
                         set: { value in
                             if store.edit(.autoCheckUpdates(value)) {
                                 navigation.showNotice(value ? "已开启自动检查更新" : "已关闭自动检查更新")
@@ -331,9 +352,14 @@ struct SettingsGeneralPane: View {
 
     private func appearanceOptionCard(_ mode: DeckAppearance) -> some View {
         let selected = appearance == mode
-        return Button {
+        return SelectableOptionCard(
+            selected: selected,
+            cornerRadius: 11,
+            horizontalPadding: 8,
+            verticalPadding: 8
+        ) {
             appearanceRaw = mode.rawValue
-        } label: {
+        } content: {
             VStack(alignment: .leading, spacing: 7) {
                 ZStack {
                     switch mode {
@@ -376,31 +402,7 @@ struct SettingsGeneralPane: View {
                     }
                 }
             }
-            .padding(8)
-            .frame(maxWidth: .infinity)
-            .background(
-                ZStack {
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .fill(selected ? DeckPalette.surfaceElevated : DeckPalette.surfaceRecessed.opacity(0.62))
-                    if selected {
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .fill(DeckPalette.surfaceSheen(for: scheme, elevated: true))
-                    }
-                }
-            )
-            .overlay(
-                Group {
-                    if selected {
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .strokeBorder(DeckPalette.accent, lineWidth: 1.5)
-                    } else {
-                        SpecularRimBorder(cornerRadius: 11, lineWidth: 0.8, emphasis: 0.9)
-                    }
-                }
-            )
-            .shadow(color: selected ? DeckPalette.accent.opacity(scheme == .dark ? 0.22 : 0.14) : .clear, radius: 7, x: 0, y: 2)
         }
-        .buttonStyle(TactilePadStyle(scale: 0.98))
     }
 
     private func appearanceThumbnail(dark: Bool) -> some View {
@@ -435,15 +437,21 @@ struct SettingsGeneralPane: View {
     }
 
     private func menuBarStyleCard(_ style: MenuBarDisplayStyle, status: MenuBarStatusSignature) -> some View {
-        let selected = store.preferences.menuBarStyle == style
+        let selected = preferences.menuBarStyle == style
         let (tone, count) = status.indicator
         let previewTone: MenuBarSemanticTone = count > 0 ? tone : .running
-        let previewLight = MenuBarLight(tone: previewTone, lighting: store.preferences.menuBarLighting)
+        let previewLight = MenuBarLight(tone: previewTone, lighting: preferences.menuBarLighting)
         let tint = Color(deckHex: previewLight?.rule.color ?? "2484FF")
 
-        return Button {
+        return SelectableOptionCard(
+            selected: selected,
+            cornerRadius: 11,
+            horizontalPadding: 8.5,
+            verticalPadding: 8.5,
+            expandHeight: true
+        ) {
             _ = store.edit(.menuBarStyle(style))
-        } label: {
+        } content: {
             VStack(alignment: .leading, spacing: 7) {
                 // Realistic mini macOS Menu Bar slice preview
                 HStack(spacing: 5) {
@@ -522,31 +530,7 @@ struct SettingsGeneralPane: View {
 
                 Spacer(minLength: 0)
             }
-            .padding(8.5)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .background(
-                ZStack {
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .fill(selected ? DeckPalette.surfaceElevated : DeckPalette.surfaceRecessed.opacity(0.62))
-                    if selected {
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .fill(DeckPalette.surfaceSheen(for: scheme, elevated: true))
-                    }
-                }
-            )
-            .overlay(
-                Group {
-                    if selected {
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .strokeBorder(DeckPalette.accent, lineWidth: 1.5)
-                    } else {
-                        SpecularRimBorder(cornerRadius: 11, lineWidth: 0.8, emphasis: 0.9)
-                    }
-                }
-            )
-            .shadow(color: selected ? DeckPalette.accent.opacity(scheme == .dark ? 0.22 : 0.14) : .clear, radius: 7, x: 0, y: 2)
         }
-        .buttonStyle(TactilePadStyle(scale: 0.98))
         .accessibilityLabel(style.title)
         .accessibilityHint(style.subtitle)
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -556,25 +540,44 @@ struct SettingsGeneralPane: View {
 // MARK: - Pane 3: MADE90 Hardware Lighting
 
 struct SettingsHardwarePane: View {
-    @ObservedObject var store: DeckStore
+    let store: DeckStore
+    @ObservedObject private var preferencesSlice: DeckPreferencesSlice
+    @ObservedObject private var feedbackBannerSlice: FeedbackBannerSlice
     @ObservedObject var navigation: SettingsNavigationState
     let openLighting: () -> Void
+
+    @MainActor
+    init(
+        store: DeckStore,
+        navigation: SettingsNavigationState,
+        openLighting: @escaping () -> Void
+    ) {
+        self.store = store
+        self.preferencesSlice = store.preferencesSlice
+        self.feedbackBannerSlice = store.feedbackBannerSlice
+        self.navigation = navigation
+        self.openLighting = openLighting
+    }
+
+    private var preferences: DeckPreferences {
+        preferencesSlice.preferences
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             StudioSectionCard(
                 "MADE90 顶部 201 颗灯带",
                 subtitle: store.surfaceSnapshot.keyboardLightStatus == .waiting
-                    ? store.ambientMessage
+                    ? feedbackBannerSlice.ambientMessage
                     : "仅作用于 MelGeek MADE90 键盘，独立于 Mac 屏幕顶部灯带。",
                 icon: "sparkles"
             ) {
                 VStack(alignment: .leading, spacing: 11) {
                     StudioToggleRow(
                         title: "同步到 MADE90 键盘",
-                        subtitle: store.preferences.lighting.lightBarSyncHint,
+                        subtitle: preferences.lighting.lightBarSyncHint,
                         isOn: Binding(
-                            get: { store.preferences.nativeAmbient },
+                            get: { preferences.nativeAmbient },
                             set: { value in store.edit(.nativeAmbient(value)) }
                         )
                     )
@@ -585,15 +588,15 @@ struct SettingsHardwarePane: View {
                         title: "跟随会话状态",
                         subtitle: "关闭后 MADE90 顶部灯带不响应会话状态（不影响 Mac 顶部灯带）。",
                         isOn: Binding(
-                            get: { store.preferences.ambientEnabled },
+                            get: { preferences.ambientEnabled },
                             set: { value in store.edit(.ambientEnabled(value)) }
                         )
                     )
 
-                    if store.preferences.nativeAmbient {
-                        AmbientLightBarView(
+                    if preferences.nativeAmbient {
+                        SurfaceDrivenAmbientLightBar(
+                            surface: store.dashboardSurface,
                             live: store.ambientLive,
-                            snapshot: store.surfaceSnapshot,
                             height: 14,
                             showBezel: true
                         )
@@ -623,10 +626,10 @@ struct SettingsHardwarePane: View {
 
             Made90KeyMatrixSectionCard(
                 isEnabled: Binding(
-                    get: { store.preferences.lighting.keyMatrixEnabled },
+                    get: { preferences.lighting.keyMatrixEnabled },
                     set: { value in store.edit(.keyMatrixEnabled(value)) }
                 ),
-                backgroundColorHex: store.preferences.lighting.keyMatrixBackgroundColor,
+                backgroundColorHex: preferences.lighting.keyMatrixBackgroundColor,
                 boundKeyCount: store.surfaceSnapshot.keyColors.count,
                 onSelectPresetHex: { hex in
                     _ = store.edit(.keyMatrixBackgroundColor(hex))

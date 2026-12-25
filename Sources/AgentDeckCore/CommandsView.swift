@@ -4,12 +4,21 @@ import SwiftUI
 
 struct CommandsView: View {
     @Environment(\.colorScheme) private var scheme
-    @ObservedObject var store: DeckStore
+    let store: DeckStore
+    @ObservedObject private var preferencesSlice: DeckPreferencesSlice
+    @ObservedObject private var commandGateSlice: CommandGateSlice
     @State private var resetGeneration = 0
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 14), count: 2)
 
+    @MainActor
     init(store: DeckStore) {
         self.store = store
+        self.preferencesSlice = store.preferencesSlice
+        self.commandGateSlice = store.commandGateSlice
+    }
+
+    private var preferences: DeckPreferences {
+        preferencesSlice.preferences
     }
 
     var body: some View {
@@ -55,18 +64,18 @@ struct CommandsView: View {
                 }
 
                 // Symmetric 4x2 Grid (C1–C7 + Quick Guide Card)
-                let canDraft = store.canUseQuickCommandsOnSelection && !store.isSending
+                let canDraft = commandGateSlice.canUseQuickCommandsOnSelection && !commandGateSlice.isSending
                 LazyVGrid(columns: columns, spacing: 14) {
-                    ForEach(Array(store.preferences.commands.enumerated()), id: \.element.id) { index, command in
+                    ForEach(Array(preferences.commands.enumerated()), id: \.element.id) { index, command in
                         HostActionEditorCard(
                             index: index,
                             command: command,
-                            hotkeyDisplay: store.preferences.hotkeyBindings.t3Commands[command.id]?.displayString,
+                            hotkeyDisplay: preferences.hotkeyBindings.t3Commands[command.id]?.displayString,
                             canDraft: canDraft,
                             resetGeneration: resetGeneration,
                             onSave: { [weak store = self.store] updated in
                                 guard let store,
-                                      let current = store.preferences.commands.first(where: { $0.id == command.id })
+                                      let current = store.preferencesSlice.preferences.commands.first(where: { $0.id == command.id })
                                 else { return }
                                 if updated.title != current.title {
                                     store.edit(.commandTitle(command.id, updated.title))

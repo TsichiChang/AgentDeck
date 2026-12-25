@@ -3,13 +3,36 @@ import SwiftUI
 // MARK: - Pane 5: Automation (Global Hotkeys, T3 Hotkeys & Notifications)
 
 struct SettingsAutomationPane: View {
-    @ObservedObject var store: DeckStore
+    let store: DeckStore
+    @ObservedObject private var preferencesSlice: DeckPreferencesSlice
+    @ObservedObject private var feedbackBannerSlice: FeedbackBannerSlice
     @ObservedObject var permissions: DeckPermissionsMonitor
     @ObservedObject var hotkeyCenter: HotkeyCenter
     @ObservedObject var navigation: SettingsNavigationState
     let openQuickSwitcher: () -> Void
 
     @State private var confirmClearHotkeys = false
+
+    @MainActor
+    init(
+        store: DeckStore,
+        permissions: DeckPermissionsMonitor,
+        hotkeyCenter: HotkeyCenter,
+        navigation: SettingsNavigationState,
+        openQuickSwitcher: @escaping () -> Void
+    ) {
+        self.store = store
+        self.preferencesSlice = store.preferencesSlice
+        self.feedbackBannerSlice = store.feedbackBannerSlice
+        self.permissions = permissions
+        self.hotkeyCenter = hotkeyCenter
+        self.navigation = navigation
+        self.openQuickSwitcher = openQuickSwitcher
+    }
+
+    private var preferences: DeckPreferences {
+        preferencesSlice.preferences
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -29,9 +52,9 @@ struct SettingsAutomationPane: View {
                 VStack(alignment: .leading, spacing: 11) {
                     StudioToggleRow(
                         title: "启用全局快捷键",
-                        subtitle: store.hotkeyMessage ?? "关闭后保留已录制的快捷键。",
+                        subtitle: feedbackBannerSlice.hotkeyMessage ?? "关闭后保留已录制的快捷键。",
                         isOn: Binding(
-                            get: { store.preferences.globalHotkeys },
+                            get: { preferences.globalHotkeys },
                             set: { value in
                                 _ = store.edit(.hotkeys(value))
                             }
@@ -48,8 +71,8 @@ struct SettingsAutomationPane: View {
                         onNotice: { navigation.showNotice($0) },
                         extraControl: {
                             Made90PhysicalKeyPicker(
-                                mode: store.preferences.hotkeyBindings.attentionQueueIndicatorMode,
-                                inferredKey: store.preferences.hotkeyBindings.attentionQueue?.inferredMade90Key,
+                                mode: preferences.hotkeyBindings.attentionQueueIndicatorMode,
+                                inferredKey: preferences.hotkeyBindings.attentionQueue?.inferredMade90Key,
                                 onSelectMode: { mode in
                                     _ = store.edit(.setAttentionIndicatorMode(mode))
                                 }
@@ -82,7 +105,7 @@ struct SettingsAutomationPane: View {
                         Image(systemName: "pin.square")
                             .font(.system(size: 11.5))
                             .foregroundStyle(DeckPalette.accent)
-                        Text(store.preferences.anchors.isEmpty ? "工作区和会话快捷入口" : "快捷入口 · \(store.preferences.anchors.count) 个")
+                        Text(preferences.anchors.isEmpty ? "工作区和会话快捷入口" : "快捷入口 · \(preferences.anchors.count) 个")
                             .font(.system(size: 11.5))
                             .foregroundStyle(DeckPalette.textSecondary)
                         Spacer()
@@ -97,7 +120,7 @@ struct SettingsAutomationPane: View {
             }
             .settingsSearchHighlight(["global-hotkeys", "quick-switcher"], highlightedID: navigation.highlightedEntryID)
 
-            if store.isT3Enabled {
+            if preferencesSlice.isT3Enabled {
                 t3HotkeysSection
             } else {
                 StudioSectionCard(
@@ -121,7 +144,7 @@ struct SettingsAutomationPane: View {
                 "系统通知",
                 icon: "bell.badge.fill",
                 trailing: {
-                    if store.preferences.notifications && permissions.snapshot.notifications.isGranted {
+                    if preferences.notifications && permissions.snapshot.notifications.isGranted {
                         Button("测试通知") {
                             permissions.sendTestNotification { feedback in
                                 navigation.showNotice(feedback)
@@ -136,12 +159,12 @@ struct SettingsAutomationPane: View {
                         title: "接收会话通知",
                         subtitle: "在需要回复、完成或失败时提醒。通知不含会话标题。",
                         isOn: Binding(
-                            get: { store.preferences.notifications },
+                            get: { preferences.notifications },
                             set: { value in store.edit(.notifications(value)) }
                         )
                     )
 
-                    if store.preferences.notifications && !permissions.snapshot.notifications.isGranted {
+                    if preferences.notifications && !permissions.snapshot.notifications.isGranted {
                         HStack(spacing: 8) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .font(.system(size: 11.5))
@@ -182,7 +205,7 @@ struct SettingsAutomationPane: View {
             icon: "macwindow.badge.plus"
         ) {
             VStack(alignment: .leading, spacing: 12) {
-                if store.preferences.hotkeyBindings.hasAnyT3SidebarShortcut && !permissions.snapshot.accessibility.isGranted {
+                if preferences.hotkeyBindings.hasAnyT3SidebarShortcut && !permissions.snapshot.accessibility.isGranted {
                     HStack(spacing: 8) {
                         Image(systemName: "accessibility")
                             .font(.system(size: 12, weight: .semibold))
@@ -239,7 +262,7 @@ struct SettingsAutomationPane: View {
                     .foregroundStyle(DeckPalette.textSecondary)
 
                 VStack(spacing: 7) {
-                    ForEach(Array(store.preferences.commands.enumerated()), id: \.element.id) { index, cmd in
+                    ForEach(Array(preferences.commands.enumerated()), id: \.element.id) { index, cmd in
                         SettingsHotkeyBindingRow(
                             title: "C\(index + 1) · \(cmd.title)",
                             target: .t3HostCommand(cmd.id),

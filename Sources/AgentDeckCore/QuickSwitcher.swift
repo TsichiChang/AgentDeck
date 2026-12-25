@@ -73,7 +73,7 @@ public final class QuickSwitcherModel: ObservableObject, DisplaySurface {
         store.registerSurface(self)
         rebuildResults()
 
-        preferencesCancellable = store.$preferences
+        preferencesCancellable = store.preferencesSlice.$preferences
             .map(\.anchors)
             .removeDuplicates()
             .dropFirst()
@@ -158,7 +158,7 @@ public final class QuickSwitcherModel: ObservableObject, DisplaySurface {
     // MARK: - Search & Ranking
 
     private func rebuildResults() {
-        let anchors = store.preferences.anchors
+        let anchors = store.preferencesSlice.preferences.anchors
         let matcher = DeckAnchorMatcher()
         let tokens = query
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -528,7 +528,7 @@ struct QuickSwitcherView: View {
     @ObservedObject var visibility: DeckWindowVisibility
     let onActivateItem: (QuickSwitcherModel.Item) -> Void
     let onClose: () -> Void
-    @AppStorage("agentdeck.appearance") private var appearanceRaw = DeckAppearance.system.rawValue
+    @AppStorage(DeckAppearance.storageKey) private var appearanceRaw = DeckAppearance.system.rawValue
 
     private var appearance: DeckAppearance {
         DeckAppearance(rawValue: appearanceRaw) ?? .system
@@ -565,27 +565,10 @@ struct QuickSwitcherView: View {
             footerHints
         }
         .frame(width: 596, height: 428)
-        .background(
-            ZStack {
-                StudioVisualEffectView(material: .popover, blendingMode: .behindWindow, state: .active)
-                (scheme == .dark
-                    ? Color(red: 0.11, green: 0.11, blue: 0.125).opacity(0.82)
-                    : Color(red: 0.968, green: 0.970, blue: 0.980).opacity(0.82))
-            }
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(
-                    LinearGradient(
-                        colors: scheme == .dark
-                            ? [Color.white.opacity(0.24), Color.white.opacity(0.07)]
-                            : [Color.white.opacity(0.92), Color.black.opacity(0.11)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    lineWidth: 1
-                )
+        .frostedPanelChrome(
+            cornerRadius: 16,
+            darkTintOpacity: 0.82,
+            lightTintOpacity: 0.82
         )
         .environment(\.deckWindowVisible, visibility.isVisible)
         .preferredColorScheme(appearance.colorScheme)
@@ -615,7 +598,7 @@ struct QuickSwitcherView: View {
                 .buttonStyle(.plain)
             }
 
-            HStack(spacing: 2) {
+            SegmentedPillBar(style: .translucent, spacing: 2, padding: 2, cornerRadius: 8) {
                 ForEach(QuickSwitcherModel.Scope.allCases) { itemScope in
                     let active = model.scope == itemScope
                     Button {
@@ -636,11 +619,6 @@ struct QuickSwitcherView: View {
                     .buttonStyle(.plain)
                 }
             }
-            .padding(2)
-            .background(
-                scheme == .dark ? Color.white.opacity(0.06) : Color.black.opacity(0.055),
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-            )
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
@@ -649,7 +627,7 @@ struct QuickSwitcherView: View {
     private var emptyResultsTitle: String {
         if !model.snapshot.sessions.isEmpty { return "没有匹配的会话" }
         if model.snapshot.hasMonitorError { return "会话同步失败" }
-        return model.store.lastRefresh == nil ? "正在同步会话…" : "暂无活跃会话"
+        return model.store.monitorStatusSlice.lastRefresh == nil ? "正在同步会话…" : "暂无活跃会话"
     }
 
     private var resultsList: some View {
@@ -725,16 +703,7 @@ struct QuickSwitcherView: View {
                             .lineLimit(1)
 
                         ForEach(item.matchingAnchors) { anchor in
-                            HStack(spacing: 3) {
-                                Image(systemName: "pin.fill")
-                                    .font(.system(size: 7.5))
-                                Text(anchor.label)
-                                    .font(.system(size: 9.5, weight: .semibold))
-                            }
-                            .foregroundStyle(DeckPalette.accent)
-                            .padding(.horizontal, 5.5)
-                            .padding(.vertical, 1.5)
-                            .background(DeckPalette.accentSoft, in: Capsule())
+                            AnchorBadge(label: anchor.label, icon: "pin.fill")
                         }
                     }
 

@@ -10,6 +10,7 @@ public final class CommandConfirmationPanelController: NSObject {
     private let panelHost: FloatingPanelHost<NSHostingController<AnyView>>
     nonisolated(unsafe) private var intentCancellable: AnyCancellable?
     private var activeIntent: ActionIntent?
+    private(set) var intentSignalCount: Int = 0
 
     var onVisibilityChanged: ((Bool) -> Void)? {
         get { panelHost.onVisibilityChanged }
@@ -146,14 +147,16 @@ public final class CommandConfirmationPanelController: NSObject {
     private func installMonitors() {
         removeMonitors()
 
-        // Observe store changes strictly while the confirmation sheet is open so background
-        // monitor ticks do not spawn tasks at rest.
-        intentCancellable = store.objectWillChange.sink { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.isVisible || self.panelHost.visibility.isVisible, self.store.intent == nil else { return }
+        // Observe only `commandGateSlice.$intent` while the confirmation sheet is open so
+        // unrelated monitor snapshot ticks never wake this controller.
+        intentCancellable = store.commandGateSlice.$intent
+            .dropFirst()
+            .sink { [weak self] nextIntent in
+                guard let self else { return }
+                self.intentSignalCount += 1
+                guard nextIntent == nil, self.isVisible || self.panelHost.visibility.isVisible else { return }
                 self.close()
             }
-        }
 
         panelHost.dismissMonitors.install(
             globalMask: DismissMonitorToken.defaultMouseMask,
@@ -197,7 +200,7 @@ private struct CommandConfirmationPanelView: View {
     @ObservedObject var visibility: DeckWindowVisibility
     let onCancel: () -> Void
     let onConfirm: () -> Void
-    @AppStorage("agentdeck.appearance") private var appearanceRaw = DeckAppearance.system.rawValue
+    @AppStorage(DeckAppearance.storageKey) private var appearanceRaw = DeckAppearance.system.rawValue
 
     private var appearance: DeckAppearance {
         DeckAppearance(rawValue: appearanceRaw) ?? .system

@@ -76,7 +76,8 @@ public struct SettingsAnchorDraft: Equatable, Sendable {
 // MARK: - Pane 3: Workspaces & Spatial Anchors
 
 struct SettingsWorkspacesAndAnchorsPane: View {
-    @ObservedObject var store: DeckStore
+    let store: DeckStore
+    @ObservedObject private var preferencesSlice: DeckPreferencesSlice
     @ObservedObject var hotkeyCenter: HotkeyCenter
     @ObservedObject var navigation: SettingsNavigationState
 
@@ -85,18 +86,38 @@ struct SettingsWorkspacesAndAnchorsPane: View {
     @State private var anchorDraft = SettingsAnchorDraft()
     @State private var confirmClearAnchors = false
 
+    @MainActor
+    init(
+        store: DeckStore,
+        hotkeyCenter: HotkeyCenter,
+        navigation: SettingsNavigationState
+    ) {
+        self.store = store
+        self.preferencesSlice = store.preferencesSlice
+        self.hotkeyCenter = hotkeyCenter
+        self.navigation = navigation
+    }
+
+    private var preferences: DeckPreferences {
+        preferencesSlice.preferences
+    }
+
+    private var isT3Enabled: Bool {
+        preferencesSlice.isT3Enabled
+    }
+
     private var emptyWorkspaceHostChoices: [DeckHostKind] {
-        SettingsAnchorDraft.availableEmptyWorkspaceHosts(t3Enabled: store.isT3Enabled)
+        SettingsAnchorDraft.availableEmptyWorkspaceHosts(t3Enabled: isT3Enabled)
     }
 
     private var effectiveNewAnchorHost: DeckHostKind {
-        anchorDraft.effectiveHost(t3Enabled: store.isT3Enabled)
+        anchorDraft.effectiveHost(t3Enabled: isT3Enabled)
     }
 
     var body: some View {
-        let shouldShowManualEntry = !store.isT3Enabled
-            || !store.preferences.watchAllT3Projects
-            || !store.preferences.projects.isEmpty
+        let shouldShowManualEntry = !isT3Enabled
+            || !preferences.watchAllT3Projects
+            || !preferences.projects.isEmpty
             || showManualProjectInput
             || navigation.highlightedEntryID == "manual-projects"
 
@@ -106,20 +127,20 @@ struct SettingsWorkspacesAndAnchorsPane: View {
                 icon: "folder.badge.gearshape"
             ) {
                 VStack(alignment: .leading, spacing: 11) {
-                    if store.isT3Enabled {
+                    if isT3Enabled {
                         StudioToggleRow(
                             title: "自动发现 T3 工作区",
                             subtitle: "开启后，新建的 T3 工作区也会出现在列表中。",
                             isOn: Binding(
-                                get: { store.preferences.watchAllT3Projects },
+                                get: { preferences.watchAllT3Projects },
                                 set: { value in store.edit(.watchAllT3Projects(value)) }
                             )
                         )
 
-                        if store.preferences.watchAllT3Projects && !store.discoveredProjects.isEmpty {
+                        if preferences.watchAllT3Projects && !preferencesSlice.discoveredProjects.isEmpty {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 6) {
-                                    ForEach(store.discoveredProjects) { project in
+                                    ForEach(preferencesSlice.discoveredProjects) { project in
                                         HStack(spacing: 4) {
                                             Image(systemName: "folder")
                                                 .font(.system(size: 9.5))
@@ -139,10 +160,10 @@ struct SettingsWorkspacesAndAnchorsPane: View {
                         }
                     }
 
-                    if !store.preferences.projects.isEmpty {
+                    if !preferences.projects.isEmpty {
                         StudioDivider()
                         VStack(spacing: 6) {
-                            ForEach(store.preferences.projects) { project in
+                            ForEach(preferences.projects) { project in
                                 HStack(spacing: 10) {
                                     Image(systemName: "folder")
                                         .font(.system(size: 12.5))
@@ -255,33 +276,20 @@ struct SettingsWorkspacesAndAnchorsPane: View {
             icon: "pin.square.fill",
             trailing: {
                 HStack(spacing: 6) {
-                    if !store.sessions.isEmpty {
-                        Menu {
-                            ForEach(store.sessions) { session in
-                                Button {
-                                    let anchor = DeckAnchor(
-                                        label: session.title,
-                                        target: .session(sessionId: session.id, titleHint: session.title)
-                                    )
-                                    if store.edit(.upsertAnchor(anchor)) {
-                                        navigation.showNotice("已添加快捷入口「\(session.title)」")
-                                    }
-                                } label: {
-                                    Text("\(session.harness.shortLabel) · \(session.title)")
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "pin.fill")
-                                    .font(.system(size: 10))
-                                Text("添加会话…")
+                    SettingsAddSessionAnchorMenu(
+                        surface: store.dashboardSurface,
+                        onAddSession: { session in
+                            let anchor = DeckAnchor(
+                                label: session.title,
+                                target: .session(sessionId: session.id, titleHint: session.title)
+                            )
+                            if store.edit(.upsertAnchor(anchor)) {
+                                navigation.showNotice("已添加快捷入口「\(session.title)」")
                             }
                         }
-                        .menuStyle(.button)
-                        .buttonStyle(DeckSecondaryButtonStyle(compact: true))
-                    }
+                    )
 
-                    if !store.preferences.anchors.isEmpty {
+                    if !preferences.anchors.isEmpty {
                         Button("清空全部") {
                             confirmClearAnchors = true
                         }
@@ -375,7 +383,7 @@ struct SettingsWorkspacesAndAnchorsPane: View {
                         Spacer()
 
                         Button {
-                            guard let anchor = anchorDraft.buildWorkspaceAnchor(t3Enabled: store.isT3Enabled) else { return }
+                            guard let anchor = anchorDraft.buildWorkspaceAnchor(t3Enabled: isT3Enabled) else { return }
                             if store.edit(.upsertAnchor(anchor)) {
                                 anchorDraft.reset()
                                 navigation.showNotice("已添加快捷入口「\(anchor.label)」")
@@ -395,14 +403,14 @@ struct SettingsWorkspacesAndAnchorsPane: View {
                 .background(DeckPalette.surfaceRecessed.opacity(0.55), in: RoundedRectangle(cornerRadius: 10.5, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 10.5, style: .continuous).strokeBorder(DeckPalette.border, lineWidth: 0.8))
 
-                if store.preferences.anchors.isEmpty {
+                if preferences.anchors.isEmpty {
                     Text("添加入口后，可以为它绑定快捷键和键盘指示灯。")
                         .font(.system(size: 11.5))
                         .foregroundStyle(DeckPalette.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
                     VStack(spacing: 9) {
-                        ForEach(store.preferences.anchors) { anchor in
+                        ForEach(preferences.anchors) { anchor in
                             anchorEditorRow(anchor)
                         }
                     }
@@ -413,40 +421,15 @@ struct SettingsWorkspacesAndAnchorsPane: View {
     }
 
     private func anchorEditorRow(_ anchor: DeckAnchor) -> some View {
-        let primary = store.primarySession(for: anchor)
-        let dotHex = primary.map { store.surfaceSnapshot.colorHex(for: $0.state) } ?? DeckColorHex.emptyStateColor
         let issue = hotkeyCenter.issuesByTarget[.anchor(anchor.id)]
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 9) {
-                Circle()
-                    .fill(Color(deckHex: dotHex))
-                    .frame(width: 7.5, height: 7.5)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(anchor.label)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(DeckPalette.textPrimary)
-
-                        if let primary {
-                            Text("\(primary.title) · \(primary.state.title)")
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(DeckPalette.textSecondary)
-                                .lineLimit(1)
-                        } else {
-                            Text("暂无活跃会话")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(DeckPalette.textTertiary)
-                        }
-                    }
-
-                    Text(anchor.targetSummary)
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(DeckPalette.textTertiary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
+                SettingsAnchorLiveSummary(
+                    surface: store.dashboardSurface,
+                    anchor: anchor,
+                    resolvePrimary: { store.primarySession(for: anchor) }
+                )
 
                 Spacer(minLength: 8)
 
@@ -524,5 +507,76 @@ struct SettingsWorkspacesAndAnchorsPane: View {
             RoundedRectangle(cornerRadius: 10.5, style: .continuous)
                 .strokeBorder(issue != nil ? DeckPalette.signalRed.opacity(0.65) : DeckPalette.border, lineWidth: issue != nil ? 1.1 : 0.8)
         )
+    }
+}
+
+// MARK: - Narrow Surface Observers for Anchor Live State
+
+private struct SettingsAddSessionAnchorMenu: View {
+    @ObservedObject var surface: DashboardSurfaceModel
+    let onAddSession: (DeckSession) -> Void
+
+    var body: some View {
+        if !surface.snapshot.sessions.isEmpty {
+            Menu {
+                ForEach(surface.snapshot.sessions) { session in
+                    Button {
+                        onAddSession(session)
+                    } label: {
+                        Text("\(session.harness.shortLabel) · \(session.title)")
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 10))
+                    Text("添加会话…")
+                }
+            }
+            .menuStyle(.button)
+            .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+        }
+    }
+}
+
+private struct SettingsAnchorLiveSummary: View {
+    @ObservedObject var surface: DashboardSurfaceModel
+    let anchor: DeckAnchor
+    let resolvePrimary: () -> DeckSession?
+
+    var body: some View {
+        let primary = resolvePrimary()
+        let dotHex = primary.map { surface.snapshot.colorHex(for: $0.state) } ?? DeckColorHex.emptyStateColor
+
+        HStack(spacing: 9) {
+            Circle()
+                .fill(Color(deckHex: dotHex))
+                .frame(width: 7.5, height: 7.5)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(anchor.label)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(DeckPalette.textPrimary)
+
+                    if let primary {
+                        Text("\(primary.title) · \(primary.state.title)")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(DeckPalette.textSecondary)
+                            .lineLimit(1)
+                    } else {
+                        Text("暂无活跃会话")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(DeckPalette.textTertiary)
+                    }
+                }
+
+                Text(anchor.targetSummary)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(DeckPalette.textTertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
     }
 }

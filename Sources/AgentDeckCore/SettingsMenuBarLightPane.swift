@@ -7,7 +7,8 @@ struct SettingsMenuBarLightPane: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
-    @ObservedObject var store: DeckStore
+    let store: DeckStore
+    @ObservedObject private var preferencesSlice: DeckPreferencesSlice
     @ObservedObject var navigation: SettingsNavigationState
 
     @StateObject private var lightingDraft: DebouncedPreferenceDraft<AmbientLightingConfig>
@@ -15,11 +16,13 @@ struct SettingsMenuBarLightPane: View {
     @State private var previewResetTask: Task<Void, Never>?
     @State private var lastNonLightStyle: MenuBarDisplayStyle = .smartCount
 
+    @MainActor
     init(store: DeckStore, navigation: SettingsNavigationState) {
         self.store = store
+        self.preferencesSlice = store.preferencesSlice
         self.navigation = navigation
         _lightingDraft = StateObject(wrappedValue: DebouncedPreferenceDraft(
-            initialValue: store.preferences.menuBarLighting,
+            initialValue: store.preferencesSlice.preferences.menuBarLighting,
             debounceInterval: .milliseconds(160),
             normalize: { $0.normalized() },
             onCommit: { [weak store] updated in
@@ -28,12 +31,16 @@ struct SettingsMenuBarLightPane: View {
         ))
     }
 
+    private var preferences: DeckPreferences {
+        preferencesSlice.preferences
+    }
+
     private var menuBarLighting: AmbientLightingConfig {
         lightingDraft.value
     }
 
     private var isEnabled: Bool {
-        store.preferences.menuBarStyle == .lightBar
+        preferences.menuBarStyle == .lightBar
     }
 
     private var orderedActiveStates: [AmbientStateKey] {
@@ -61,17 +68,17 @@ struct SettingsMenuBarLightPane: View {
                 .settingsSearchHighlight(["menubar-light-transition"], highlightedID: navigation.highlightedEntryID)
         }
         .onAppear {
-            lightingDraft.syncExternal(store.preferences.menuBarLighting)
-            if store.preferences.menuBarStyle != .lightBar {
-                lastNonLightStyle = store.preferences.menuBarStyle
+            lightingDraft.syncExternal(preferences.menuBarLighting)
+            if preferences.menuBarStyle != .lightBar {
+                lastNonLightStyle = preferences.menuBarStyle
             }
         }
-        .onChange(of: store.preferences.menuBarStyle) { _, style in
+        .onChange(of: preferences.menuBarStyle) { _, style in
             if style != .lightBar {
                 lastNonLightStyle = style
             }
         }
-        .onChange(of: store.preferences.menuBarLighting) { _, updated in
+        .onChange(of: preferences.menuBarLighting) { _, updated in
             lightingDraft.syncExternal(updated)
         }
         .onDisappear {
@@ -91,7 +98,7 @@ struct SettingsMenuBarLightPane: View {
                 Button("恢复默认") {
                     lightingDraft.discard()
                     if store.edit(.resetMenuBarLighting) {
-                        lightingDraft.reset(to: store.preferences.menuBarLighting)
+                        lightingDraft.reset(to: preferencesSlice.preferences.menuBarLighting)
                         navigation.showNotice("已恢复 Mac 顶部灯带默认设置")
                     }
                 }
@@ -284,13 +291,19 @@ struct SettingsMenuBarLightPane: View {
 
     private func presetCard(title: String, subtitle: String, preset: AmbientLightingConfig) -> some View {
         let selected = menuBarLighting.matchesMenuBarPreset(preset)
-        return Button {
+        return SelectableOptionCard(
+            selected: selected,
+            cornerRadius: 9,
+            horizontalPadding: 10,
+            verticalPadding: 8,
+            showShadow: false
+        ) {
             lightingDraft.discard()
             if store.edit(.applyMenuBarLightingPreset(preset)) {
-                lightingDraft.reset(to: store.preferences.menuBarLighting)
+                lightingDraft.reset(to: preferencesSlice.preferences.menuBarLighting)
                 navigation.showNotice("已应用 Mac 顶部灯带「\(title)」预设")
             }
-        } label: {
+        } content: {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 4) {
                     Text(title)
@@ -308,19 +321,7 @@ struct SettingsMenuBarLightPane: View {
                     .foregroundStyle(DeckPalette.textSecondary)
                     .lineLimit(1)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                selected ? DeckPalette.surfaceElevated : DeckPalette.surfaceRecessed.opacity(0.65),
-                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(selected ? DeckPalette.accent : DeckPalette.border, lineWidth: selected ? 1.35 : 0.8)
-            )
         }
-        .buttonStyle(TactilePadStyle(scale: 0.98))
     }
 
     // MARK: - Per-State Priority & Rules
