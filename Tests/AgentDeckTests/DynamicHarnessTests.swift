@@ -1,4 +1,6 @@
-@testable import AgentDeckCore
+@testable import AgentDeckDomain
+@testable import AgentDeckRuntime
+@testable import AgentDeckUI
 import Foundation
 import SQLite3
 import XCTest
@@ -6,7 +8,7 @@ import XCTest
 @MainActor
 final class DynamicHarnessTests: XCTestCase {
     private func sample(_ slug: String) throws -> MonitorSessionAggregate? {
-        let session = Ticket4SeamsTests.aggregate(
+        let session = TestSupport.aggregate(
             id: "codex:collision", harness: .codex, state: .waitingInput,
             reason: "user_question", cwd: "/tmp/shared", title: "Review"
         )
@@ -39,11 +41,11 @@ final class DynamicHarnessTests: XCTestCase {
     }
 
     func testHarnessSwitchSelectsVisibleSessionWithoutReadingResults() throws {
-        let web = Ticket4SeamsTests.aggregate(
+        let web = TestSupport.aggregate(
             id: "dsh:shared", harness: try XCTUnwrap(DeckHarness(rawValue: "dsh")),
             state: .finished, reason: "turn_completed", cwd: "/tmp/web", title: "Web"
         )
-        let desktop = Ticket4SeamsTests.aggregate(
+        let desktop = TestSupport.aggregate(
             id: "dsh-desktop:shared", harness: try XCTUnwrap(DeckHarness(rawValue: "dsh-desktop")),
             state: .error, reason: "agent_error", cwd: "/tmp/desktop", title: "Desktop"
         )
@@ -76,7 +78,7 @@ final class DynamicHarnessTests: XCTestCase {
     func testSnapshotKeepsSelectionWithinHarnessWhenSessionDisappears() throws {
         let desktop = try XCTUnwrap(sample("dsh-desktop"))
         let web = try XCTUnwrap(sample("dsh"))
-        let other = Ticket4SeamsTests.aggregate(
+        let other = TestSupport.aggregate(
             id: "dsh:other", harness: web.harness, state: .idle, cwd: "/tmp/shared", title: "Other"
         )
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

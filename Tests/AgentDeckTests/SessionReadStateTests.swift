@@ -1,4 +1,6 @@
-import AgentDeckCore
+import AgentDeckDomain
+import AgentDeckRuntime
+import AgentDeckUI
 import Foundation
 import SQLite3
 import XCTest
@@ -15,7 +17,7 @@ final class SessionReadStateTests: XCTestCase {
     }
 
     private func session(_ id: String, _ harness: DeckHarness, state: DeckState = .finished) -> MonitorSessionAggregate {
-        Ticket4SeamsTests.aggregate(
+        TestSupport.aggregate(
             id: id, harness: harness, state: state, reason: state == .finished ? "turn_completed" : "running",
             cwd: "/tmp/alpha", title: "Private task", updatedAt: finishedAt
         )
@@ -78,7 +80,7 @@ final class SessionReadStateTests: XCTestCase {
     func testT3RootVisitOnlyAcknowledgesMatchingCompletionAndSurvivesRelaunchWithoutT3() async throws {
         let root = try fixture()
         let path = root.appendingPathComponent("statev2.sqlite").path
-        try Ticket5SeamsTests.createT3StateV2Fixture(at: path)
+        try TestSupport.createT3StateV2Fixture(at: path)
         var db: OpaquePointer?
         XCTAssertEqual(sqlite3_open(path, &db), SQLITE_OK)
         defer { sqlite3_close(db) }
@@ -112,7 +114,7 @@ final class SessionReadStateTests: XCTestCase {
 
         visit("t3-root-agy", "2026-12-21T15:00:01+08:00")
         // Reading a finished reply in T3 doesn't itself generate an agent-monitor event.
-        await Ticket3SeamsTests.waitUntil(timeout: .seconds(3)) { store.finishedCount == 1 }
+        await TestSupport.waitUntil(timeout: .seconds(3)) { store.finishedCount == 1 }
         XCTAssertEqual(store.attentionQueue.map(\.id), [claude.sessionId])
         XCTAssertEqual(store.surfaceSnapshot.unseenFinishedCount, 1)
         let read = try XCTUnwrap(store.sessions.first { $0.id == agy.sessionId })
@@ -176,7 +178,7 @@ final class SessionReadStateTests: XCTestCase {
         let root = try fixture()
         try "env-test".write(to: root.appendingPathComponent("environment-id"), atomically: true, encoding: .utf8)
         let path = root.appendingPathComponent("statev2.sqlite").path
-        try Ticket5SeamsTests.createT3StateV2Fixture(at: path)
+        try TestSupport.createT3StateV2Fixture(at: path)
         var db: OpaquePointer?
         XCTAssertEqual(sqlite3_open(path, &db), SQLITE_OK)
         defer { sqlite3_close(db) }
@@ -227,7 +229,7 @@ final class SessionReadStateTests: XCTestCase {
                 json_set(payload_json, '$.lastVisitedAt', '2026-12-21T07:00:01Z')
             WHERE thread_id='t3-codex-persisted'
             """, nil, nil, nil), SQLITE_OK)
-        await Ticket3SeamsTests.waitUntil(timeout: .seconds(3)) { store.finishedCount == 1 }
+        await TestSupport.waitUntil(timeout: .seconds(3)) { store.finishedCount == 1 }
         XCTAssertEqual(store.attentionQueue.map(\.id), [original.sessionId])
         XCTAssertEqual(MenuBarStatusSignature(snapshot: store.surfaceSnapshot).finished, 1)
 
@@ -247,7 +249,7 @@ final class SessionReadStateTests: XCTestCase {
     func testNestedForkKeepsItsOwnTargetEvenWhenOriginalIsArchived() throws {
         let root = try fixture()
         let path = root.appendingPathComponent("statev2.sqlite").path
-        try Ticket5SeamsTests.createT3StateV2Fixture(at: path)
+        try TestSupport.createT3StateV2Fixture(at: path)
         var db: OpaquePointer?
         XCTAssertEqual(sqlite3_open(path, &db), SQLITE_OK)
         defer { sqlite3_close(db) }
@@ -285,7 +287,7 @@ final class SessionReadStateTests: XCTestCase {
     func testAlreadyVisitedCompletionDoesNotNotifyOrClearBlockersOrErrors() throws {
         let root = try fixture()
         let path = root.appendingPathComponent("statev2.sqlite").path
-        try Ticket5SeamsTests.createT3StateV2Fixture(at: path)
+        try TestSupport.createT3StateV2Fixture(at: path)
         var db: OpaquePointer?
         XCTAssertEqual(sqlite3_open(path, &db), SQLITE_OK)
         defer { sqlite3_close(db) }
@@ -418,7 +420,7 @@ final class SessionReadStateTests: XCTestCase {
     func testT3OpenedAtClearsFinishedWhenLastVisitedAtClampsBehindCodexStateSince() async throws {
         let root = try fixture()
         let path = root.appendingPathComponent("statev2.sqlite").path
-        try Ticket5SeamsTests.createT3StateV2Fixture(at: path)
+        try TestSupport.createT3StateV2Fixture(at: path)
         var db: OpaquePointer?
         XCTAssertEqual(sqlite3_open(path, &db), SQLITE_OK)
         defer { sqlite3_close(db) }
@@ -479,7 +481,7 @@ final class SessionReadStateTests: XCTestCase {
             SET payload_json = '{"lastVisitedAt":"2026-12-21T07:00:00.500Z","opens":{"openedAt":\(futureClickMs)}}'
             WHERE thread_id = 't3-codex-persisted'
             """, nil, nil, nil), SQLITE_OK)
-        await Ticket3SeamsTests.waitUntil(timeout: .seconds(3)) { store.finishedCount == 0 }
+        await TestSupport.waitUntil(timeout: .seconds(3)) { store.finishedCount == 0 }
         XCTAssertTrue(store.attentionQueue.isEmpty)
         XCTAssertEqual(store.surfaceSnapshot.macroState, .working)
         XCTAssertEqual(StatusBarIconSurface.tone(for: MenuBarStatusSignature(snapshot: store.surfaceSnapshot)), .running)
@@ -488,7 +490,7 @@ final class SessionReadStateTests: XCTestCase {
     func testT3FallbackClassifiedFinishedSessionStartsVisitMonitoringAndClearsWhenSQLiteCatchesUp() async throws {
         let root = try fixture()
         let path = root.appendingPathComponent("statev2.sqlite").path
-        try Ticket5SeamsTests.createT3StateV2Fixture(at: path)
+        try TestSupport.createT3StateV2Fixture(at: path)
         var db: OpaquePointer?
         XCTAssertEqual(sqlite3_open(path, &db), SQLITE_OK)
         defer { sqlite3_close(db) }
@@ -565,7 +567,7 @@ final class SessionReadStateTests: XCTestCase {
         );
         """
         XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
-        await Ticket3SeamsTests.waitUntil(timeout: .seconds(3)) { store.finishedCount == 0 }
+        await TestSupport.waitUntil(timeout: .seconds(3)) { store.finishedCount == 0 }
         XCTAssertEqual(store.sessions.first?.host.t3ThreadId, "t3-late-codex")
         XCTAssertTrue(store.sessions.first?.hasPersistentHostEntry == true)
     }
@@ -761,7 +763,7 @@ final class SessionReadStateTests: XCTestCase {
             ),
             SQLITE_OK
         )
-        await Ticket3SeamsTests.waitUntil(timeout: .seconds(3)) { store.finishedCount == 1 }
+        await TestSupport.waitUntil(timeout: .seconds(3)) { store.finishedCount == 1 }
         XCTAssertEqual(store.attentionQueue.map(\.id), ["codex:tui-thread"])
 
         // A follow-up turn on `auto-read` AFTER its original `read_at` must NOT be falsely acknowledged by the old `read_at`.
@@ -858,7 +860,7 @@ final class SessionReadStateTests: XCTestCase {
         setGlobalReadState("""
         {"version":1,"unreadByIdentity":{"acct-1":{"local:host-1":["chat-race"],"durable:cloud-1":["chat-foreground"]}}}
         """)
-        await Ticket3SeamsTests.waitUntil(timeout: .seconds(3)) {
+        await TestSupport.waitUntil(timeout: .seconds(3)) {
             !store.attentionQueue.contains { $0.id == "codex:chat-unread" }
         }
         XCTAssertEqual(Set(store.attentionQueue.map(\.id)), ["codex:chat-race", "codex:chat-foreground"])
@@ -867,14 +869,14 @@ final class SessionReadStateTests: XCTestCase {
         // (even though `durable:cloud-1` has an unrelated entry), so `hasVisitChanges` wakes up and clears it,
         // while `chat-race` remains unread!
         clock.set(t0.addingTimeInterval(3.5))
-        await Ticket3SeamsTests.waitUntil(timeout: .seconds(3)) { store.finishedCount == 1 }
+        await TestSupport.waitUntil(timeout: .seconds(3)) { store.finishedCount == 1 }
         XCTAssertEqual(store.attentionQueue.map(\.id), ["codex:chat-race"])
 
         // 3. Finally the user reads `chat-race` in Codex Desktop -> cleared automatically within ~1s.
         setGlobalReadState("""
         {"version":1,"unreadByIdentity":{"acct-1":{"local:host-1":[]}}}
         """)
-        await Ticket3SeamsTests.waitUntil(timeout: .seconds(3)) { store.finishedCount == 0 }
+        await TestSupport.waitUntil(timeout: .seconds(3)) { store.finishedCount == 0 }
         XCTAssertTrue(store.attentionQueue.isEmpty)
         XCTAssertEqual(MenuBarStatusSignature(snapshot: store.surfaceSnapshot).finished, 0)
     }

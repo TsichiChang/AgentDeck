@@ -1,9 +1,11 @@
-@testable import AgentDeckCore
+@testable import AgentDeckDomain
+@testable import AgentDeckRuntime
+@testable import AgentDeckUI
 import XCTest
 
 final class DisplayCopyTests: XCTestCase {
     func testMatchedT3TitleTakesPrecedenceWithoutChangingSessionIdentity() {
-        let aggregate = Ticket4SeamsTests.aggregate(
+        let aggregate = TestSupport.aggregate(
             id: "codex:one", harness: .codex, state: .working, cwd: "/tmp/deck", title: "Native title"
         )
         let host = DeckHost.t3(.init(threadId: "thread", title: "调整按钮焦点"))

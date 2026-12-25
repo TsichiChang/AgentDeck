@@ -1,4 +1,6 @@
-import AgentDeckCore
+import AgentDeckDomain
+import AgentDeckRuntime
+import AgentDeckUI
 import Foundation
 import XCTest
 
@@ -297,7 +299,7 @@ final class Ticket3SeamsTests: XCTestCase {
 
         fakeStream.emit(.connected)
         fakeStream.emit(.snapshot(initialSnapshot))
-        await Self.waitUntil { store.sessions.count == 6 }
+        await TestSupport.waitUntil { store.sessions.count == 6 }
 
         // 1. Ended pure-terminal session is excluded; all 6 canonical live states are preserved
         XCTAssertTrue(store.isMonitorConnected)
@@ -357,12 +359,12 @@ final class Ticket3SeamsTests: XCTestCase {
             ]
         )
         fakeStream.emit(.disconnected(reason: "agent-monitor stream dropped"))
-        await Self.waitUntil { !store.isMonitorConnected }
+        await TestSupport.waitUntil { !store.isMonitorConnected }
         XCTAssertEqual(store.errors, ["agent-monitor stream dropped"])
 
         fakeStream.emit(.connected)
         fakeStream.emit(.snapshot(nextTurnSnapshot))
-        await Self.waitUntil { store.isMonitorConnected && store.sessions.count == 2 }
+        await TestSupport.waitUntil { store.isMonitorConnected && store.sessions.count == 2 }
         XCTAssertTrue(store.errors.isEmpty)
         XCTAssertEqual(
             store.attentionQueue.map(\.id),
@@ -372,9 +374,9 @@ final class Ticket3SeamsTests: XCTestCase {
 
         // A replacement stream can resume directly with an identical snapshot.
         fakeStream.emit(.disconnected(reason: "reconnecting"))
-        await Self.waitUntil { !store.surfaceSnapshot.isMonitorConnected }
+        await TestSupport.waitUntil { !store.surfaceSnapshot.isMonitorConnected }
         fakeStream.emit(.snapshot(nextTurnSnapshot))
-        await Self.waitUntil { store.isMonitorConnected }
+        await TestSupport.waitUntil { store.isMonitorConnected }
         XCTAssertTrue(store.surfaceSnapshot.isMonitorConnected)
         XCTAssertTrue(store.surfaceSnapshot.monitorErrors.isEmpty)
         XCTAssertTrue(store.dashboardSurface.snapshot.isMonitorConnected)
@@ -563,7 +565,7 @@ final class Ticket3SeamsTests: XCTestCase {
         let store = DeckStore(monitor: service, persistence: prefs, defaultProject: nil)
         store.startMonitoring()
 
-        await Self.waitUntil(timeout: .seconds(4)) {
+        await TestSupport.waitUntil(timeout: .seconds(4)) {
             store.isMonitorConnected && FileManager.default.fileExists(atPath: socketPath)
         }
         XCTAssertTrue(store.isMonitorConnected)
@@ -579,14 +581,14 @@ final class Ticket3SeamsTests: XCTestCase {
             {"hook_event_name":"UserPromptSubmit","session_id":"live-claude-1","cwd":"/tmp/live-proj","prompt":"Build feature"}
             """
         )
-        await Self.waitUntil(timeout: .seconds(4)) {
+        await TestSupport.waitUntil(timeout: .seconds(4)) {
             store.sessions.contains { $0.id == "claude:live-claude-1" && $0.state == .working }
         }
         XCTAssertEqual(store.sessions.first?.nativeSessionId, "live-claude-1")
 
         // 4. Simulate unexpected daemon crash (SIGKILL) and verify automatic restart + fresh ingestion
         _ = Darwin.kill(firstPID, SIGKILL)
-        await Self.waitUntil(timeout: .seconds(5)) {
+        await TestSupport.waitUntil(timeout: .seconds(5)) {
             if let nextPID = service.currentChildPID(), nextPID != firstPID, store.isMonitorConnected {
                 return FileManager.default.fileExists(atPath: socketPath)
             }
@@ -603,7 +605,7 @@ final class Ticket3SeamsTests: XCTestCase {
             {"hook_event_name":"PermissionRequest","session_id":"live-claude-2","cwd":"/tmp/live-proj","tool_name":"Bash"}
             """
         )
-        await Self.waitUntil(timeout: .seconds(4)) {
+        await TestSupport.waitUntil(timeout: .seconds(4)) {
             store.attentionQueue.map(\.id) == ["claude:live-claude-2"]
         }
 
@@ -848,17 +850,6 @@ final class Ticket3SeamsTests: XCTestCase {
             updatedAt: updatedAt,
             instances: [inst]
         )
-    }
-
-    @MainActor
-    static func waitUntil(
-        timeout: Duration = .seconds(2),
-        condition: @MainActor () -> Bool
-    ) async {
-        let deadline = ContinuousClock.now.advanced(by: timeout)
-        while !condition() && ContinuousClock.now < deadline {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
     }
 }
 

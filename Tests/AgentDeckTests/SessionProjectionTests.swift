@@ -1,4 +1,6 @@
-import AgentDeckCore
+import AgentDeckDomain
+import AgentDeckRuntime
+import AgentDeckUI
 import Foundation
 import XCTest
 
@@ -10,10 +12,10 @@ final class SessionProjectionTests: XCTestCase {
             defaultProject: nil,
             hostResolver: TestHosts()
         )
-        let working = Ticket4SeamsTests.aggregate(
+        let working = TestSupport.aggregate(
             id: "claude:work", harness: .claude, state: .working, cwd: "/tmp/a", title: "Work"
         )
-        let error = Ticket4SeamsTests.aggregate(
+        let error = TestSupport.aggregate(
             id: "codex:err", harness: .codex, state: .error, cwd: "/tmp/b", title: "Fail"
         )
         let snapshot = MonitorSnapshot(capturedAt: working.updatedAt, sessions: [working, error])
@@ -66,7 +68,7 @@ final class SessionProjectionTests: XCTestCase {
     }
 
     func testGroupedErrorUsesLatestInstantAcrossTimeZonesEvenWhenOnlyAChildChanges() {
-        var group = Ticket4SeamsTests.aggregate(
+        var group = TestSupport.aggregate(
             id: "claude:root", harness: .claude, state: .error, cwd: "/tmp/app", title: "Parent",
             updatedAt: "2026-12-21T10:00:00+08:00"
         )
@@ -122,23 +124,23 @@ final class SessionProjectionTests: XCTestCase {
         var engine = SessionStateEngine(readStateStore: readStore, harnessCatalog: customCatalog)
 
         // Cold-start baseline: 3 active sessions + 1 ended pure-terminal (dropped) + 1 archived (dropped).
-        let claudeWork = Ticket4SeamsTests.aggregate(
+        let claudeWork = TestSupport.aggregate(
             id: "claude:s1", harness: .claude, state: .working, reason: "running",
             cwd: "/tmp/ws/alpha/pkg", title: "Claude Work", updatedAt: "2026-12-21T07:00:00.000Z"
         )
-        let codexWork = Ticket4SeamsTests.aggregate(
+        let codexWork = TestSupport.aggregate(
             id: "codex:s2", harness: .codex, state: .working, reason: "running",
             cwd: "/tmp/ws/alpha", title: "Codex T3", updatedAt: "2026-12-21T07:00:00.000Z"
         )
-        let dshWork = Ticket4SeamsTests.aggregate(
+        let dshWork = TestSupport.aggregate(
             id: "dsh:fork-1", harness: dshHarness, state: .working, reason: "running",
             cwd: "/tmp/ws/beta", title: "DSH Fork", updatedAt: "2026-12-21T07:00:00.000Z"
         )
-        let endedPureTerminal = Ticket4SeamsTests.aggregate(
+        let endedPureTerminal = TestSupport.aggregate(
             id: "claude:closed", harness: .claude, state: .finished, lifecycle: .ended, reason: "exited",
             cwd: "/tmp/ws/beta", title: "Closed", updatedAt: "2026-12-21T07:00:00.000Z"
         )
-        var archived = Ticket4SeamsTests.aggregate(
+        var archived = TestSupport.aggregate(
             id: "codex:archived", harness: .codex, state: .working,
             cwd: "/tmp/ws/beta", title: "Archived", updatedAt: "2026-12-21T07:00:00.000Z"
         )
@@ -173,16 +175,16 @@ final class SessionProjectionTests: XCTestCase {
         // - claude:s1 -> error (unseen -> MUST emit transition & enter Attention Queue)
         // - codex:s2 -> finished (ended, persistent T3 host) WITH T3 lastVisitedAt >= stateSince -> reconciled READ, NO false transition!
         // - dsh:fork-1 -> finished WITH root completionRead == true -> reconciled READ, NO false transition!
-        let claudeErr = Ticket4SeamsTests.aggregate(
+        let claudeErr = TestSupport.aggregate(
             id: "claude:s1", harness: .claude, state: .error, reason: "runtime_error",
             cwd: "/tmp/ws/alpha/pkg", title: "Claude Work", updatedAt: "2026-12-21T07:01:00.000Z",
             errorMessage: "boom"
         )
-        let codexDoneVisited = Ticket4SeamsTests.aggregate(
+        let codexDoneVisited = TestSupport.aggregate(
             id: "codex:s2", harness: .codex, state: .finished, lifecycle: .ended, reason: "turn_completed",
             cwd: "/tmp/ws/alpha", title: "Codex T3", updatedAt: "2026-12-21T07:01:00.000Z"
         )
-        var dshDoneRead = Ticket4SeamsTests.aggregate(
+        var dshDoneRead = TestSupport.aggregate(
             id: "dsh:fork-1", harness: dshHarness, state: .finished, reason: "turn_completed",
             cwd: "/tmp/ws/beta", title: "DSH Fork", updatedAt: "2026-12-21T07:01:00.000Z"
         )

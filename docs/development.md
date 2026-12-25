@@ -2,6 +2,15 @@
 
 开发者与工程 Agent 的本地构建、测试、命令行诊断、依赖联调及发布说明。
 
+## 模块分层架构（SwiftPM 4 Target）
+
+`Package.swift` 将源码按严格单向依赖拆分为 4 个 Swift 6 Target（禁止添加 SPM `.process`/`.copy` 资源以兼容 `build.sh` `.app` 组装）：
+
+- **`AgentDeckDomain`**（[`Sources/AgentDeckDomain/`](../Sources/AgentDeckDomain/)）：纯 `Foundation`（+ `CryptoKit`）领域层，零 `AppKit` / `SwiftUI` / `Made90Lighting` / `Carbon` / `SQLite3` 依赖。涵盖 `DomainPrimitives`、`DeckKeyCode`、`Models`、`MonitorModels`、`DeckHarness`、`HostModels`、`AttentionQueueNavigator`、`SessionStateEngine`、`CommandGate`、`Preferences`、`LightingConfig`、`AmbientActivity`、`HotkeyModels`、`DisplaySurface`。
+- **`AgentDeckRuntime`**（[`Sources/AgentDeckRuntime/`](../Sources/AgentDeckRuntime/)）：依赖 `AgentDeckDomain` + `Made90Lighting`，零 `SwiftUI` / `AgentDeckUI` 依赖。负责内置 `agent-monitor` 守护与安装、宿主识别与路由（T3 / Codex Desktop / 终端 / 编辑器）、MADE90 `0xFF60` 灯效适配器与桥接、全局热键注册、权限与通知、自动更新、`StoreSlices`、`DashboardSurfaceModel` 及 `DeckStore`。
+- **`AgentDeckUI`**（[`Sources/AgentDeckUI/`](../Sources/AgentDeckUI/)）：依赖 `AgentDeckDomain` + `AgentDeckRuntime`（零 `Made90Lighting` 直接依赖）。包含 SwiftUI/AppKit 控制台、菜单栏浮窗与顶部灯带、Quick Switcher、命令确认浮窗、灯光工作室及设置面板。
+- **`AgentDeck`**（[`Sources/AgentDeck/`](../Sources/AgentDeck/)）：可执行入口与装配层（`AgentDeckMain.swift`、`AppRuntime.swift`），组合 `AgentDeckDomain`、`AgentDeckRuntime` 与 `AgentDeckUI`。
+
 ## 本地构建与运行
 
 要求 macOS 14+、Swift 6 工具链（Xcode 或 Command Line Tools）以及本机 Node.js `>= 22.5`（`build.sh` 会校验仅链接 `/System/Library/` 与 `/usr/lib/` 的独立 `node` 二进制并内嵌签名至 `dist/AgentDeck.app/Contents/Resources/agent-monitor/runtime/bin/node`）。
@@ -88,4 +97,4 @@ MADE90 硬件协议与研究文档见：
 
 也可在 GitHub Actions 手动触发 [`.github/workflows/release.yml`](../.github/workflows/release.yml)（`workflow_dispatch`，仅允许从 `main` 触发，构建校验通过后自动更新 `Info.plist` 并 push 回 `main`，再创建 Release）。
 
-应用内自动更新由 [`Sources/AgentDeckCore/AppUpdater.swift`](../Sources/AgentDeckCore/AppUpdater.swift) 负责，覆盖 ETag 条件检查、GitHub 官方域名白名单、流式 SHA-256 校验、`ditto` 解压 + `CFBundleIdentifier` / 版本号 / `codesign --verify --deep --strict` 验证及退出后原子替换回滚。
+应用内自动更新由 [`Sources/AgentDeckRuntime/AppUpdater.swift`](../Sources/AgentDeckRuntime/AppUpdater.swift) 负责，覆盖 ETag 条件检查、GitHub 官方域名白名单、流式 SHA-256 校验、`ditto` 解压 + `CFBundleIdentifier` / 版本号 / `codesign --verify --deep --strict` 验证及退出后原子替换回滚。

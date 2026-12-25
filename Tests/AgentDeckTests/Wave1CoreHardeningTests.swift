@@ -1,4 +1,6 @@
-@testable import AgentDeckCore
+@testable import AgentDeckDomain
+@testable import AgentDeckRuntime
+@testable import AgentDeckUI
 import Combine
 import CryptoKit
 import Foundation
@@ -55,7 +57,7 @@ final class Wave1CoreHardeningTests: XCTestCase {
         let initialSnapshot = MonitorSnapshot(
             capturedAt: "2026-12-25T05:00:00Z",
             sessions: [
-                Ticket4SeamsTests.aggregate(
+                TestSupport.aggregate(
                     id: "claude:steady",
                     harness: .claude,
                     state: .working,
@@ -90,7 +92,7 @@ final class Wave1CoreHardeningTests: XCTestCase {
         let changedSnapshot = MonitorSnapshot(
             capturedAt: "2026-12-25T05:00:05Z",
             sessions: [
-                Ticket4SeamsTests.aggregate(
+                TestSupport.aggregate(
                     id: "claude:steady",
                     harness: .claude,
                     state: .waitingInput,
@@ -119,12 +121,12 @@ final class Wave1CoreHardeningTests: XCTestCase {
         let workspaceAnchor = DeckAnchor(
             label: "Alpha",
             target: .workspace(path: repoA.path, preferredHost: .t3),
-            made90IndicatorKey: .numpad1
+            indicatorKey: .numpad1
         )
         let pinnedAnchor = DeckAnchor(
             label: "Pinned",
             target: .session(sessionId: "claude:a", titleHint: "Alpha Session"),
-            made90IndicatorKey: .numpad2
+            indicatorKey: .numpad2
         )
 
         var initialPrefs = DeckPreferences(projects: [DeckProject(path: repoA.path), DeckProject(path: repoB.path)])
@@ -144,14 +146,14 @@ final class Wave1CoreHardeningTests: XCTestCase {
         let snapshot = MonitorSnapshot(
             capturedAt: "2026-12-25T05:10:00Z",
             sessions: [
-                Ticket4SeamsTests.aggregate(
+                TestSupport.aggregate(
                     id: "claude:a",
                     harness: .claude,
                     state: .working,
                     cwd: repoA.path,
                     title: "Alpha Session"
                 ),
-                Ticket4SeamsTests.aggregate(
+                TestSupport.aggregate(
                     id: "codex:b",
                     harness: .codex,
                     state: .waitingInput,

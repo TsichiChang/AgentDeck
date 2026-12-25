@@ -1,7 +1,9 @@
 import CryptoKit
 import Foundation
 import XCTest
-@testable import AgentDeckCore
+@testable import AgentDeckDomain
+@testable import AgentDeckRuntime
+@testable import AgentDeckUI
 
 private final class StubUpdateTransport: AppUpdateTransport, @unchecked Sendable {
     private let lock = NSLock()

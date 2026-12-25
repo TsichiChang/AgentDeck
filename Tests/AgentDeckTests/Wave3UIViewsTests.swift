@@ -1,4 +1,6 @@
-@testable import AgentDeckCore
+@testable import AgentDeckDomain
+@testable import AgentDeckRuntime
+@testable import AgentDeckUI
 import AppKit
 import Combine
 import Foundation
@@ -113,7 +115,10 @@ final class Wave3UIViewsTests: XCTestCase {
             DeckTab.availableTabs(t3Enabled: storeWithT3.preferencesSlice.isT3Enabled),
             [.dashboard, .commands, .lighting]
         )
-        XCTAssertEqual(storeWithT3.preferencesSlice.availableTabs, [.dashboard, .commands, .lighting])
+        XCTAssertEqual(
+            DeckTab.availableTabs(t3Enabled: storeWithT3.isT3Enabled),
+            [.dashboard, .commands, .lighting]
+        )
 
         // Manual disable overrides detected T3 availability cleanly via preferencesSlice.
         XCTAssertTrue(storeWithT3.edit(.t3IntegrationEnabled(false)))

@@ -1,4 +1,6 @@
-@testable import AgentDeckCore
+@testable import AgentDeckDomain
+@testable import AgentDeckRuntime
+@testable import AgentDeckUI
 import Foundation
 import SQLite3
 import XCTest
@@ -18,7 +20,7 @@ final class Ticket5SeamsTests: XCTestCase {
         try Data("\(envID)\n".utf8).write(to: userdataDir.appendingPathComponent("environment-id"))
 
         let dbPath = userdataDir.appendingPathComponent("statev2.sqlite").path
-        try Self.createT3StateV2Fixture(at: dbPath)
+        try TestSupport.createT3StateV2Fixture(at: dbPath)
 
         // 1. Verify orthogonal jumpable vs status-only DeckHost capabilities
         XCTAssertTrue(DeckHost.t3(.init(threadId: "thr-1", environmentId: envID)).supportsJump)
@@ -591,7 +593,7 @@ final class Ticket5SeamsTests: XCTestCase {
         try FileManager.default.createDirectory(at: userdataDir, withIntermediateDirectories: true)
         try Data("env-auto-77\n".utf8).write(to: userdataDir.appendingPathComponent("environment-id"))
         let t3DBPath = userdataDir.appendingPathComponent("statev2.sqlite").path
-        try Self.createT3StateV2Fixture(at: t3DBPath)
+        try TestSupport.createT3StateV2Fixture(at: t3DBPath)
 
         let presentAdapter = T3HostAdapter(
             homeDirectory: fakeHome.path,
@@ -693,7 +695,7 @@ final class Ticket5SeamsTests: XCTestCase {
 
         let envID = "env-act-01"
         try Data("\(envID)\n".utf8).write(to: userdataDir.appendingPathComponent("environment-id"))
-        try Self.createT3StateV2Fixture(at: userdataDir.appendingPathComponent("statev2.sqlite").path)
+        try TestSupport.createT3StateV2Fixture(at: userdataDir.appendingPathComponent("statev2.sqlite").path)
 
         // Real executable script verifying exact argv + stdin for `t3 thread send` and `t3 thread start`
         let fakeT3CLI = sandbox.appendingPathComponent("fake-t3")
@@ -759,7 +761,7 @@ final class Ticket5SeamsTests: XCTestCase {
         let alphaProject = try XCTUnwrap(store.preferences.projects.first)
 
         // 1. Capabilities when T3 is enabled
-        XCTAssertEqual(store.availableTabs, [.dashboard, .commands, .lighting])
+        XCTAssertEqual(DeckTab.availableTabs(t3Enabled: store.isT3Enabled), [.dashboard, .commands, .lighting])
         XCTAssertTrue(store.canCreateNewT3Session)
         XCTAssertTrue(store.canSendHostAction(to: t3Session))
         XCTAssertFalse(store.canSendHostAction(to: tmuxSession))
@@ -784,7 +786,7 @@ final class Ticket5SeamsTests: XCTestCase {
         }
 
         store.confirm(sendIntent)
-        await Ticket3SeamsTests.waitUntil(timeout: .seconds(3)) {
+        await TestSupport.waitUntil(timeout: .seconds(3)) {
             !store.isSending && backend.openedURLs.contains { $0.url.absoluteString == "t3code://threads/env-act-01/t3-top-claude" }
         }
         XCTAssertEqual(backend.openedURLs.last?.url.absoluteString, "t3code://threads/env-act-01/t3-top-claude")
@@ -794,7 +796,7 @@ final class Ticket5SeamsTests: XCTestCase {
         store.prepareNew(project: alphaProject, prompt: "Implement new spec")
         let startIntent = try XCTUnwrap(store.intent)
         store.confirm(startIntent)
-        await Ticket3SeamsTests.waitUntil(timeout: .seconds(3)) {
+        await TestSupport.waitUntil(timeout: .seconds(3)) {
             !store.isSending && backend.openedURLs.contains { $0.url.absoluteString == "t3code://threads/env-act-01/t3-created-thread-99" }
         }
         XCTAssertEqual(backend.openedURLs.last?.url.absoluteString, "t3code://threads/env-act-01/t3-created-thread-99")
@@ -814,7 +816,7 @@ final class Ticket5SeamsTests: XCTestCase {
         // 6. Disabling T3 integration hides `Commands` tab and blocks `prepareNew` + `t3 app`
         backend.clearRecorded()
         XCTAssertTrue(store.edit(.t3IntegrationEnabled(false)))
-        XCTAssertEqual(store.availableTabs, [.dashboard, .lighting])
+        XCTAssertEqual(DeckTab.availableTabs(t3Enabled: store.isT3Enabled), [.dashboard, .lighting])
         XCTAssertFalse(store.canCreateNewT3Session)
         XCTAssertFalse(store.canUseQuickCommandsOnSelection)
         store.prepareNew(project: alphaProject, prompt: "Blocked while T3 disabled")
@@ -840,7 +842,7 @@ final class Ticket5SeamsTests: XCTestCase {
 
         try "env-wal-1\n".write(to: userdataDir.appendingPathComponent("environment-id"), atomically: true, encoding: .utf8)
         let dbPath = userdataDir.appendingPathComponent("statev2.sqlite").path
-        try Self.createT3StateV2Fixture(at: dbPath)
+        try TestSupport.createT3StateV2Fixture(at: dbPath)
 
         var db: OpaquePointer?
         XCTAssertEqual(sqlite3_open(dbPath, &db), SQLITE_OK)
@@ -1289,77 +1291,6 @@ final class Ticket5SeamsTests: XCTestCase {
             rootReason: reason,
             instances: [inst]
         )
-    }
-
-    static func createT3StateV2Fixture(at path: String) throws {
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK, let db else {
-            XCTFail("Failed to create T3 SQLite fixture")
-            return
-        }
-        defer { sqlite3_close(db) }
-
-        let sql = """
-        CREATE TABLE projection_projects (
-            project_id TEXT PRIMARY KEY,
-            title TEXT NOT NULL,
-            workspace_root TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            deleted_at TEXT,
-            archived_at TEXT,
-            tracked_folders_json TEXT NOT NULL DEFAULT '[]'
-        );
-        CREATE TABLE orchestration_v2_projection_threads (
-            thread_id TEXT PRIMARY KEY,
-            project_id TEXT NOT NULL,
-            title TEXT NOT NULL,
-            default_provider TEXT NOT NULL,
-            provider_instance_id TEXT,
-            active_provider_thread_id TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            archived_at TEXT,
-            deleted_at TEXT,
-            payload_json TEXT NOT NULL
-        );
-        CREATE TABLE orchestration_v2_projection_provider_threads (
-            provider_thread_id TEXT PRIMARY KEY,
-            thread_id TEXT,
-            owner_node_id TEXT,
-            provider TEXT NOT NULL,
-            provider_session_id TEXT,
-            status TEXT NOT NULL,
-            first_run_ordinal INTEGER,
-            last_run_ordinal INTEGER,
-            updated_at TEXT NOT NULL,
-            payload_json TEXT NOT NULL,
-            driver TEXT,
-            provider_instance_id TEXT
-        );
-
-        INSERT INTO projection_projects VALUES
-            ('proj-alpha', 'Alpha', '/tmp/alpha', '2026-12-21T06:00:00Z', NULL, NULL, '[]');
-
-        INSERT INTO orchestration_v2_projection_threads VALUES
-            ('t3-top-claude', 'proj-alpha', 'Claude Top Thread', 'claude', NULL, 'pt-1', '2026-12-21T05:00:00Z', '2026-12-21T06:50:00Z', NULL, NULL, '{"worktreePath":null}'),
-            ('t3-root-agy', 'proj-alpha', 'AGY Root Thread', 'agy', NULL, 'pt-2', '2026-12-21T05:00:00Z', '2026-12-21T06:55:00Z', NULL, NULL, '{"worktreePath":"/tmp/alpha-wt"}'),
-            ('thread:subagent:child-1', 'proj-alpha', 'AGY Subagent', 'agy', NULL, 'pt-3', '2026-12-21T06:00:00Z', '2026-12-21T06:56:00Z', NULL, NULL, '{"lineage":{"relationshipToParent":"subagent","parentThreadId":"t3-root-agy","rootThreadId":"t3-root-agy"}}'),
-            ('t3-codex-persisted', 'proj-alpha', 'Codex Persisted', 'codex', NULL, 'pt-4', '2026-12-21T05:00:00Z', '2026-12-21T06:40:00Z', NULL, NULL, '{}'),
-            ('t3-codex-archived', 'proj-alpha', 'Codex Archived', 'codex', NULL, 'pt-5', '2026-12-21T05:00:00Z', '2026-12-21T06:30:00Z', '2026-12-21T06:35:00Z', NULL, '{}');
-
-        INSERT INTO orchestration_v2_projection_provider_threads VALUES
-            ('pt-old', 't3-codex-archived', NULL, 'claude', NULL, 'completed', 1, 1, '2026-12-21T05:10:00Z', '{"nativeThreadRef":{"driver":"claudeAgent","nativeId":"native-claude-top","strength":"strong"}}', 'claudeAgent', NULL),
-            ('pt-1', 't3-top-claude', NULL, 'claude', NULL, 'idle', 2, 2, '2026-12-21T06:50:00Z', '{"nativeThreadRef":{"driver":"claudeAgent","nativeId":"native-claude-top","strength":"strong"}}', 'claudeAgent', NULL),
-            ('pt-3', 'thread:subagent:child-1', NULL, 'antigravity', NULL, 'completed', 1, 1, '2026-12-21T06:56:00Z', '{"nativeThreadRef":{"driver":"antigravity","nativeId":"native-agy-child","strength":"strong"}}', 'antigravity', NULL),
-            ('pt-4', 't3-codex-persisted', NULL, 'codex', NULL, 'idle', 1, 1, '2026-12-21T06:40:00Z', '{"nativeThreadRef":{"driver":"codex","nativeId":"native-codex-ended-active","strength":"strong"}}', 'codex', NULL),
-            ('pt-5', 't3-codex-archived', NULL, 'codex', NULL, 'completed', 1, 1, '2026-12-21T06:30:00Z', '{"nativeThreadRef":{"driver":"codex","nativeId":"native-codex-ended-archived","strength":"strong"}}', 'codex', NULL);
-        """
-        var errMsg: UnsafeMutablePointer<CChar>?
-        if sqlite3_exec(db, sql, nil, nil, &errMsg) != SQLITE_OK {
-            let msg = errMsg.map { String(cString: $0) } ?? "unknown sqlite error"
-            sqlite3_free(errMsg)
-            XCTFail("SQLite fixture exec failed: \(msg)")
-        }
     }
 
     private static func createCodexState5Fixture(at path: String) throws {

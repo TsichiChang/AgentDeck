@@ -1,4 +1,6 @@
-@testable import AgentDeckCore
+@testable import AgentDeckDomain
+@testable import AgentDeckRuntime
+@testable import AgentDeckUI
 import Combine
 import Foundation
 import XCTest
@@ -31,7 +33,7 @@ final class Wave2CoreHostTests: XCTestCase {
         title: String = "Session",
         updatedAt: String = "2026-12-25T05:30:00.000Z"
     ) -> MonitorSessionAggregate {
-        Ticket4SeamsTests.aggregate(
+        TestSupport.aggregate(
             id: id,
             harness: harness,
             state: state,
@@ -73,19 +75,19 @@ final class Wave2CoreHostTests: XCTestCase {
         streamControl.yield(.snapshot(snap1))
 
         // Wait until snap1 is actively executing resolveHosts on the background utility queue.
-        await Ticket3SeamsTests.waitUntil(timeout: .seconds(2)) {
+        await TestSupport.waitUntil(timeout: .seconds(2)) {
             resolver.hasEntered(capturedAt: snap1.capturedAt)
         }
 
         // Now emit snap2 while snap1 is still blocked; snap2 resolves immediately and commits.
         streamControl.yield(.snapshot(snap2))
-        await Ticket3SeamsTests.waitUntil(timeout: .seconds(2)) {
+        await TestSupport.waitUntil(timeout: .seconds(2)) {
             store.sessions.map(\.id) == ["claude:s2"]
         }
 
         // Unblock snap1 — its resolution completes AFTER snap2 and must be dropped by the generation counter!
         resolver.releaseSnapshot(capturedAt: snap1.capturedAt)
-        await Ticket3SeamsTests.waitUntil(timeout: .seconds(2)) {
+        await TestSupport.waitUntil(timeout: .seconds(2)) {
             resolver.hasCompleted(capturedAt: snap1.capturedAt)
         }
         try await Task.sleep(for: .milliseconds(50))
@@ -200,7 +202,7 @@ final class Wave2CoreHostTests: XCTestCase {
         defer { store.stopMonitoring(synchronously: false) }
         streamControl.yield(.connected)
 
-        await Ticket3SeamsTests.waitUntil(timeout: .seconds(2)) {
+        await TestSupport.waitUntil(timeout: .seconds(2)) {
             store.surfaceSnapshot.harnessCatalog == syncedCatalog
         }
         XCTAssertEqual(store.dashboardSurface.items.first?.harnessLabel, "SyncedX")
@@ -449,7 +451,7 @@ final class Wave2CoreHostTests: XCTestCase {
 
         resetCounts()
         streamControl.yield(.disconnected(reason: "daemon offline"))
-        await Ticket3SeamsTests.waitUntil(timeout: .seconds(2)) {
+        await TestSupport.waitUntil(timeout: .seconds(2)) {
             store.monitorStatusSlice.connectionState == .error("daemon offline")
         }
         XCTAssertEqual(store.monitorStatusSlice.monitorError, "daemon offline")
@@ -498,7 +500,7 @@ final class Wave2CoreHostTests: XCTestCase {
         customResolver.setVisitedAt(visitDate, for: finished.sessionId)
         customProvider.setHasChanges(true)
 
-        await Ticket3SeamsTests.waitUntil(timeout: .seconds(3)) {
+        await TestSupport.waitUntil(timeout: .seconds(3)) {
             store.finishedCount == 0
         }
         XCTAssertTrue(store.attentionQueue.isEmpty)
@@ -563,7 +565,7 @@ final class Wave2CoreHostTests: XCTestCase {
         let intent = try XCTUnwrap(store.commandGateSlice.intent)
         store.confirm(intent)
 
-        await Ticket3SeamsTests.waitUntil(timeout: .seconds(2)) {
+        await TestSupport.waitUntil(timeout: .seconds(2)) {
             !store.commandGateSlice.isSending && mockPerformer.performedIntents.count == 1
         }
         XCTAssertEqual(mockPerformer.performedIntents.first?.prompt, "Explain architecture")

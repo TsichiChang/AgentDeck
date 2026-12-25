@@ -1,4 +1,6 @@
-import AgentDeckCore
+import AgentDeckDomain
+import AgentDeckRuntime
+import AgentDeckUI
 import Carbon.HIToolbox
 import Darwin
 import Foundation
@@ -294,7 +296,7 @@ final class CodeReviewFixesTests: XCTestCase {
         )
 
         store.startMonitoring()
-        await Self.waitUntil(timeout: .seconds(3)) {
+        await TestSupport.waitUntil(timeout: .seconds(3)) {
             !store.errors.isEmpty && !store.isMonitorConnected
         }
         XCTAssertFalse(store.isMonitorConnected)
@@ -306,7 +308,7 @@ final class CodeReviewFixesTests: XCTestCase {
         )
         store.input(.refresh)
 
-        await Self.waitUntil(timeout: .seconds(5)) {
+        await TestSupport.waitUntil(timeout: .seconds(5)) {
             store.isMonitorConnected && store.errors.isEmpty && FileManager.default.fileExists(atPath: socketPath)
         }
         XCTAssertTrue(store.isMonitorConnected, "store.input(.refresh) must restart a failed SupervisedAgentMonitorService")
@@ -338,7 +340,7 @@ final class CodeReviewFixesTests: XCTestCase {
         hookProc.waitUntilExit()
         XCTAssertEqual(hookProc.terminationStatus, 0)
 
-        await Self.waitUntil(timeout: .seconds(4)) {
+        await TestSupport.waitUntil(timeout: .seconds(4)) {
             store.sessions.contains { $0.id == "claude:hook-session-1" }
         }
         let hookedClaude = try XCTUnwrap(store.sessions.first { $0.id == "claude:hook-session-1" })
@@ -529,7 +531,7 @@ final class CodeReviewFixesTests: XCTestCase {
         try FileManager.default.moveItem(at: customT3, to: customT3Backup)
         try FileManager.default.moveItem(at: userdataDir, to: userdataBackup)
         store.refreshT3Availability()
-        await Self.waitUntil(timeout: .seconds(2)) {
+        await TestSupport.waitUntil(timeout: .seconds(2)) {
             store.discoveredProjects.isEmpty
         }
 
@@ -545,7 +547,7 @@ final class CodeReviewFixesTests: XCTestCase {
         try FileManager.default.moveItem(at: customT3Backup, to: customT3)
         try FileManager.default.moveItem(at: userdataBackup, to: userdataDir)
         store.refreshT3Availability()
-        await Self.waitUntil(timeout: .seconds(2)) {
+        await TestSupport.waitUntil(timeout: .seconds(2)) {
             !store.discoveredProjects.isEmpty
         }
         XCTAssertTrue(store.isT3Enabled)
@@ -731,7 +733,7 @@ final class CodeReviewFixesTests: XCTestCase {
 
         XCTAssertNil(store.surfaceSnapshot.keyColors[.space], "Opt+Space Attention Queue must not light Space key")
         XCTAssertNil(store.surfaceSnapshot.keyColors[.numpad2], "Explicit .disabled opt-out must suppress bare Numpad 2 LED")
-        let expectedWaitingColor = DeckColorHex.made90Color(store.surfaceSnapshot.colorHex(for: .waitingInput))
+        let expectedWaitingColor = DeckColorHex.deckColor(store.surfaceSnapshot.colorHex(for: .waitingInput))
         XCTAssertEqual(
             store.surfaceSnapshot.keyColors[.numpad1],
             expectedWaitingColor,
@@ -771,13 +773,13 @@ final class CodeReviewFixesTests: XCTestCase {
 
         let conn = try XCTUnwrap(transport.currentConnection())
         XCTAssertEqual(adapter.snapshot().activeZone, .full)
-        let ambientWhenLightboxDisabled = try Ticket4SeamsTests.extractLatestAmbientColors(from: conn.snapshotWrites())
+        let ambientWhenLightboxDisabled = try TestSupport.extractLatestAmbientColors(from: conn.snapshotWrites())
         XCTAssertTrue(
             ambientWhenLightboxDisabled.allSatisfy { $0 == .black },
             "201-LED top lightbox must stay .black when nativeAmbient == false and 97-key matrix mode is enabled"
         )
-        let keysWhenLightboxDisabled = try XCTUnwrap(Ticket4SeamsTests.extractLatestKeyMatrixColors(from: conn.snapshotWrites()))
-        XCTAssertEqual(keysWhenLightboxDisabled[Made90Key.numpad1.ledIndex], expectedWaitingColor)
+        let keysWhenLightboxDisabled = try XCTUnwrap(TestSupport.extractLatestKeyMatrixColors(from: conn.snapshotWrites()))
+        XCTAssertEqual(keysWhenLightboxDisabled[Made90Key.numpad1.ledIndex], expectedWaitingColor.made90Color)
 
         //    (b) Enable `nativeAmbient == true` with `.focus` preset (idle -> `.releaseNative`) and clear all active sessions
         //        so `keyColors` is empty: 97-key quiet background (#0B1320) MUST remain active (`.full(..., ambient: .black)`),
@@ -790,9 +792,9 @@ final class CodeReviewFixesTests: XCTestCase {
 
         XCTAssertTrue(adapter.snapshot().active, "97-key quiet background must stay active during .focus idle")
         XCTAssertEqual(adapter.snapshot().activeZone, .full)
-        let idleFocusKeys = try XCTUnwrap(Ticket4SeamsTests.extractLatestKeyMatrixColors(from: conn.snapshotWrites()))
+        let idleFocusKeys = try XCTUnwrap(TestSupport.extractLatestKeyMatrixColors(from: conn.snapshotWrites()))
         XCTAssertTrue(idleFocusKeys.allSatisfy { $0 == Made90Color(r: 0x0B, g: 0x13, b: 0x20) })
-        let idleFocusAmbient = try Ticket4SeamsTests.extractLatestAmbientColors(from: conn.snapshotWrites())
+        let idleFocusAmbient = try TestSupport.extractLatestAmbientColors(from: conn.snapshotWrites())
         XCTAssertTrue(idleFocusAmbient.allSatisfy { $0 == .black })
 
         adapter.stopSynchronously()
@@ -859,7 +861,7 @@ final class CodeReviewFixesTests: XCTestCase {
         )
         XCTAssertNotNil(store.intent)
         XCTAssertTrue(panelController.handleKeyEquivalent(keyCode: UInt16(kVK_Return), modifiers: [.command]))
-        await Self.waitUntil(timeout: .seconds(2)) {
+        await TestSupport.waitUntil(timeout: .seconds(2)) {
             t3Spy.performedPrompts == [cmd1.prompt]
         }
         XCTAssertEqual(secondIntent.prompt, cmd1.prompt)
@@ -1204,7 +1206,7 @@ final class CodeReviewFixesTests: XCTestCase {
 
         // Background probe completes and triggers re-projection on @MainActor
         let expectedHost = DeckHost.wezterm(paneId: "99", unixSocket: "/tmp/wez-async.sock")
-        await Self.waitUntil(timeout: .seconds(2)) {
+        await TestSupport.waitUntil(timeout: .seconds(2)) {
             store.sessions.first(where: { $0.id == "agy:async-1" })?.host == expectedHost
         }
         XCTAssertEqual(
@@ -1349,17 +1351,6 @@ final class CodeReviewFixesTests: XCTestCase {
             rootReason: "running",
             instances: [inst]
         )
-    }
-
-    @MainActor
-    static func waitUntil(
-        timeout: Duration = .seconds(3),
-        condition: @MainActor () -> Bool
-    ) async {
-        let deadline = ContinuousClock.now.advanced(by: timeout)
-        while !condition() && ContinuousClock.now < deadline {
-            try? await Task.sleep(for: .milliseconds(15))
-        }
     }
 }
 

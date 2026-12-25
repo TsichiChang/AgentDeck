@@ -69,11 +69,11 @@ BIN=./dist/AgentDeck.app/Contents/MacOS/AgentDeck
 - **`--made90-doctor` 中 `candidateCount: 0`**：检查是否使用有线 USB 数据线（非仅充电线）或 MelGeek 2.4G 接收器连接；蓝牙 BLE 模式下无 `0xFF60` 接口属固件正常行为。
 - **提示「检测到多台 MADE90」**：通常为有线 USB 与 2.4G 接收器同时插在同一台 Mac 上，拔除其中一个即可自动恢复唯一接管。
 - **校验逻辑与实现源码**：
-  - 硬件 `DisplaySurface` 适配器与 CLI 自检：[`Sources/AgentDeckCore/Made90LightingAdapter.swift`](../Sources/AgentDeckCore/Made90LightingAdapter.swift)
-  - 201-LED 空间波形与跨态平滑过渡引擎：[`Sources/AgentDeckCore/Made90AmbientAnimator.swift`](../Sources/AgentDeckCore/Made90AmbientAnimator.swift)
-  - 灯光规则、预设与 97 键底色配置：[`Sources/AgentDeckCore/LightingConfig.swift`](../Sources/AgentDeckCore/LightingConfig.swift)
-  - 灯光工作室与共享 97 键配置卡片：[`Sources/AgentDeckCore/LightingView.swift`](../Sources/AgentDeckCore/LightingView.swift)
-  - 全局热键录制判定与三态物理灯位模型：[`Sources/AgentDeckCore/HotkeyModels.swift`](../Sources/AgentDeckCore/HotkeyModels.swift)
+  - 硬件 `DisplaySurface` 适配器与 CLI 自检：[`Sources/AgentDeckRuntime/Made90LightingAdapter.swift`](../Sources/AgentDeckRuntime/Made90LightingAdapter.swift)
+  - 201-LED 空间波形与跨态平滑过渡引擎：[`Sources/AgentDeckRuntime/Made90AmbientAnimator.swift`](../Sources/AgentDeckRuntime/Made90AmbientAnimator.swift)
+  - 灯光规则、预设与 97 键底色配置：[`Sources/AgentDeckDomain/LightingConfig.swift`](../Sources/AgentDeckDomain/LightingConfig.swift)
+  - 灯光工作室与共享 97 键配置卡片：[`Sources/AgentDeckUI/LightingView.swift`](../Sources/AgentDeckUI/LightingView.swift)
+  - 全局热键录制判定与三态逻辑灯位模型：[`Sources/AgentDeckDomain/HotkeyModels.swift`](../Sources/AgentDeckDomain/HotkeyModels.swift) 与 [`Sources/AgentDeckDomain/DeckKeyCode.swift`](../Sources/AgentDeckDomain/DeckKeyCode.swift)
   - `0xFF60` 底层协议逆向记录：[`docs/made90-raw-lighting.md`](made90-raw-lighting.md)
 
 ---

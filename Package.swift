@@ -8,8 +8,16 @@ let package = Package(
     ],
     products: [
         .library(
-            name: "AgentDeckCore",
-            targets: ["AgentDeckCore"]
+            name: "AgentDeckDomain",
+            targets: ["AgentDeckDomain"]
+        ),
+        .library(
+            name: "AgentDeckRuntime",
+            targets: ["AgentDeckRuntime"]
+        ),
+        .library(
+            name: "AgentDeckUI",
+            targets: ["AgentDeckUI"]
         ),
         .executable(
             name: "AgentDeck",
@@ -21,9 +29,27 @@ let package = Package(
     ],
     targets: [
         .target(
-            name: "AgentDeckCore",
+            name: "AgentDeckDomain",
+            dependencies: [],
+            swiftSettings: [
+                .swiftLanguageMode(.v6)
+            ]
+        ),
+        .target(
+            name: "AgentDeckRuntime",
             dependencies: [
+                "AgentDeckDomain",
                 .product(name: "Made90Lighting", package: "swift-melgeek-made90")
+            ],
+            swiftSettings: [
+                .swiftLanguageMode(.v6)
+            ]
+        ),
+        .target(
+            name: "AgentDeckUI",
+            dependencies: [
+                "AgentDeckDomain",
+                "AgentDeckRuntime"
             ],
             swiftSettings: [
                 .swiftLanguageMode(.v6)
@@ -31,7 +57,11 @@ let package = Package(
         ),
         .executableTarget(
             name: "AgentDeck",
-            dependencies: ["AgentDeckCore"],
+            dependencies: [
+                "AgentDeckDomain",
+                "AgentDeckRuntime",
+                "AgentDeckUI"
+            ],
             swiftSettings: [
                 .swiftLanguageMode(.v6)
             ]
@@ -39,7 +69,9 @@ let package = Package(
         .testTarget(
             name: "AgentDeckTests",
             dependencies: [
-                "AgentDeckCore",
+                "AgentDeckDomain",
+                "AgentDeckRuntime",
+                "AgentDeckUI",
                 .product(name: "Made90Lighting", package: "swift-melgeek-made90")
             ],
             swiftSettings: [

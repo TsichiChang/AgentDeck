@@ -1,4 +1,6 @@
-import AgentDeckCore
+import AgentDeckDomain
+import AgentDeckRuntime
+import AgentDeckUI
 import Foundation
 import Made90Lighting
 import XCTest
@@ -311,99 +313,5 @@ final class Ticket2SeamsTests: XCTestCase {
             ambientActive: false
         )
         XCTAssertFalse(StatusBarIconSurface.tooltip(for: inactiveSig).contains("MADE90"))
-    }
-}
-
-// MARK: - External System Boundary Test Doubles (Made90HIDTransport)
-
-final class SeamTestClock: @unchecked Sendable {
-    private let lock = NSLock()
-    private var current: ContinuousClock.Instant = .now
-
-    func now() -> ContinuousClock.Instant {
-        lock.withLock { current }
-    }
-
-    func advance(by duration: Duration) {
-        lock.withLock { current = current.advanced(by: duration) }
-    }
-}
-
-final class SeamFakeMade90Connection: Made90HIDConnection, @unchecked Sendable {
-    private let lock = NSLock()
-    private let target: Made90TransportTarget
-    private let onInputReport: @Sendable (Data) -> Void
-    private var writtenReports: [Data] = []
-    private var closed = false
-
-    init(target: Made90TransportTarget, onInputReport: @escaping @Sendable (Data) -> Void) {
-        self.target = target
-        self.onInputReport = onInputReport
-    }
-
-    func snapshotWrites() -> [Data] {
-        lock.withLock { writtenReports }
-    }
-
-    func closedState() -> Bool {
-        lock.withLock { closed }
-    }
-
-    func writeOutputReport(_ report: Data) throws {
-        var ackCommand: UInt8?
-        lock.withLock {
-            writtenReports.append(report)
-            guard report.count == 64, report[0] == Made90Protocol.magicPrefix else { return }
-            let cmd = report[1]
-            if cmd == Made90Protocol.cmdTakeover || cmd == Made90Protocol.cmdSetZones {
-                ackCommand = cmd & 0x7F
-            } else if cmd == Made90Protocol.cmdRGBChunk && report[8] == 0x01 {
-                ackCommand = cmd & 0x7F
-            }
-        }
-        if let ackCommand,
-           let ack = try? Made90Protocol.controlPacket(
-               command: ackCommand,
-               payload: [0x00, 0x00, 0x00, 0x00],
-               target: target
-           ) {
-            onInputReport(ack)
-        }
-    }
-
-    func close() {
-        lock.withLock { closed = true }
-    }
-}
-
-final class SeamFakeMade90Transport: Made90HIDTransport, @unchecked Sendable {
-    private let lock = NSLock()
-    private var devices: [Made90DeviceDescriptor]
-    private var lastConnection: SeamFakeMade90Connection?
-
-    init(devices: [Made90DeviceDescriptor]) {
-        self.devices = devices
-    }
-
-    func start() {}
-    func stop() {}
-
-    func discoverDevices() -> [Made90DeviceDescriptor] {
-        lock.withLock { devices }
-    }
-
-    func currentConnection() -> SeamFakeMade90Connection? {
-        lock.withLock { lastConnection }
-    }
-
-    func open(
-        _ descriptor: Made90DeviceDescriptor,
-        onInputReport: @escaping @Sendable (Data) -> Void
-    ) throws -> any Made90HIDConnection {
-        lock.withLock {
-            let conn = SeamFakeMade90Connection(target: descriptor.identity.target, onInputReport: onInputReport)
-            lastConnection = conn
-            return conn
-        }
     }
 }

@@ -22,7 +22,7 @@
 
 原来的 Swift 枚举只认识四种工具。即使监控层已输出合法的 `dsh` 会话，解码时仍会丢弃它。枚举还同时决定安装检查范围，加入一个只读插件会导致整批检查报错。
 
-现在 [`DeckHarness`](../Sources/AgentDeckCore/DeckHarness.swift) 按[协议](../Vendor/agent-monitor/schemas/v1/common.schema.json#L67-L72)校验标识。[筛选项](../Sources/AgentDeckCore/DisplaySurface.swift)来自实际会话。未登记的工具用标识显示，默认仅展示状态。
+现在 [`DeckHarness`](../Sources/AgentDeckDomain/DeckHarness.swift) 按[协议](../Vendor/agent-monitor/schemas/v1/common.schema.json#L67-L72)校验标识。[筛选项](../Sources/AgentDeckDomain/DisplaySurface.swift)来自实际会话。未登记的工具用标识显示，默认仅展示状态。
 
 [`src/harnesses.json`](../Vendor/agent-monitor/src/harnesses.json) 补充工具名称和可选能力。接入另一个只读插件时，只需让它上报符合协议的事件。需要友好名称、启动命令或额外宿主能力时再补清单，按 [README](../README.md#同步内置-agent-monitor) 同步内置副本。
 
@@ -36,9 +36,9 @@
 
 ## 保持 DSH 只读，隔离 T3 路由
 
-按 [ADR 0002](adr/0002-delegate-observation-to-agent-monitor-and-route-by-host.md)，会话状态由监控层提供。[`HostResolver`](../Sources/AgentDeckCore/HostResolver.swift) 只为声明了 `processHost` 的工具查找宿主。DSH 两端都标记为只读，跳过 T3 线程匹配、进程祖先和工作目录推断。即使原生 ID 或目录相同，也不会跳到另一个 T3 线程或启动服务的终端。
+按 [ADR 0002](adr/0002-delegate-observation-to-agent-monitor-and-route-by-host.md)，会话状态由监控层提供。[`HostResolver`](../Sources/AgentDeckRuntime/HostResolver.swift) 只为声明了 `processHost` 的工具查找宿主。DSH 两端都标记为只读，跳过 T3 线程匹配、进程祖先和工作目录推断。即使原生 ID 或目录相同，也不会跳到另一个 T3 线程或启动服务的终端。
 
-[`DeckStore`](../Sources/AgentDeckCore/DeckStore.swift) 通过宿主解析接口接收访问时间，T3 仍提供原有的线程跳转、已读同步、项目发现和发指令功能。DSH 不使用这些接口。[DSH 客户端内的 `openSession`](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/client/ui-workspace/README.md#L94) 和[桌面端唤起窗口的 `dsh://open`](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/apps/desktop/README.md) 都不足以保证从 Deck 直达指定会话，因此未提供该按钮。
+[`DeckStore`](../Sources/AgentDeckRuntime/DeckStore.swift) 通过宿主解析接口接收访问时间，T3 仍提供原有的线程跳转、已读同步、项目发现和发指令功能。DSH 不使用这些接口。[DSH 客户端内的 `openSession`](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/client/ui-workspace/README.md#L94) 和[桌面端唤起窗口的 `dsh://open`](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/apps/desktop/README.md) 都不足以保证从 Deck 直达指定会话，因此未提供该按钮。
 
 ## 核对插件行为
 

@@ -1,4 +1,6 @@
-import AgentDeckCore
+import AgentDeckDomain
+import AgentDeckRuntime
+import AgentDeckUI
 import Carbon.HIToolbox
 import Foundation
 import Made90Lighting
@@ -236,7 +238,7 @@ final class Ticket6SeamsTests: XCTestCase {
         ] {
             let countBefore = router.jumpedSessionIDs.count
             XCTAssertTrue(backend.simulatePress(f13))
-            await Self.waitUntil { router.jumpedSessionIDs.count == countBefore + 1 }
+            await TestSupport.waitUntil { router.jumpedSessionIDs.count == countBefore + 1 }
             XCTAssertEqual(router.jumpedSessionIDs.last, expectedID)
         }
 
@@ -329,25 +331,25 @@ final class Ticket6SeamsTests: XCTestCase {
 
         // 2. Pressing Workspace Anchor (F15) with 3 active sessions jumps silently to highest-urgency session (waiting_input)
         XCTAssertTrue(backend.simulatePress(f15))
-        await Self.waitUntil { router.jumpedSessionIDs.count == 1 }
+        await TestSupport.waitUntil { router.jumpedSessionIDs.count == 1 }
         XCTAssertEqual(router.jumpedSessionIDs.last, "codex:alpha-wait")
 
         // 3. Pressing Empty Workspace Anchors (F16 -> t3 app, F17 -> codex app) opens new session UI directly WITHOUT confirmation!
         XCTAssertTrue(backend.simulatePress(f16))
-        await Self.waitUntil { router.openedWorkspaces.count == 1 }
+        await TestSupport.waitUntil { router.openedWorkspaces.count == 1 }
         XCTAssertNil(store.intent, "Empty workspace Anchor must bypass CommandGate confirmation")
         XCTAssertEqual(router.openedWorkspaces[0].path, T3Paths.normalizePath(repoEmptyT3.path))
         XCTAssertEqual(router.openedWorkspaces[0].host, .t3)
 
         XCTAssertTrue(backend.simulatePress(f17))
-        await Self.waitUntil { router.openedWorkspaces.count == 2 }
+        await TestSupport.waitUntil { router.openedWorkspaces.count == 2 }
         XCTAssertNil(store.intent)
         XCTAssertEqual(router.openedWorkspaces[1].path, T3Paths.normalizePath(repoEmptyCodex.path))
         XCTAssertEqual(router.openedWorkspaces[1].host, .codexDesktop)
 
         // 4. Pressing Pinned Session Anchor (F18) jumps directly to that pinned session
         XCTAssertTrue(backend.simulatePress(f18))
-        await Self.waitUntil { router.jumpedSessionIDs.count == 2 }
+        await TestSupport.waitUntil { router.jumpedSessionIDs.count == 2 }
         XCTAssertEqual(router.jumpedSessionIDs.last, "pi:777:pinned")
         XCTAssertEqual(dashboardToggleCount, 0)
     }
@@ -422,7 +424,7 @@ final class Ticket6SeamsTests: XCTestCase {
 
         // Pressing F19 silently activates T3 and forwards ⌘8 (Carbon keyCode 0x1C)
         XCTAssertTrue(backend.simulatePress(f19))
-        await Self.waitUntil { t3System.postedKeyCodes == [CGKeyCode(kVK_ANSI_8)] }
+        await TestSupport.waitUntil { t3System.postedKeyCodes == [CGKeyCode(kVK_ANSI_8)] }
         XCTAssertEqual(t3System.postedKeyCodes, [CGKeyCode(kVK_ANSI_8)])
         XCTAssertEqual(t3System.activateCount, 1)
 
@@ -645,19 +647,19 @@ final class Ticket6SeamsTests: XCTestCase {
             label: "RepoA",
             target: .workspace(path: repoA.path, preferredHost: .t3),
             shortcut: f14,
-            made90IndicatorKey: .numpad1
+            indicatorKey: .numpad1
         ))))
         XCTAssertTrue(store.edit(.upsertAnchor(DeckAnchor(
             label: "RepoB",
             target: .workspace(path: repoB.path, preferredHost: .codexDesktop),
             shortcut: numpad2Shortcut,
-            made90IndicatorKey: nil
+            indicatorKey: nil
         ))))
         XCTAssertTrue(store.edit(.upsertAnchor(DeckAnchor(
             label: "RepoEmpty",
             target: .workspace(path: repoIdle.path, preferredHost: .t3),
             shortcut: f15,
-            made90IndicatorKey: .numpad3
+            indicatorKey: .numpad3
         ))))
 
         XCTAssertTrue(store.edit(.keyMatrixBackgroundColor("0A0E14")))
@@ -680,20 +682,23 @@ final class Ticket6SeamsTests: XCTestCase {
         ))
 
         let snap = store.surfaceSnapshot
-        let waitingColor = DeckColorHex.made90Color(snap.colorHex(for: .waitingInput))
-        let errorColor = DeckColorHex.made90Color(snap.colorHex(for: .error))
-        let workingColor = DeckColorHex.made90Color(snap.colorHex(for: .working))
+        let waitingDomainColor = DeckColorHex.deckColor(snap.colorHex(for: .waitingInput))
+        let errorDomainColor = DeckColorHex.deckColor(snap.colorHex(for: .error))
+        let workingDomainColor = DeckColorHex.deckColor(snap.colorHex(for: .working))
+        let waitingColor = waitingDomainColor.made90Color
+        let errorColor = errorDomainColor.made90Color
+        let workingColor = workingDomainColor.made90Color
         let quietBg = Made90Color(r: 0x0A, g: 0x0E, b: 0x14)
 
-        XCTAssertEqual(snap.keyColors[.numpad0], waitingColor, "Attention Queue key reflects top pending waiting_input color")
-        XCTAssertEqual(snap.keyColors[.numpad1], errorColor, "RepoA Anchor key reflects highest-urgency unseen error color")
-        XCTAssertEqual(snap.keyColors[.numpad2], workingColor, "RepoB Anchor auto-inferred numpad2 key reflects working color")
+        XCTAssertEqual(snap.keyColors[.numpad0], waitingDomainColor, "Attention Queue key reflects top pending waiting_input color")
+        XCTAssertEqual(snap.keyColors[.numpad1], errorDomainColor, "RepoA Anchor key reflects highest-urgency unseen error color")
+        XCTAssertEqual(snap.keyColors[.numpad2], workingDomainColor, "RepoB Anchor auto-inferred numpad2 key reflects working color")
         XCTAssertNil(snap.keyColors[.numpad3], "Empty workspace Anchor omits indicator override so quiet background applies")
 
         await adapter.syncAndSendNow()
         let conn = try XCTUnwrap(transport.currentConnection())
         XCTAssertEqual(adapter.snapshot().activeZone, .full)
-        let matrixColors = try XCTUnwrap(Ticket4SeamsTests.extractLatestKeyMatrixColors(from: conn.snapshotWrites()))
+        let matrixColors = try XCTUnwrap(TestSupport.extractLatestKeyMatrixColors(from: conn.snapshotWrites()))
         XCTAssertEqual(matrixColors[Made90Key.numpad0.ledIndex], waitingColor)
         XCTAssertEqual(matrixColors[Made90Key.numpad1.ledIndex], errorColor)
         XCTAssertEqual(matrixColors[Made90Key.numpad2.ledIndex], workingColor)
@@ -702,7 +707,7 @@ final class Ticket6SeamsTests: XCTestCase {
         // When RepoA's error is acknowledged, RepoA's highest urgency drops to `.working` -> `.numpad1` updates in real time!
         store.acknowledgeSession("codex:repoA-err")
         await adapter.syncAndSendNow()
-        let updatedMatrix = try XCTUnwrap(Ticket4SeamsTests.extractLatestKeyMatrixColors(from: conn.snapshotWrites()))
+        let updatedMatrix = try XCTUnwrap(TestSupport.extractLatestKeyMatrixColors(from: conn.snapshotWrites()))
         XCTAssertEqual(updatedMatrix[Made90Key.numpad1.ledIndex], workingColor)
 
         adapter.stopSynchronously()
@@ -1000,17 +1005,6 @@ final class Ticket6SeamsTests: XCTestCase {
             updatedAt: updatedAt,
             instances: [inst]
         )
-    }
-
-    @MainActor
-    static func waitUntil(
-        timeout: Duration = .seconds(2),
-        condition: @MainActor () -> Bool
-    ) async {
-        let deadline = ContinuousClock.now.advanced(by: timeout)
-        while !condition() && ContinuousClock.now < deadline {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
     }
 }
 

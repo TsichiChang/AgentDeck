@@ -1,4 +1,6 @@
-import AgentDeckCore
+import AgentDeckDomain
+import AgentDeckRuntime
+import AgentDeckUI
 import Foundation
 import XCTest
 
@@ -11,14 +13,14 @@ final class ProjectionPerformanceTests: XCTestCase {
         var preferences = DeckPreferences(projects: projects)
         preferences.anchors = (0..<12).map {
             DeckAnchor(label: String($0), target: .workspace(path: projects[$0].path, preferredHost: .t3),
-                       made90IndicatorKey: .numpad1)
+                       indicatorKey: .numpad1)
         }
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: file) }
         try JSONEncoder().encode(preferences).write(to: file)
         let store = DeckStore(persistence: PreferenceStore(url: file), defaultProject: nil)
         var snapshot = MonitorSnapshot(capturedAt: "2026-12-23T06:00:00Z", sessions: (0..<160).map { index in
-            Ticket4SeamsTests.aggregate(
+            TestSupport.aggregate(
                 id: "claude:\(index)", harness: .claude,
                 state: index.isMultiple(of: 3) ? .waitingInput : .working,
                 cwd: projects[index % projects.count].path + "/subdir", title: "Thread \(index)"

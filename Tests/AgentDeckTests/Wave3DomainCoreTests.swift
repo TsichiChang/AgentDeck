@@ -1,4 +1,6 @@
-@testable import AgentDeckCore
+@testable import AgentDeckDomain
+@testable import AgentDeckRuntime
+@testable import AgentDeckUI
 import Foundation
 import Made90Lighting
 import XCTest
@@ -239,17 +241,17 @@ final class Wave3DomainCoreTests: XCTestCase {
         let alphaAnchor = DeckAnchor(
             label: "Alpha",
             target: .workspace(path: repoA, preferredHost: .t3),
-            made90IndicatorKey: .numpad1
+            indicatorKey: .numpad1
         )
         let emptyAnchor = DeckAnchor(
             label: "Empty",
             target: .workspace(path: repoEmpty, preferredHost: .codexDesktop),
-            made90IndicatorKey: .numpad2
+            indicatorKey: .numpad2
         )
         let offlineSessionAnchor = DeckAnchor(
             label: "Pinned",
             target: .session(sessionId: "claude:gone", titleHint: "Missing Thread"),
-            made90IndicatorKey: .numpad3
+            indicatorKey: .numpad3
         )
 
         let sessions = [stale, ackFinished, working, waitingObserver, waitingJumpable]
@@ -492,7 +494,7 @@ final class Wave3DomainCoreTests: XCTestCase {
 
         // Second (current) callback completes with granted=true -> invokes forced refresh and permits delivery.
         pendingAuth.invokeFirst((true, nil))
-        await Ticket3SeamsTests.waitUntil(timeout: .seconds(2)) {
+        await TestSupport.waitUntil(timeout: .seconds(2)) {
             forcedRefreshCalls == 1 && service.isAllowed
         }
         XCTAssertEqual(forcedRefreshCalls, 1)
