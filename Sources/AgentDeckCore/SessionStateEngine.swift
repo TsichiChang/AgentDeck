@@ -71,6 +71,19 @@ public final class InMemorySessionReadStateStore: SessionReadStateStoring, @unch
     }
 }
 
+private enum SessionBoardRevision {
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var counter: UInt64 = 0
+
+    static func next() -> UInt64 {
+        lock.withLock {
+            counter &+= 1
+            if counter == 0 { counter = 1 }
+            return counter
+        }
+    }
+}
+
 /// Immutable, Equatable, Sendable snapshot of the authoritative Session board computed
 /// by `SessionStateEngine` and consumed read-only by `DeckStore` and `DashboardSurfaceModel`.
 public struct SessionBoardState: Equatable, Sendable {
@@ -93,6 +106,8 @@ public struct SessionBoardState: Equatable, Sendable {
     public let finishedCount: Int
     public let errorCount: Int
     public let favorites: Set<String>
+    let revision: UInt64
+    let sessionsRevision: UInt64
 
     public static let empty = SessionBoardState(
         sessions: [],
@@ -113,16 +128,52 @@ public struct SessionBoardState: Equatable, Sendable {
         runningCount: 0,
         finishedCount: 0,
         errorCount: 0,
-        favorites: []
+        favorites: [],
+        revision: 0,
+        sessionsRevision: 0
     )
 
+    func stamped(revision: UInt64, sessionsRevision: UInt64) -> Self {
+        SessionBoardState(
+            sessions: sessions,
+            attentionQueue: attentionQueue,
+            visibleSessions: visibleSessions,
+            visibleAttentionQueue: visibleAttentionQueue,
+            selectedSessionID: selectedSessionID,
+            selection: selection,
+            projectFilter: projectFilter,
+            hostFilter: hostFilter,
+            harnessFilter: harnessFilter,
+            activeHarnesses: activeHarnesses,
+            activeHostKinds: activeHostKinds,
+            workspaceCounts: workspaceCounts,
+            hostCounts: hostCounts,
+            harnessCounts: harnessCounts,
+            pendingCount: pendingCount,
+            runningCount: runningCount,
+            finishedCount: finishedCount,
+            errorCount: errorCount,
+            favorites: favorites,
+            revision: revision,
+            sessionsRevision: sessionsRevision
+        )
+    }
+
     public static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.sessions == rhs.sessions
-            && lhs.projectFilter == rhs.projectFilter
-            && lhs.hostFilter == rhs.hostFilter
-            && lhs.harnessFilter == rhs.harnessFilter
-            && lhs.selectedSessionID == rhs.selectedSessionID
-            && lhs.favorites == rhs.favorites
+        if lhs.revision != 0 && lhs.revision == rhs.revision {
+            return true
+        }
+        guard lhs.projectFilter == rhs.projectFilter,
+              lhs.hostFilter == rhs.hostFilter,
+              lhs.harnessFilter == rhs.harnessFilter,
+              lhs.selectedSessionID == rhs.selectedSessionID,
+              lhs.favorites == rhs.favorites else {
+            return false
+        }
+        if lhs.sessionsRevision != 0 && lhs.sessionsRevision == rhs.sessionsRevision {
+            return true
+        }
+        return lhs.sessions == rhs.sessions
     }
 }
 
@@ -172,13 +223,17 @@ public struct SessionStateEngine: Sendable {
         self.watermarks = readStateStore.load()
         self.harnessCatalog = harnessCatalog
         if !favorites.isEmpty {
-            self.state = Self.buildBoardState(
+            let initial = Self.buildBoardState(
                 sessions: [],
                 projectFilter: nil,
                 hostFilter: nil,
                 harnessFilter: nil,
                 selectedSessionID: nil,
                 favorites: favorites
+            )
+            self.state = initial.stamped(
+                revision: SessionBoardRevision.next(),
+                sessionsRevision: SessionBoardRevision.next()
             )
         }
     }
@@ -317,10 +372,7 @@ public struct SessionStateEngine: Sendable {
             selectedSessionID: state.selectedSessionID,
             favorites: activeFavorites
         )
-        let changed = (nextState != state)
-        if changed {
-            state = nextState
-        }
+        let changed = commitBoardState(nextState)
         return SessionStateUpdate(state: state, boardChanged: changed)
     }
 
@@ -345,7 +397,10 @@ public struct SessionStateEngine: Sendable {
             selectedSessionID: state.selectedSessionID,
             favorites: state.favorites
         )
-        state = nextState
+        state = nextState.stamped(
+            revision: SessionBoardRevision.next(),
+            sessionsRevision: SessionBoardRevision.next()
+        )
         return SessionStateUpdate(
             state: state,
             boardChanged: true,
@@ -386,9 +441,11 @@ public struct SessionStateEngine: Sendable {
         }
 
         var saveError: (any Error)?
+        var didAcknowledge = false
         if acknowledge && (nextSessions[index].hasUnseenError || nextSessions[index].hasUnseenFinished) {
             nextSessions[index].hasUnseenError = false
             nextSessions[index].hasUnseenFinished = false
+            didAcknowledge = true
             saveError = persistWatermarks([sessionID: nextSessions[index].watermark], activeSessions: nextSessions)
         }
 
@@ -398,12 +455,10 @@ public struct SessionStateEngine: Sendable {
             hostFilter: nextHostFilter,
             harnessFilter: nextHarnessFilter,
             selectedSessionID: sessionID,
-            favorites: state.favorites
+            favorites: state.favorites,
+            sessionsRevision: didAcknowledge ? 0 : state.sessionsRevision
         )
-        let changed = (nextState != state)
-        if changed {
-            state = nextState
-        }
+        let changed = commitBoardState(nextState, sessionsUnchanged: !didAcknowledge)
         return SessionStateUpdate(
             state: state,
             boardChanged: changed,
@@ -462,11 +517,28 @@ public struct SessionStateEngine: Sendable {
             selectedSessionID: state.selectedSessionID,
             favorites: activeFavorites
         )
-        let changed = (nextState != state)
-        if changed {
-            state = nextState
-        }
+        let changed = commitBoardState(nextState)
         return SessionStateUpdate(state: state, boardChanged: changed)
+    }
+
+    private mutating func commitBoardState(
+        _ candidate: SessionBoardState,
+        sessionsUnchanged: Bool = false
+    ) -> Bool {
+        guard candidate != state else { return false }
+        let nextSessionsRev: UInt64
+        if sessionsUnchanged {
+            nextSessionsRev = state.sessionsRevision != 0 ? state.sessionsRevision : SessionBoardRevision.next()
+        } else if state.sessionsRevision != 0 && candidate.sessions == state.sessions {
+            nextSessionsRev = state.sessionsRevision
+        } else {
+            nextSessionsRev = SessionBoardRevision.next()
+        }
+        state = candidate.stamped(
+            revision: SessionBoardRevision.next(),
+            sessionsRevision: nextSessionsRev
+        )
+        return true
     }
 
     // MARK: - Single-Pass Pipeline Internals
@@ -571,10 +643,7 @@ public struct SessionStateEngine: Sendable {
             selectedSessionID: selectedSessionID,
             favorites: favorites
         )
-        let changed = (nextState != state)
-        if changed {
-            state = nextState
-        }
+        let changed = commitBoardState(nextState)
         return SessionStateUpdate(
             state: state,
             boardChanged: changed,
@@ -627,12 +696,11 @@ public struct SessionStateEngine: Sendable {
             runningCount: state.runningCount,
             finishedCount: state.finishedCount,
             errorCount: state.errorCount,
-            favorites: state.favorites
+            favorites: state.favorites,
+            revision: 0,
+            sessionsRevision: state.sessionsRevision
         )
-        let changed = (nextState != state)
-        if changed {
-            state = nextState
-        }
+        let changed = commitBoardState(nextState, sessionsUnchanged: true)
         return SessionStateUpdate(state: state, boardChanged: changed)
     }
 
@@ -850,7 +918,8 @@ public struct SessionStateEngine: Sendable {
         hostFilter: DeckHostKind?,
         harnessFilter: DeckHarness?,
         selectedSessionID: String?,
-        favorites: Set<String>
+        favorites: Set<String>,
+        sessionsRevision: UInt64 = 0
     ) -> SessionBoardState {
         let unfiltered = (projectFilter == nil && hostFilter == nil && harnessFilter == nil)
         var pending = 0
@@ -934,7 +1003,9 @@ public struct SessionStateEngine: Sendable {
             runningCount: working,
             finishedCount: finished,
             errorCount: errors,
-            favorites: favorites
+            favorites: favorites,
+            revision: 0,
+            sessionsRevision: sessionsRevision
         )
     }
 

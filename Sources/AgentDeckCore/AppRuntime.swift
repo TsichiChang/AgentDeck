@@ -1,5 +1,4 @@
 import AppKit
-import Carbon.HIToolbox
 import Made90Lighting
 import SwiftUI
 @preconcurrency import UserNotifications
@@ -119,7 +118,6 @@ import SwiftUI
         permissions.onSnapshotChanged = { [weak self] snapshot in
             guard let self else { return }
             self.notificationAllowed = snapshot.notifications.isGranted
-            self.menuBar.updateStatusItem()
         }
 
         store.isWindowVisible = { [weak self] in
@@ -128,13 +126,8 @@ import SwiftUI
         ambient.bind(to: store, isWindowVisible: { [weak self] in
             self?.isAnyUIVisible() ?? false
         })
-        store.didUpdate = { [weak self] in
-            guard let self else { return }
-            self.menuBar.updateStatusItem()
-        }
         store.preferencesChanged = { [weak self] in
             self?.updatePreferences()
-            self?.menuBar.updateStatusItem()
         }
         store.didTransition = { [weak self] session in self?.notify(session) }
         store.ambientPreviewRequested = { [weak self] request in

@@ -1,7 +1,6 @@
 import AppKit
 import CryptoKit
 import Foundation
-import Security
 
 // MARK: - Semantic Version
 
@@ -501,12 +500,7 @@ public enum GitHubReleaseParser {
     }
 
     private static func parseISO8601(_ raw: String) -> Date? {
-        let withFractional = ISO8601DateFormatter()
-        withFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = withFractional.date(from: raw) { return date }
-        let standard = ISO8601DateFormatter()
-        standard.formatOptions = [.withInternetDateTime]
-        return standard.date(from: raw)
+        DeckSession.parseISO8601(raw)
     }
 }
 
@@ -553,16 +547,26 @@ public protocol AppUpdateInstaller: Sendable {
 
 public final class URLSessionAppUpdateTransport: AppUpdateTransport, @unchecked Sendable {
     private let userAgent: String
+    private let configurationFactory: @Sendable () -> URLSessionConfiguration
 
     public init(userAgent: String) {
         self.userAgent = userAgent
+        self.configurationFactory = { .ephemeral }
+    }
+
+    init(
+        userAgent: String,
+        configurationFactory: @escaping @Sendable () -> URLSessionConfiguration
+    ) {
+        self.userAgent = userAgent
+        self.configurationFactory = configurationFactory
     }
 
     public func fetch(url: URL, accept: String?, ifNoneMatch: String?) async throws -> AppUpdateHTTPResponse {
         guard GitHubReleaseParser.isTrustedDownloadHost(url) else {
             throw AppUpdateError.untrustedDownloadURL(url.absoluteString)
         }
-        let config = URLSessionConfiguration.ephemeral
+        let config = configurationFactory()
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 30
         let delegate = TrustedHostRedirectDelegate()
@@ -600,7 +604,9 @@ public final class URLSessionAppUpdateTransport: AppUpdateTransport, @unchecked 
         guard GitHubReleaseParser.isTrustedDownloadHost(url) else {
             throw AppUpdateError.untrustedDownloadURL(url.absoluteString)
         }
-        let config = URLSessionConfiguration.ephemeral
+        try Task.checkCancellation()
+
+        let config = configurationFactory()
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 300
 
@@ -608,17 +614,59 @@ public final class URLSessionAppUpdateTransport: AppUpdateTransport, @unchecked 
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
 
-        return try await withCheckedThrowingContinuation { continuation in
-            let delegate = StreamingDownloadDelegate(
-                destinationURL: destinationURL,
-                onProgress: onProgress,
-                continuation: continuation
-            )
-            let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-            delegate.attach(session: session)
-            let task = session.downloadTask(with: request)
-            task.resume()
+        let cancelHandle = DownloadCancellationHandle()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let delegate = StreamingDownloadDelegate(
+                    destinationURL: destinationURL,
+                    onProgress: onProgress,
+                    continuation: continuation,
+                    onFinished: { cancelHandle.clear() }
+                )
+                let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+                let task = session.downloadTask(with: request)
+                delegate.attach(session: session, task: task)
+                if cancelHandle.attach(delegate: delegate) {
+                    task.resume()
+                } else {
+                    delegate.cancel()
+                }
+            }
+        } onCancel: {
+            cancelHandle.cancel()
         }
+    }
+}
+
+private final class DownloadCancellationHandle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var delegate: StreamingDownloadDelegate?
+
+    func attach(delegate: StreamingDownloadDelegate) -> Bool {
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            return false
+        }
+        self.delegate = delegate
+        lock.unlock()
+        return true
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let activeDelegate = delegate
+        delegate = nil
+        lock.unlock()
+        activeDelegate?.cancel()
+    }
+
+    func clear() {
+        lock.lock()
+        delegate = nil
+        lock.unlock()
     }
 }
 
@@ -641,25 +689,45 @@ private final class TrustedHostRedirectDelegate: NSObject, URLSessionTaskDelegat
 private final class StreamingDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private let destinationURL: URL
     private let onProgress: @Sendable (Double?) -> Void
+    private let onFinished: @Sendable () -> Void
     private let lock = NSLock()
     private var continuation: CheckedContinuation<Int, Error>?
     private var session: URLSession?
+    private var downloadTask: URLSessionDownloadTask?
     private var moveError: Error?
 
     init(
         destinationURL: URL,
         onProgress: @escaping @Sendable (Double?) -> Void,
-        continuation: CheckedContinuation<Int, Error>
+        continuation: CheckedContinuation<Int, Error>,
+        onFinished: @escaping @Sendable () -> Void = {}
     ) {
         self.destinationURL = destinationURL
         self.onProgress = onProgress
         self.continuation = continuation
+        self.onFinished = onFinished
     }
 
-    func attach(session: URLSession) {
+    func attach(session: URLSession, task: URLSessionDownloadTask) {
         lock.lock()
         self.session = session
+        self.downloadTask = task
         lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        let activeSession = session
+        session = nil
+        let activeTask = downloadTask
+        downloadTask = nil
+        lock.unlock()
+        onFinished()
+        activeTask?.cancel()
+        activeSession?.invalidateAndCancel()
+        cont?.resume(throwing: CancellationError())
     }
 
     private func finish(with result: Result<Int, Error>) {
@@ -668,7 +736,9 @@ private final class StreamingDownloadDelegate: NSObject, URLSessionDownloadDeleg
         continuation = nil
         let activeSession = session
         session = nil
+        downloadTask = nil
         lock.unlock()
+        onFinished()
         activeSession?.finishTasksAndInvalidate()
         cont?.resume(with: result)
     }
@@ -708,6 +778,8 @@ private final class StreamingDownloadDelegate: NSObject, URLSessionDownloadDeleg
         didFinishDownloadingTo location: URL
     ) {
         // Must relocate the temporary file synchronously before this delegate callback returns.
+        let isStillActive = lock.withLock { continuation != nil }
+        guard isStillActive else { return }
         if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             return
         }
@@ -942,11 +1014,66 @@ fi
     }
 }
 
+final class DownloadProgressThrottle: @unchecked Sendable {
+    private let lock = NSLock()
+    private let minInterval: Duration
+    private let minDelta: Double
+    private var lastEmittedTime: ContinuousClock.Instant?
+    private var lastEmittedProgress: Double?
+    private var hasEmittedIndeterminate = false
+
+    init(minInterval: Duration = .milliseconds(80), minDelta: Double = 0.01) {
+        self.minInterval = minInterval
+        self.minDelta = minDelta
+    }
+
+    func shouldEmit(_ progress: Double?, now: ContinuousClock.Instant = .now) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard let progress else {
+            guard !hasEmittedIndeterminate else { return false }
+            hasEmittedIndeterminate = true
+            lastEmittedTime = now
+            lastEmittedProgress = nil
+            return true
+        }
+
+        let clamped = min(1.0, max(0.0, progress))
+        if lastEmittedTime == nil {
+            lastEmittedTime = now
+            lastEmittedProgress = clamped
+            hasEmittedIndeterminate = false
+            return true
+        }
+        if clamped >= 1.0 {
+            if let prev = lastEmittedProgress, prev >= 1.0 {
+                return false
+            }
+            lastEmittedTime = now
+            lastEmittedProgress = 1.0
+            hasEmittedIndeterminate = false
+            return true
+        }
+
+        let intervalMet = lastEmittedTime.map { $0.duration(to: now) >= minInterval } ?? true
+        let deltaMet = lastEmittedProgress.map { abs(clamped - $0) >= minDelta } ?? true
+        guard intervalMet && deltaMet else {
+            return false
+        }
+        lastEmittedTime = now
+        lastEmittedProgress = clamped
+        hasEmittedIndeterminate = false
+        return true
+    }
+}
+
 // MARK: - AppUpdater Coordinator
 
 @MainActor
 public final class AppUpdater: ObservableObject {
     public static let defaultRepository = "TsichiChang/agent-deck"
+    public static let defaultBundleIdentifier = "org.agentdeck.t3control"
     private static let skippedVersionDefaultsKey = "agentdeck.update.skippedVersion"
     private static let lastCheckedDefaultsKey = "agentdeck.update.lastCheckedAt"
 
@@ -1003,7 +1130,7 @@ public final class AppUpdater: ObservableObject {
         repository: String = AppUpdater.defaultRepository,
         currentVersion: AppVersion,
         currentBuildNumber: String = "1",
-        bundleIdentifier: String = "org.agentdeck.t3control",
+        bundleIdentifier: String = AppUpdater.defaultBundleIdentifier,
         bundleURL: URL = Bundle.main.bundleURL,
         architecture: UpdateArchitecture = .current,
         transport: any AppUpdateTransport,
@@ -1045,7 +1172,7 @@ public final class AppUpdater: ObservableObject {
         let rawVersion = (info["CFBundleShortVersionString"] as? String) ?? "0.1.0"
         let version = AppVersion(parsing: rawVersion) ?? AppVersion(major: 0, minor: 1, patch: 0)
         let build = (info["CFBundleVersion"] as? String) ?? "1"
-        let bundleID = bundle.bundleIdentifier ?? "org.agentdeck.t3control"
+        let bundleID = bundle.bundleIdentifier ?? defaultBundleIdentifier
         let envRepo = ProcessInfo.processInfo.environment["AGENTDECK_UPDATE_REPO"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let plistRepo = (info["AgentDeckGitHubRepository"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let repo = [envRepo, plistRepo].compactMap { $0 }.first(where: { !$0.isEmpty }) ?? defaultRepository
@@ -1100,7 +1227,6 @@ public final class AppUpdater: ObservableObject {
             return
         }
 
-        let previousState = state
         if manual {
             state = .checking
         }
@@ -1156,14 +1282,8 @@ public final class AppUpdater: ObservableObject {
         } catch {
             if manual {
                 state = .failed(message: error.localizedDescription, releaseURL: releasesPageURL)
-            } else {
-                // Silent background checks preserve prior discovered update or idle state when offline.
-                if case .available = previousState {
-                    state = previousState
-                } else {
-                    state = previousState
-                }
             }
+            // Silent background checks leave prior state untouched when offline/failing.
         }
     }
 
@@ -1194,7 +1314,9 @@ public final class AppUpdater: ObservableObject {
                 let root = try installer.stagingDirectory()
                 stagingRootURL = root
                 let archiveURL = root.appendingPathComponent(archiveAsset.name)
+                let progressThrottle = DownloadProgressThrottle()
                 let statusCode = try await transport.download(url: archiveAsset.downloadURL, to: archiveURL) { [weak self] progress in
+                    guard progressThrottle.shouldEmit(progress) else { return }
                     Task { @MainActor [weak self] in
                         guard let self, case .downloading(let current, _) = self.state, current.tagName == update.tagName else { return }
                         self.state = .downloading(current, progress: progress)
@@ -1231,7 +1353,11 @@ public final class AppUpdater: ObservableObject {
                 if let root = stagingRootURL {
                     try? FileManager.default.removeItem(at: root)
                 }
-                state = .failed(message: error.localizedDescription, releaseURL: update.htmlURL)
+                if Task.isCancelled || error is CancellationError {
+                    state = .available(update)
+                } else {
+                    state = .failed(message: error.localizedDescription, releaseURL: update.htmlURL)
+                }
             }
         }
     }

@@ -1,4 +1,3 @@
-import AppKit
 import Combine
 import Foundation
 import Made90Lighting
@@ -64,7 +63,9 @@ public final class DeckStore: ObservableObject {
     private var engine: SessionStateEngine
     private var monitorTask: Task<Void, Never>?
     private var hostVisitTask: Task<Void, Never>?
+    private var discoveredProjectsTask: Task<Void, Never>?
     private var monitorTaskGeneration: UInt64 = 0
+    private var discoveredProjectsGeneration: UInt64 = 0
     private var monitoringRequested = false
     private var ambientHardwareCancellable: AnyCancellable?
     private var lastDesktopWarning: String?
@@ -77,6 +78,7 @@ public final class DeckStore: ObservableObject {
     public var didTransition: ((DeckSession) -> Void)?
     public var preferencesChanged: (() -> Void)?
     public var ambientPreviewRequested: ((AmbientPreviewRequest) -> Void)?
+    var discoverProjectsOverride: (@Sendable () async -> [DeckProject])?
 
     public init(
         monitor: any AgentMonitorStreaming = NoopAgentMonitorStream(),
@@ -166,7 +168,15 @@ public final class DeckStore: ObservableObject {
         sessions: [DeckSession],
         attentionQueue: [DeckSession]
     ) -> [Made90Key: DeckKeyIndicator] {
+        computeAnchorMetadata(sessions: sessions, attentionQueue: attentionQueue).indicators
+    }
+
+    private func computeAnchorMetadata(
+        sessions: [DeckSession],
+        attentionQueue: [DeckSession]
+    ) -> (indicators: [Made90Key: DeckKeyIndicator], labelsBySessionID: [String: [String]]) {
         var indicators: [Made90Key: DeckKeyIndicator] = [:]
+        var labelsBySessionID: [String: [String]] = [:]
 
         func mergeState(_ candidate: DeckState, for key: Made90Key) {
             if case .state(let existing)? = indicators[key],
@@ -176,11 +186,29 @@ public final class DeckStore: ObservableObject {
             indicators[key] = .state(candidate)
         }
 
-        let matcher = DeckAnchorMatcher()
-        for anchor in preferences.anchors {
-            guard let physicalKey = anchor.resolvedMade90Key,
-                  let top = Self.primarySession(for: anchor, in: sessions, matcher: matcher) else { continue }
-            mergeState(top.effectiveAttentionState, for: physicalKey)
+        if !preferences.anchors.isEmpty && !sessions.isEmpty {
+            let matcher = DeckAnchorMatcher()
+            labelsBySessionID.reserveCapacity(sessions.count)
+            for anchor in preferences.anchors {
+                let physicalKey = anchor.resolvedMade90Key
+                var bestForAnchor: DeckSession?
+                for session in sessions {
+                    guard matcher.matches(anchor, session) else { continue }
+                    labelsBySessionID[session.id, default: []].append(anchor.label)
+                    if physicalKey != nil, !session.isStale {
+                        if let existingBest = bestForAnchor {
+                            if Self.anchorEarlier(session, existingBest) {
+                                bestForAnchor = session
+                            }
+                        } else {
+                            bestForAnchor = session
+                        }
+                    }
+                }
+                if let physicalKey, let top = bestForAnchor {
+                    mergeState(top.effectiveAttentionState, for: physicalKey)
+                }
+            }
         }
 
         if let attentionKey = preferences.hotkeyBindings.resolvedAttentionIndicatorKey,
@@ -188,13 +216,14 @@ public final class DeckStore: ObservableObject {
             mergeState(topPending.effectiveAttentionState, for: attentionKey)
         }
 
-        return indicators
+        return (indicators, labelsBySessionID)
     }
 
     private func buildSurfaceSnapshot(ambientHardwareActive: Bool? = nil) -> DeckSurfaceSnapshot {
         let currentSessions = boardState.sessions
         let currentAttention = boardState.attentionQueue
-        var effectiveIndicators = computeBoundKeyIndicators(sessions: currentSessions, attentionQueue: currentAttention)
+        let anchorMetadata = computeAnchorMetadata(sessions: currentSessions, attentionQueue: currentAttention)
+        var effectiveIndicators = anchorMetadata.indicators
         for (key, indicator) in keyIndicators {
             effectiveIndicators[key] = indicator
         }
@@ -215,7 +244,10 @@ public final class DeckStore: ObservableObject {
             menuBarLighting: preferences.menuBarLighting,
             colorOverrides: preferences.colors,
             keyIndicators: effectiveIndicators,
-            harnessCatalog: engine.harnessCatalog
+            harnessCatalog: engine.harnessCatalog,
+            anchorLabelsBySessionID: anchorMetadata.labelsBySessionID,
+            favoriteSessionIDs: preferences.favorites,
+            sourceSessionsRevision: boardState.sessionsRevision
         )
     }
 
@@ -289,7 +321,7 @@ public final class DeckStore: ObservableObject {
         applyEngineReadErrorAndTransitions(update, updateLastRefresh: engine.hasIngestedSnapshot)
         publishBoardUpdate()
         if previousEnabled != currentEnabled || (currentEnabled && preferences.watchAllT3Projects) {
-            Task { await refreshDiscoveredProjects() }
+            scheduleRefreshDiscoveredProjects()
         }
         preferencesChanged?()
     }
@@ -351,7 +383,7 @@ public final class DeckStore: ObservableObject {
         guard monitorTask == nil else { return }
         monitorTaskGeneration &+= 1
         let generation = monitorTaskGeneration
-        Task { await refreshDiscoveredProjects() }
+        scheduleRefreshDiscoveredProjects()
         let stream = monitor.events()
         monitorTask = Task { [weak self] in
             for await event in stream {
@@ -375,6 +407,9 @@ public final class DeckStore: ObservableObject {
     public func stopMonitoring(synchronously: Bool = false) {
         monitoringRequested = false
         updateHostVisitMonitoring()
+        discoveredProjectsGeneration &+= 1
+        discoveredProjectsTask?.cancel()
+        discoveredProjectsTask = nil
         monitorTaskGeneration &+= 1
         monitorTask?.cancel()
         monitorTask = nil
@@ -389,15 +424,44 @@ public final class DeckStore: ObservableObject {
         }
     }
 
+    private func scheduleRefreshDiscoveredProjects() {
+        discoveredProjectsTask?.cancel()
+        discoveredProjectsGeneration &+= 1
+        let generation = discoveredProjectsGeneration
+        discoveredProjectsTask = Task { [weak self] in
+            guard let self else { return }
+            await self.performRefreshDiscoveredProjects(generation: generation)
+            if self.discoveredProjectsGeneration == generation {
+                self.discoveredProjectsTask = nil
+            }
+        }
+    }
+
     public func refreshDiscoveredProjects() async {
+        discoveredProjectsTask?.cancel()
+        discoveredProjectsTask = nil
+        discoveredProjectsGeneration &+= 1
+        let generation = discoveredProjectsGeneration
+        await performRefreshDiscoveredProjects(generation: generation)
+    }
+
+    private func performRefreshDiscoveredProjects(generation: UInt64) async {
         if isT3Enabled && preferences.watchAllT3Projects {
-            let found = await t3Host.listProjects()
-            guard !Task.isCancelled else { return }
+            let found: [DeckProject]
+            if let override = discoverProjectsOverride {
+                found = await override()
+            } else {
+                found = await t3Host.listProjects()
+            }
+            guard !Task.isCancelled,
+                  discoveredProjectsGeneration == generation,
+                  isT3Enabled && preferences.watchAllT3Projects else { return }
             if discoveredProjects != found {
                 discoveredProjects = found
                 reapplyEngineContext(reResolveHosts: false)
             }
         } else if !discoveredProjects.isEmpty {
+            guard discoveredProjectsGeneration == generation else { return }
             discoveredProjects = []
             reapplyEngineContext(reResolveHosts: false)
         }
@@ -463,7 +527,7 @@ public final class DeckStore: ObservableObject {
         if update.boardChanged {
             boardState = update.state
         }
-        if updateLastRefresh && (update.boardChanged || forceRefreshTimestamp || isWindowVisible()) {
+        if updateLastRefresh && (update.boardChanged || forceRefreshTimestamp || lastRefresh == nil) {
             lastRefresh = Date()
         }
         for transitioned in update.transitionedSessions {
@@ -490,7 +554,12 @@ public final class DeckStore: ObservableObject {
         }
         guard update.boardChanged else { return }
         boardState = update.state
-        publishBoardUpdate()
+        if boardState.sessionsRevision != 0 && boardState.sessionsRevision == surfaceSnapshot.sourceSessionsRevision {
+            dashboardSurface.render(board: boardState, snapshot: nil)
+            didUpdate?()
+        } else {
+            publishBoardUpdate()
+        }
     }
 
     // A host with local read-state (T3 Code or Codex Desktop) may mark a result read
@@ -572,7 +641,7 @@ public final class DeckStore: ObservableObject {
             if !errors.isEmpty || (monitoringRequested && (!isMonitorConnected || monitorTask == nil)) {
                 restartMonitoring()
             } else {
-                Task { await refreshDiscoveredProjects() }
+                scheduleRefreshDiscoveredProjects()
             }
         }
     }
@@ -655,7 +724,7 @@ public final class DeckStore: ObservableObject {
             publishBoardUpdate()
         }
         if previous.watchAllT3Projects != preferences.watchAllT3Projects || previousT3Enabled != currentT3Enabled {
-            Task { await refreshDiscoveredProjects() }
+            scheduleRefreshDiscoveredProjects()
         }
         preferencesChanged?()
         return true

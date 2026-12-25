@@ -1,5 +1,4 @@
 import Foundation
-import Made90Lighting
 
 public struct DeckCommand: Codable, Identifiable, Hashable, Sendable {
     public var id: UUID = UUID()
@@ -179,8 +178,7 @@ public struct DeckPreferences: Codable, Sendable {
                     list.append((.t3Sidebar(digit: digit), s))
                 }
             }
-            let validCommandIDs = Set(commands.map(\.id))
-            for cmd in commands where validCommandIDs.contains(cmd.id) {
+            for cmd in commands {
                 if let s = hotkeyBindings.t3Commands[cmd.id] {
                     list.append((.t3HostCommand(cmd.id), s))
                 }

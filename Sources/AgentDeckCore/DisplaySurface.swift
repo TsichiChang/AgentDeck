@@ -121,6 +121,13 @@ public struct DeckSurfaceSnapshot: Equatable, Sendable {
     public let keyIndicators: [Made90Key: DeckKeyIndicator]
     public let keyColors: [Made90Key: Made90Color]
     public let harnessCatalog: HarnessCatalog
+    public let anchorLabelsBySessionID: [String: [String]]
+    public let favoriteSessionIDs: Set<String>
+    public let attentionRankMap: [String: Int]
+    public let projectedItems: [DeckSurfaceSessionItem]
+    public let projectedAttentionItems: [DeckSurfaceSessionItem]
+    private let projectedItemsByID: [String: DeckSurfaceSessionItem]
+    let sourceSessionsRevision: UInt64
 
     public init(
         sessions: [DeckSession],
@@ -139,7 +146,55 @@ public struct DeckSurfaceSnapshot: Equatable, Sendable {
         menuBarLighting: AmbientLightingConfig? = nil,
         colorOverrides: [String: String] = [:],
         keyIndicators: [Made90Key: DeckKeyIndicator] = [:],
-        harnessCatalog: HarnessCatalog = .bundledDefault
+        harnessCatalog: HarnessCatalog = .bundledDefault,
+        anchorLabelsBySessionID: [String: [String]] = [:],
+        favoriteSessionIDs: Set<String> = []
+    ) {
+        self.init(
+            sessions: sessions,
+            attentionQueue: attentionQueue,
+            waitingInputCount: waitingInputCount,
+            unseenErrorCount: unseenErrorCount,
+            workingCount: workingCount,
+            unseenFinishedCount: unseenFinishedCount,
+            isMonitorConnected: isMonitorConnected,
+            monitorErrors: monitorErrors,
+            menuBarStyle: menuBarStyle,
+            ambientEnabled: ambientEnabled,
+            nativeAmbientEnabled: nativeAmbientEnabled,
+            ambientHardwareActive: ambientHardwareActive,
+            lighting: lighting,
+            menuBarLighting: menuBarLighting,
+            colorOverrides: colorOverrides,
+            keyIndicators: keyIndicators,
+            harnessCatalog: harnessCatalog,
+            anchorLabelsBySessionID: anchorLabelsBySessionID,
+            favoriteSessionIDs: favoriteSessionIDs,
+            sourceSessionsRevision: 0
+        )
+    }
+
+    init(
+        sessions: [DeckSession],
+        attentionQueue: [DeckSession],
+        waitingInputCount: Int = 0,
+        unseenErrorCount: Int = 0,
+        workingCount: Int = 0,
+        unseenFinishedCount: Int = 0,
+        isMonitorConnected: Bool = false,
+        monitorErrors: [String] = [],
+        menuBarStyle: MenuBarDisplayStyle = .smartCount,
+        ambientEnabled: Bool = true,
+        nativeAmbientEnabled: Bool = false,
+        ambientHardwareActive: Bool = false,
+        lighting: AmbientLightingConfig = .standard,
+        menuBarLighting: AmbientLightingConfig? = nil,
+        colorOverrides: [String: String] = [:],
+        keyIndicators: [Made90Key: DeckKeyIndicator] = [:],
+        harnessCatalog: HarnessCatalog = .bundledDefault,
+        anchorLabelsBySessionID: [String: [String]] = [:],
+        favoriteSessionIDs: Set<String> = [],
+        sourceSessionsRevision: UInt64
     ) {
         let normalizedLighting = lighting.normalized()
         let normalizedMenuBarLighting = (menuBarLighting ?? lighting).normalized()
@@ -158,9 +213,54 @@ public struct DeckSurfaceSnapshot: Equatable, Sendable {
             resolvedKeys[key] = indicator.resolvedColor(stateColors: resolvedStateColors)
         }
 
-        self.sessions = sessions
         let firstHost = sessions.first?.host.shortLabel
-        self.showsHostNames = sessions.dropFirst().contains { $0.host.shortLabel != firstHost }
+        let computedShowsHostNames = sessions.dropFirst().contains { $0.host.shortLabel != firstHost }
+
+        var ranks: [String: Int] = [:]
+        ranks.reserveCapacity(attentionQueue.count)
+        for (idx, session) in attentionQueue.enumerated() {
+            ranks[session.id] = idx + 1
+        }
+
+        var builtItems: [DeckSurfaceSessionItem] = []
+        builtItems.reserveCapacity(sessions.count)
+        var builtItemsByID: [String: DeckSurfaceSessionItem] = [:]
+        builtItemsByID.reserveCapacity(sessions.count)
+        for session in sessions {
+            let item = Self.makeProjectedItem(
+                for: session,
+                attentionRank: ranks[session.id],
+                stateColors: resolvedStateColors,
+                harnessCatalog: harnessCatalog,
+                showsHostNames: computedShowsHostNames,
+                anchorLabels: anchorLabelsBySessionID[session.id] ?? [],
+                isFavorite: favoriteSessionIDs.contains(session.id)
+            )
+            builtItems.append(item)
+            builtItemsByID[session.id] = item
+        }
+
+        var builtAttentionItems: [DeckSurfaceSessionItem] = []
+        builtAttentionItems.reserveCapacity(attentionQueue.count)
+        for session in attentionQueue {
+            if let existing = builtItemsByID[session.id],
+               (sourceSessionsRevision != 0 || existing.session == session) {
+                builtAttentionItems.append(existing)
+            } else {
+                builtAttentionItems.append(Self.makeProjectedItem(
+                    for: session,
+                    attentionRank: ranks[session.id],
+                    stateColors: resolvedStateColors,
+                    harnessCatalog: harnessCatalog,
+                    showsHostNames: computedShowsHostNames,
+                    anchorLabels: anchorLabelsBySessionID[session.id] ?? [],
+                    isFavorite: favoriteSessionIDs.contains(session.id)
+                ))
+            }
+        }
+
+        self.sessions = sessions
+        self.showsHostNames = computedShowsHostNames
         self.attentionQueue = attentionQueue
         self.ambientActivity = activity
         self.macroState = distilledMacro
@@ -181,15 +281,58 @@ public struct DeckSurfaceSnapshot: Equatable, Sendable {
         self.keyIndicators = keyIndicators
         self.keyColors = resolvedKeys
         self.harnessCatalog = harnessCatalog
+        self.anchorLabelsBySessionID = anchorLabelsBySessionID
+        self.favoriteSessionIDs = favoriteSessionIDs
+        self.attentionRankMap = ranks
+        self.projectedItems = builtItems
+        self.projectedAttentionItems = builtAttentionItems
+        self.projectedItemsByID = builtItemsByID
+        self.sourceSessionsRevision = sourceSessionsRevision
     }
 
     public static let empty = DeckSurfaceSnapshot(sessions: [], attentionQueue: [])
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        guard lhs.waitingInputCount == rhs.waitingInputCount,
+              lhs.unseenErrorCount == rhs.unseenErrorCount,
+              lhs.workingCount == rhs.workingCount,
+              lhs.unseenFinishedCount == rhs.unseenFinishedCount,
+              lhs.isMonitorConnected == rhs.isMonitorConnected,
+              lhs.menuBarStyle == rhs.menuBarStyle,
+              lhs.ambientEnabled == rhs.ambientEnabled,
+              lhs.nativeAmbientEnabled == rhs.nativeAmbientEnabled,
+              lhs.ambientHardwareActive == rhs.ambientHardwareActive,
+              lhs.macroState == rhs.macroState,
+              lhs.macroColorHex == rhs.macroColorHex,
+              lhs.monitorErrors == rhs.monitorErrors,
+              lhs.stateColors == rhs.stateColors,
+              lhs.keyIndicators == rhs.keyIndicators,
+              lhs.lighting == rhs.lighting,
+              lhs.menuBarLighting == rhs.menuBarLighting,
+              lhs.favoriteSessionIDs == rhs.favoriteSessionIDs,
+              lhs.anchorLabelsBySessionID == rhs.anchorLabelsBySessionID,
+              lhs.harnessCatalog == rhs.harnessCatalog else {
+            return false
+        }
+        if lhs.sourceSessionsRevision != 0 && lhs.sourceSessionsRevision == rhs.sourceSessionsRevision {
+            return true
+        }
+        return lhs.attentionQueue == rhs.attentionQueue && lhs.sessions == rhs.sessions
+    }
 
     public func colorHex(for state: DeckState) -> String {
         stateColors[state.rawValue] ?? state.hex
     }
 
-    public func projectItem(for session: DeckSession, attentionRanks: [String: Int]) -> DeckSurfaceSessionItem {
+    private static func makeProjectedItem(
+        for session: DeckSession,
+        attentionRank: Int?,
+        stateColors: [String: String],
+        harnessCatalog: HarnessCatalog,
+        showsHostNames: Bool,
+        anchorLabels: [String],
+        isFavorite: Bool
+    ) -> DeckSurfaceSessionItem {
         DeckSurfaceSessionItem(
             session: session,
             harness: session.harness,
@@ -197,30 +340,36 @@ public struct DeckSurfaceSnapshot: Equatable, Sendable {
             workspaceName: session.project.name,
             workspacePath: session.workspacePath ?? session.project.path,
             state: session.state,
-            stateColorHex: colorHex(for: session.state),
+            stateColorHex: stateColors[session.state.rawValue] ?? session.state.hex,
             blockingSummary: session.displaySummary,
-            attentionRank: attentionRanks[session.id],
-            showHost: showsHostNames
+            attentionRank: attentionRank,
+            showHost: showsHostNames,
+            anchorLabels: anchorLabels,
+            isFavorite: isFavorite
         )
     }
 
-    public var attentionRankMap: [String: Int] {
-        var ranks: [String: Int] = [:]
-        ranks.reserveCapacity(attentionQueue.count)
-        for (idx, session) in attentionQueue.enumerated() {
-            ranks[session.id] = idx + 1
+    public func projectItem(for session: DeckSession, attentionRanks: [String: Int]) -> DeckSurfaceSessionItem {
+        Self.makeProjectedItem(
+            for: session,
+            attentionRank: attentionRanks[session.id],
+            stateColors: stateColors,
+            harnessCatalog: harnessCatalog,
+            showsHostNames: showsHostNames,
+            anchorLabels: anchorLabelsBySessionID[session.id] ?? [],
+            isFavorite: favoriteSessionIDs.contains(session.id)
+        )
+    }
+
+    public func projectedItem(for session: DeckSession) -> DeckSurfaceSessionItem {
+        if let cached = projectedItemsByID[session.id], cached.session == session {
+            return cached
         }
-        return ranks
+        return projectItem(for: session, attentionRanks: attentionRankMap)
     }
 
-    public var projectedItems: [DeckSurfaceSessionItem] {
-        let ranks = attentionRankMap
-        return sessions.map { projectItem(for: $0, attentionRanks: ranks) }
-    }
-
-    public var projectedAttentionItems: [DeckSurfaceSessionItem] {
-        let ranks = attentionRankMap
-        return attentionQueue.map { projectItem(for: $0, attentionRanks: ranks) }
+    func projectedItemForMatchingRevision(session: DeckSession) -> DeckSurfaceSessionItem {
+        projectedItemsByID[session.id] ?? projectItem(for: session, attentionRanks: attentionRankMap)
     }
 
     /// Distills the single global highest-priority macro state across all active non-stale sessions
@@ -247,7 +396,8 @@ extension DeckSession {
         if let hostLineage = host.lineageMetadata {
             return hostLineage.branchLabel
         }
-        guard let root = instances.first(where: { $0.instanceId == (rootInstanceId ?? id) }) else { return nil }
+        guard !instances.isEmpty,
+              let root = instances.first(where: { $0.instanceId == (rootInstanceId ?? id) }) else { return nil }
         if let source = root.forkedFrom?.nonEmptyTrimmed {
             let native = MonitorSessionProjector.extractNativeSessionID(from: source, harness: harness)
             return "分支 · 来自 " + native.suffix(8)
@@ -269,6 +419,8 @@ public struct DeckSurfaceSessionItem: Equatable, Identifiable, Sendable {
     public let stateColorHex: String
     public let blockingSummary: String?
     public let attentionRank: Int?
+    public let anchorLabels: [String]
+    public let isFavorite: Bool
     public var isInAttentionQueue: Bool { attentionRank != nil }
 
     var sessionHelp: String {
@@ -286,20 +438,37 @@ public struct DeckSurfaceSessionItem: Equatable, Identifiable, Sendable {
         stateColorHex: String,
         blockingSummary: String?,
         attentionRank: Int?,
-        showHost: Bool = true
+        showHost: Bool = true,
+        anchorLabels: [String] = [],
+        isFavorite: Bool = false
     ) {
         self.session = session
         self.harness = harness
         self.harnessLabel = harnessLabel
         self.workspaceName = workspaceName
         self.workspacePath = workspacePath
+        let branch = session.branchLabel
         let workspace = workspacePath == DeckProject.unspecifiedPath || workspaceName == session.title ? nil : workspaceName
         let host = showHost ? session.host.shortLabel : nil
-        self.subtitle = [session.branchLabel, workspace, host].compactMap { $0 }.joined(separator: " · ").nonEmptyTrimmed
+        var combined = ""
+        if let branch {
+            combined = branch
+        }
+        if let workspace {
+            if !combined.isEmpty { combined += " · " }
+            combined += workspace
+        }
+        if let host {
+            if !combined.isEmpty { combined += " · " }
+            combined += host
+        }
+        self.subtitle = combined.isEmpty ? nil : combined.nonEmptyTrimmed
         self.state = state
         self.stateColorHex = stateColorHex
         self.blockingSummary = blockingSummary
         self.attentionRank = attentionRank
+        self.anchorLabels = anchorLabels
+        self.isFavorite = isFavorite
     }
 }
 
@@ -311,6 +480,8 @@ public final class DashboardSurfaceModel: ObservableObject, DisplaySurface {
     public let surfaceID: String = "main-dashboard"
     @Published public private(set) var snapshot: DeckSurfaceSnapshot = .empty
     @Published public private(set) var board: SessionBoardState = .empty
+    public private(set) var items: [DeckSurfaceSessionItem] = []
+    public private(set) var attentionItems: [DeckSurfaceSessionItem] = []
     private var hasBoardProjection = false
 
     public init() {}
@@ -320,17 +491,44 @@ public final class DashboardSurfaceModel: ObservableObject, DisplaySurface {
         self.snapshot = snapshot
         if !hasBoardProjection {
             self.board = SessionStateEngine.boardState(from: snapshot)
+            self.items = snapshot.projectedItems
+            self.attentionItems = snapshot.projectedAttentionItems
+        } else {
+            recomputeProjectedItems()
         }
     }
 
     public func render(board: SessionBoardState, snapshot: DeckSurfaceSnapshot? = nil) {
         hasBoardProjection = true
+        var changed = false
         if self.board != board {
             self.board = board
+            changed = true
         }
         if let snapshot, self.snapshot != snapshot {
             self.snapshot = snapshot
+            changed = true
         }
+        if changed {
+            recomputeProjectedItems()
+        }
+    }
+
+    private func recomputeProjectedItems() {
+        let sameSessions = board.sessionsRevision != 0 && snapshot.sourceSessionsRevision == board.sessionsRevision
+        let unfiltered = board.projectFilter == nil && board.hostFilter == nil && board.harnessFilter == nil
+        if sameSessions && unfiltered {
+            items = snapshot.projectedItems
+            attentionItems = snapshot.projectedAttentionItems
+            return
+        }
+        if sameSessions {
+            items = board.visibleSessions.map { snapshot.projectedItemForMatchingRevision(session: $0) }
+            attentionItems = board.visibleAttentionQueue.map { snapshot.projectedItemForMatchingRevision(session: $0) }
+            return
+        }
+        items = board.visibleSessions.map { snapshot.projectedItem(for: $0) }
+        attentionItems = board.visibleAttentionQueue.map { snapshot.projectedItem(for: $0) }
     }
 
     public var visibleSessions: [DeckSession] { board.visibleSessions }
@@ -348,14 +546,4 @@ public final class DashboardSurfaceModel: ObservableObject, DisplaySurface {
     public var runningCount: Int { board.runningCount }
     public var finishedCount: Int { board.finishedCount }
     public var errorCount: Int { board.errorCount }
-
-    public var items: [DeckSurfaceSessionItem] {
-        let ranks = snapshot.attentionRankMap
-        return board.visibleSessions.map { snapshot.projectItem(for: $0, attentionRanks: ranks) }
-    }
-
-    public var attentionItems: [DeckSurfaceSessionItem] {
-        let ranks = snapshot.attentionRankMap
-        return board.visibleAttentionQueue.map { snapshot.projectItem(for: $0, attentionRanks: ranks) }
-    }
 }
