@@ -8,7 +8,6 @@ import SwiftUI
 struct SettingsMenuBarLightPane: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorScheme) private var scheme
     let store: DeckStore
     @ObservedObject private var preferencesSlice: DeckPreferencesSlice
     @ObservedObject var navigation: SettingsNavigationState
@@ -47,15 +46,6 @@ struct SettingsMenuBarLightPane: View {
 
     private var orderedActiveStates: [AmbientStateKey] {
         menuBarLighting.priorityOrder.filter { $0 != .idle }
-    }
-
-    private var activePreviewState: AmbientStateKey {
-        if let previewState { return previewState }
-        let sig = MenuBarStatusSignature(snapshot: store.surfaceSnapshot)
-        if let key = sig.indicator.tone.ambientStateKey {
-            return key
-        }
-        return orderedActiveStates.first(where: { menuBarLighting.rule(for: $0).enabled }) ?? .working
     }
 
     var body: some View {
@@ -108,7 +98,13 @@ struct SettingsMenuBarLightPane: View {
             }
         ) {
             VStack(alignment: .leading, spacing: 12) {
-                simulatedMenuBarPreview
+                SettingsSimulatedMenuBarPreview(
+                    surface: store.dashboardSurface,
+                    menuBarLighting: menuBarLighting,
+                    orderedActiveStates: orderedActiveStates,
+                    isEnabled: isEnabled,
+                    previewState: previewState
+                )
 
                 StudioToggleRow(
                     title: "启用 Mac 顶部灯带",
@@ -207,88 +203,6 @@ struct SettingsMenuBarLightPane: View {
             return "系统已开启「减少动态效果」，顶部灯带将以静态纯色呈现。"
         }
         return nil
-    }
-
-    private var simulatedMenuBarPreview: some View {
-        let state = activePreviewState
-        let rule = menuBarLighting.rule(for: state)
-        let activeColor = Color(deckHex: rule.color)
-        let opacity = isEnabled && rule.enabled ? max(0.25, menuBarLighting.brightness * rule.maxBrightness) : 0.0
-
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                HStack(spacing: 6) {
-                    Image(systemName: "apple.logo")
-                        .font(.system(size: 10.5, weight: .semibold))
-                    Text("AgentDeck")
-                        .font(.system(size: 10.5, weight: .semibold))
-                    Text("文件  编辑  显示")
-                        .font(.system(size: 10))
-                        .opacity(0.75)
-                }
-                .foregroundStyle(DeckPalette.textPrimary)
-
-                Spacer(minLength: 4)
-
-                HStack(spacing: 6) {
-                    HStack(spacing: 3) {
-                        Image(systemName: "command.square")
-                            .font(.system(size: 10.5, weight: .medium))
-                        Text("2")
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    }
-                    Text("19:42")
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
-                }
-                .foregroundStyle(DeckPalette.textPrimary)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background {
-                ZStack {
-                    scheme == .dark ? Color.black.opacity(0.45) : Color.black.opacity(0.06)
-                    if opacity > 0 {
-                        LinearGradient(
-                            colors: [
-                                activeColor.opacity(0.92 * opacity),
-                                activeColor.opacity(0.55 * opacity),
-                                activeColor.opacity(0.10 * opacity)
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                        .mask(
-                            LinearGradient(
-                                colors: [.white.opacity(0.35), .white, .white.opacity(0.35)],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            )
-                        )
-                    }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            }
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(DeckPalette.borderStrong, lineWidth: 0.75)
-            )
-
-            HStack {
-                Text(
-                    isEnabled
-                        ? (rule.enabled ? "当前预览：\(state.title)（\(rule.style.title) · \(Int((menuBarLighting.brightness * 100).rounded()))%）" : "当前预览：\(state.title)已关闭，灯带熄灭")
-                        : "Mac 顶部灯带未开启（启用后即在屏幕顶部实时生效）"
-                )
-                .font(.system(size: 10.5))
-                .foregroundStyle(DeckPalette.textTertiary)
-                Spacer()
-                if previewState != nil {
-                    Text("预览中")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(DeckPalette.accent)
-                }
-            }
-        }
     }
 
     private func presetCard(title: String, subtitle: String, preset: AmbientLightingConfig) -> some View {
@@ -404,6 +318,106 @@ struct SettingsMenuBarLightPane: View {
             try? await Task.sleep(for: .seconds(3.0))
             guard !Task.isCancelled else { return }
             previewState = nil
+        }
+    }
+}
+
+private struct SettingsSimulatedMenuBarPreview: View {
+    @Environment(\.colorScheme) private var scheme
+    @ObservedObject var surface: DashboardSurfaceModel
+    let menuBarLighting: AmbientLightingConfig
+    let orderedActiveStates: [AmbientStateKey]
+    let isEnabled: Bool
+    let previewState: AmbientStateKey?
+
+    private var activePreviewState: AmbientStateKey {
+        if let previewState { return previewState }
+        let sig = MenuBarStatusSignature(snapshot: surface.snapshot)
+        if let key = sig.indicator.tone.ambientStateKey {
+            return key
+        }
+        return orderedActiveStates.first(where: { menuBarLighting.rule(for: $0).enabled }) ?? .working
+    }
+
+    var body: some View {
+        let state = activePreviewState
+        let rule = menuBarLighting.rule(for: state)
+        let activeColor = Color(deckHex: rule.color)
+        let opacity = isEnabled && rule.enabled ? max(0.25, menuBarLighting.brightness * rule.maxBrightness) : 0.0
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "apple.logo")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text("AgentDeck")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text("文件  编辑  显示")
+                        .font(.system(size: 10))
+                        .opacity(0.75)
+                }
+                .foregroundStyle(DeckPalette.textPrimary)
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 6) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "command.square")
+                            .font(.system(size: 10.5, weight: .medium))
+                        Text("2")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    }
+                    Text("19:42")
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                }
+                .foregroundStyle(DeckPalette.textPrimary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background {
+                ZStack {
+                    scheme == .dark ? Color.black.opacity(0.45) : Color.black.opacity(0.06)
+                    if opacity > 0 {
+                        LinearGradient(
+                            colors: [
+                                activeColor.opacity(0.92 * opacity),
+                                activeColor.opacity(0.55 * opacity),
+                                activeColor.opacity(0.10 * opacity)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .mask(
+                            LinearGradient(
+                                colors: [.white.opacity(0.35), .white, .white.opacity(0.35)],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(DeckPalette.borderStrong, lineWidth: 0.75)
+            )
+
+            HStack {
+                Text(
+                    isEnabled
+                        ? (rule.enabled ? "当前预览：\(state.title)（\(rule.style.title) · \(Int((menuBarLighting.brightness * 100).rounded()))%）" : "当前预览：\(state.title)已关闭，灯带熄灭")
+                        : "Mac 顶部灯带未开启（启用后即在屏幕顶部实时生效）"
+                )
+                .font(.system(size: 10.5))
+                .foregroundStyle(DeckPalette.textTertiary)
+                Spacer()
+                if previewState != nil {
+                    Text("预览中")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(DeckPalette.accent)
+                }
+            }
         }
     }
 }

@@ -7,6 +7,7 @@ import Combine
 import Darwin
 import Foundation
 import Made90Lighting
+import ServiceManagement
 import SwiftUI
 import XCTest
 
@@ -1150,6 +1151,90 @@ final class InteractiveFunctionalTests: XCTestCase {
         )
     }
 
+    /// Regression #3b (`LightingView.swift:199` & `SettingsGeneralAndHardwarePane.swift:572`):
+    /// Master card subtitle switches between `feedbackBannerSlice.ambientMessage` and default subtitle when
+    /// `surfaceSnapshot.keyboardLightStatus` flips between `.factory`, `.waiting`, and `.connected`
+    /// without `ambientMessage` changing.
+    @MainActor
+    func testHostedHardwareLightingSubtitleReactsToKeyboardLightStatusTransition() throws {
+        let dir = try makeTempDir(prefix: "e2e-reg-hw-subtitle")
+        let repo = dir.appendingPathComponent("alpha", isDirectory: true)
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+
+        var prefs = DeckPreferences(projects: [DeckProject(path: repo.path)])
+        prefs.ambientEnabled = true
+        prefs.nativeAmbient = true
+        prefs.lighting = .focus // idle -> factory (macroColorHex == nil), active -> waiting/connected
+
+        let store = DeckStore(
+            t3Host: .noop(availability: .available()),
+            persistence: InMemoryPreferenceStore(initial: prefs),
+            defaultProject: nil,
+            readStateStore: InMemorySessionReadStateStore()
+        )
+        store.ambientMessage = "等待接入 MADE90 键盘（测试提示）"
+        let nav = SettingsNavigationState()
+        let size = NSSize(width: 760, height: 700)
+
+        let makeLighting = {
+            LightingView(store: store).environment(\.deckWindowVisible, false)
+        }
+        let makeSettingsHW = {
+            SettingsHardwarePane(store: store, navigation: nav, openLighting: {})
+                .environment(\.deckWindowVisible, false)
+        }
+
+        let liveLighting = OffscreenViewHost(rootView: makeLighting(), size: size)
+        let liveSettingsHW = OffscreenViewHost(rootView: makeSettingsHW(), size: size)
+        defer {
+            liveLighting.teardown()
+            liveSettingsHW.teardown()
+        }
+
+        XCTAssertEqual(store.surfaceSnapshot.keyboardLightStatus, .factory)
+        let lightingBefore = liveLighting.renderSnapshotData()
+        let hwBefore = liveSettingsHW.renderSnapshotData()
+
+        // 1. Live working session flips keyboardLightStatus `.factory -> .waiting` without mutating ambientMessage
+        store.ingestSnapshot(MonitorSnapshot(
+            capturedAt: "2026-12-25T15:02:30.000Z",
+            sessions: [
+                TestSupport.aggregate(id: "claude:focus-1", harness: .claude, state: .working, cwd: repo.path, title: "Focus Active")
+            ]
+        ))
+        XCTAssertEqual(store.surfaceSnapshot.keyboardLightStatus, .waiting)
+
+        let lightingWaiting = liveLighting.renderSnapshotData()
+        let hwWaiting = liveSettingsHW.renderSnapshotData()
+        let freshLightingWaiting = OffscreenViewHost(rootView: makeLighting(), size: size)
+        let freshHWWaiting = OffscreenViewHost(rootView: makeSettingsHW(), size: size)
+        defer {
+            freshLightingWaiting.teardown()
+            freshHWWaiting.teardown()
+        }
+        XCTAssertNotEqual(lightingBefore, lightingWaiting)
+        XCTAssertEqual(lightingWaiting, freshLightingWaiting.renderSnapshotData())
+        XCTAssertNotEqual(hwBefore, hwWaiting)
+        XCTAssertEqual(hwWaiting, freshHWWaiting.renderSnapshotData())
+
+        // 2. Hardware connects -> flips keyboardLightStatus `.waiting -> .connected` without mutating ambientMessage
+        store.ambientLive.update(AmbientLiveSnapshot(rgb: nil, label: "MADE90 已连接", hardwareActive: true))
+        XCTAssertEqual(store.surfaceSnapshot.keyboardLightStatus, .connected)
+
+        let lightingConnected = liveLighting.renderSnapshotData()
+        let hwConnected = liveSettingsHW.renderSnapshotData()
+        let freshLightingConnected = OffscreenViewHost(rootView: makeLighting(), size: size)
+        let freshHWConnected = OffscreenViewHost(rootView: makeSettingsHW(), size: size)
+        defer {
+            freshLightingConnected.teardown()
+            freshHWConnected.teardown()
+        }
+        XCTAssertNotEqual(lightingWaiting, lightingConnected)
+        XCTAssertEqual(lightingConnected, freshLightingConnected.renderSnapshotData())
+        XCTAssertNotEqual(hwWaiting, hwConnected)
+        XCTAssertEqual(hwConnected, freshHWConnected.renderSnapshotData())
+    }
+
     /// Regression #4: `SettingsMenuBarLightPane` reads `MenuBarStatusSignature(snapshot: store.surfaceSnapshot)`
     /// inside `simulatedMenuBarPreview` without observing `store.dashboardSurface`.
     @MainActor
@@ -1439,6 +1524,96 @@ final class InteractiveFunctionalTests: XCTestCase {
         )
         XCTAssertNil(store.hostFilter, "BUG: Active .t3 hostFilter was never cleared after T3 became unavailable")
         XCTAssertGreaterThan(preferencesChangedCount, 0, "BUG: preferencesChanged callback was permanently dropped")
+    }
+
+    /// Regression #9 (`SettingsWindowController.swift`): When the app becomes active while the Settings
+    /// window is visible (even non-key beside the main window), `loginManager.refresh()` must run so
+    /// System Settings -> Login Items approvals reflect immediately, WITHOUT duplicating `permissions.refresh()`
+    /// (already owned by `DeckAppDelegate.applicationDidBecomeActive`) and WITHOUT running while closed.
+    @MainActor
+    func testSettingsWindowRefreshesLoginManagerOnAppBecomeActiveWhenVisibleWithoutDuplicatingPermissions() throws {
+        _ = NSApplication.shared
+        let dir = try makeTempDir(prefix: "e2e-reg-login-active")
+        let store = DeckStore(
+            t3Host: .noop(availability: .unavailable),
+            persistence: InMemoryPreferenceStore(initial: DeckPreferences(projects: [])),
+            defaultProject: nil,
+            readStateStore: InMemorySessionReadStateStore()
+        )
+        let hotkeyCenter = HotkeyCenter(store: store, backend: InteractiveHotkeyBackend())
+
+        let permProbes = AtomicBox(0)
+        let permissions = DeckPermissionsMonitor(
+            initialSnapshot: DeckPermissionSnapshot(accessibility: .granted, notifications: .granted),
+            signingStatus: .adHoc,
+            coalescingInterval: 0,
+            probes: DeckPermissionProbes(
+                checkAccessibility: {
+                    permProbes.mutate { $0 += 1 }
+                    return true
+                },
+                hasBundleIdentifier: { true },
+                checkNotifications: { completion in completion(.granted) }
+            )
+        )
+
+        var currentLoginStatus: SMAppService.Status = .requiresApproval
+        var loginRefreshCalls = 0
+        let loginManager = LaunchAtLoginManager {
+            loginRefreshCalls += 1
+            return currentLoginStatus
+        }
+        let center = NotificationCenter()
+        let runtime = AgentMonitorRuntime(
+            configuration: .init(
+                runtimeSync: .init(destinationDirectory: dir.appendingPathComponent("rt", isDirectory: true)),
+                homeDir: dir.path,
+                probeLoginShellPath: false
+            )
+        )
+        let onboarding = HarnessOnboardingController(
+            service: runtime.makeSetupService(options: .init(isolateEnvironment: true, pathEnvOverride: ""))
+        )
+        let updater = AppUpdater.live(onTerminateForInstall: {})
+        let controller = SettingsWindowController(
+            store: store,
+            permissions: permissions,
+            hotkeyCenter: hotkeyCenter,
+            harnessOnboarding: onboarding,
+            updater: updater,
+            loginManager: loginManager,
+            notificationCenter: center,
+            onOpenLighting: {}
+        )
+        defer { controller.close() }
+
+        // Before Settings is ever opened, didBecomeActive does not refresh loginManager.
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        XCTAssertEqual(loginRefreshCalls, 0)
+
+        // Open Settings -> initial refresh observes `.requiresApproval`.
+        controller.open(pane: .general)
+        let loginCallsAfterOpen = loginRefreshCalls
+        let permCallsAfterOpen = permProbes.get()
+        XCTAssertGreaterThanOrEqual(loginCallsAfterOpen, 1)
+        XCTAssertTrue(loginManager.isEnabled)
+        XCTAssertTrue(loginManager.requiresApproval)
+
+        // User approves Login Item in System Settings and activates AgentDeck (even if main window is key).
+        currentLoginStatus = .enabled
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+
+        XCTAssertEqual(loginRefreshCalls, loginCallsAfterOpen + 1, "Visible Settings must refresh loginManager on NSApplication.didBecomeActiveNotification")
+        XCTAssertTrue(loginManager.isEnabled)
+        XCTAssertFalse(loginManager.requiresApproval)
+        XCTAssertEqual(permProbes.get(), permCallsAfterOpen, "Settings must NOT duplicate permissions.refresh() on didBecomeActiveNotification")
+
+        // Close Settings -> didBecomeActive must not trigger loginManager.refresh() while hidden.
+        controller.close()
+        currentLoginStatus = .notRegistered
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        XCTAssertEqual(loginRefreshCalls, loginCallsAfterOpen + 1, "Closed Settings must not refresh loginManager on didBecomeActiveNotification")
+        XCTAssertTrue(loginManager.isEnabled)
     }
 
     // =========================================================================

@@ -454,30 +454,41 @@ public final class DeckStore: ObservableObject {
         guard !Task.isCancelled, t3AvailabilityGeneration == generation else { return }
         guard t3Availability != next else { return }
 
+        var resolvedHosts: ResolvedSnapshotHosts?
+        while let snapshot = engine.lastSnapshot {
+            let capturedResGen = hostResolutionGeneration
+            let targetEnabled = preferences.isT3Enabled(detectedAvailable: next.isAvailable)
+            let resolver = hostResolver
+            let candidate = await HostBackgroundExecutor.run {
+                resolver.resolveHosts(for: snapshot, t3Enabled: targetEnabled)
+            }
+            guard !Task.isCancelled, t3AvailabilityGeneration == generation else { return }
+            guard t3Availability != next else { return }
+            if hostResolutionGeneration == capturedResGen
+                && preferences.isT3Enabled(detectedAvailable: next.isAvailable) == targetEnabled {
+                resolvedHosts = candidate
+                break
+            }
+        }
+
+        guard !Task.isCancelled, t3AvailabilityGeneration == generation else { return }
+        guard t3Availability != next else { return }
+
         let previousEnabled = isT3Enabled
         t3Availability = next
         let currentEnabled = isT3Enabled
         if !currentEnabled {
             hostActionCoordinator.cancel()
         }
+        if resolvedHosts != nil {
+            hostResolutionTask?.cancel()
+            hostResolutionTask = nil
+            contextReapplyTask?.cancel()
+            contextReapplyTask = nil
+            hostResolutionGeneration &+= 1
+        }
         syncPreferencesSlice()
         syncCommandGateSlice()
-
-        var resolvedHosts: ResolvedSnapshotHosts?
-        if let snapshot = engine.lastSnapshot {
-            hostResolutionTask?.cancel()
-            contextReapplyTask?.cancel()
-            hostResolutionGeneration &+= 1
-            let resGen = hostResolutionGeneration
-            let resolver = hostResolver
-            resolvedHosts = await HostBackgroundExecutor.run {
-                resolver.resolveHosts(for: snapshot, t3Enabled: currentEnabled)
-            }
-            guard !Task.isCancelled, t3AvailabilityGeneration == generation else { return }
-            if hostResolutionGeneration != resGen {
-                resolvedHosts = nil
-            }
-        }
 
         let update = engine.reapplyContext(
             hosts: resolvedHosts,

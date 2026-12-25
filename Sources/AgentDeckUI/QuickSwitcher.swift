@@ -79,8 +79,8 @@ public final class QuickSwitcherModel: ObservableObject, DisplaySurface {
             .map(\.anchors)
             .removeDuplicates()
             .dropFirst()
-            .sink { [weak self] _ in
-                self?.rebuildResults()
+            .sink { [weak self] anchors in
+                self?.rebuildResults(anchors: anchors)
             }
     }
 
@@ -159,8 +159,8 @@ public final class QuickSwitcherModel: ObservableObject, DisplaySurface {
 
     // MARK: - Search & Ranking
 
-    private func rebuildResults() {
-        let anchors = store.preferencesSlice.preferences.anchors
+    private func rebuildResults(anchors overrideAnchors: [DeckAnchor]? = nil) {
+        let anchors = overrideAnchors ?? store.preferencesSlice.preferences.anchors
         let matcher = DeckAnchorMatcher()
         let tokens = query
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -634,32 +634,16 @@ struct QuickSwitcherView: View {
         .padding(.vertical, 12)
     }
 
-    private var emptyResultsTitle: String {
-        if !model.snapshot.sessions.isEmpty { return "没有匹配的会话" }
-        if model.snapshot.hasMonitorError { return "会话同步失败" }
-        return model.store.monitorStatusSlice.lastRefresh == nil ? "正在同步会话…" : "暂无活跃会话"
-    }
-
     private var resultsList: some View {
         Group {
             if model.results.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "sparkle.magnifyingglass")
-                        .font(.system(size: 22))
-                        .foregroundStyle(DeckPalette.textTertiary)
-                    Text(emptyResultsTitle)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(DeckPalette.textPrimary)
-                    if model.scope == .unboundOnly && !model.snapshot.sessions.isEmpty {
-                        Button("切换到全部（⇥）") {
-                            model.scope = .all
-                        }
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(DeckPalette.accent)
-                        .buttonStyle(.plain)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                QuickSwitcherEmptyStateView(
+                    monitorStatusSlice: model.store.monitorStatusSlice,
+                    hasSessions: !model.snapshot.sessions.isEmpty,
+                    hasMonitorError: model.snapshot.hasMonitorError,
+                    isUnboundScope: model.scope == .unboundOnly,
+                    onSwitchToAll: { model.scope = .all }
+                )
             } else {
                 ScrollViewReader { proxy in
                     ScrollView(.vertical, showsIndicators: true) {
@@ -779,6 +763,38 @@ struct QuickSwitcherView: View {
         .foregroundStyle(DeckPalette.textTertiary)
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
+    }
+}
+
+private struct QuickSwitcherEmptyStateView: View {
+    @ObservedObject var monitorStatusSlice: MonitorStatusSlice
+    let hasSessions: Bool
+    let hasMonitorError: Bool
+    let isUnboundScope: Bool
+    let onSwitchToAll: () -> Void
+
+    private var title: String {
+        if hasSessions { return "没有匹配的会话" }
+        if hasMonitorError { return "会话同步失败" }
+        return monitorStatusSlice.lastRefresh == nil ? "正在同步会话…" : "暂无活跃会话"
+    }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "sparkle.magnifyingglass")
+                .font(.system(size: 22))
+                .foregroundStyle(DeckPalette.textTertiary)
+            Text(title)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(DeckPalette.textPrimary)
+            if isUnboundScope && hasSessions {
+                Button("切换到全部（⇥）", action: onSwitchToAll)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(DeckPalette.accent)
+                    .buttonStyle(.plain)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 

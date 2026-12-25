@@ -7,7 +7,6 @@ struct LightingView: View {
     @Environment(\.colorScheme) private var scheme
     let store: DeckStore
     @ObservedObject private var preferencesSlice: DeckPreferencesSlice
-    @ObservedObject private var feedbackBannerSlice: FeedbackBannerSlice
     @StateObject private var localPreview = LocalAmbientPreviewModel()
     @StateObject private var lightingDraft: DebouncedPreferenceDraft<AmbientLightingConfig>
     @State private var showFineTransition = false
@@ -17,7 +16,6 @@ struct LightingView: View {
     init(store: DeckStore) {
         self.store = store
         self.preferencesSlice = store.preferencesSlice
-        self.feedbackBannerSlice = store.feedbackBannerSlice
         _lightingDraft = StateObject(wrappedValue: DebouncedPreferenceDraft(
             initialValue: store.preferencesSlice.preferences.lighting,
             debounceInterval: .milliseconds(220),
@@ -196,10 +194,14 @@ struct LightingView: View {
     private var masterSection: some View {
         StudioSectionCard(
             "MADE90 顶部 201 颗灯带",
-            subtitle: store.surfaceSnapshot.keyboardLightStatus == .waiting
-                ? feedbackBannerSlice.ambientMessage
-                : "仅控制 MelGeek MADE90 键盘灯光，独立于 Mac 屏幕顶部灯带。",
-            icon: "dial.medium.fill"
+            icon: "dial.medium.fill",
+            subtitleContent: {
+                Made90KeyboardLightSubtitleView(
+                    surface: store.dashboardSurface,
+                    feedbackBannerSlice: store.feedbackBannerSlice,
+                    defaultSubtitle: "仅控制 MelGeek MADE90 键盘灯光，独立于 Mac 屏幕顶部灯带。"
+                )
+            }
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 StudioToggleRow(
@@ -376,7 +378,7 @@ struct LightingView: View {
                 set: { value in mutateLighting { $0.keyMatrixEnabled = value } }
             ),
             backgroundColorHex: lighting.keyMatrixBackgroundColor,
-            boundKeyCount: store.surfaceSnapshot.keyColors.count,
+            surface: store.dashboardSurface,
             onSelectPresetHex: { hex in
                 mutateLighting { $0.keyMatrixBackgroundColor = hex }
             },

@@ -5,25 +5,38 @@ import SwiftUI
 
 // MARK: - Shared Studio Container & Panel Chrome
 
+/// Default static subtitle view used by `StudioSectionCard` when given a plain `String?`.
+struct StudioSectionCardSubtitleText: View {
+    let text: String?
+
+    var body: some View {
+        if let text {
+            Text(text)
+                .font(.system(size: 11.5))
+                .foregroundStyle(DeckPalette.textSecondary)
+        }
+    }
+}
+
 /// Full-width modern Studio Card replacing legacy macOS GroupBox containers.
-struct StudioSectionCard<Trailing: View, Content: View>: View {
+struct StudioSectionCard<Subtitle: View, Trailing: View, Content: View>: View {
     @Environment(\.colorScheme) private var scheme
     let title: String
-    var subtitle: String? = nil
     var icon: String? = nil
+    @ViewBuilder var subtitleContent: Subtitle
     @ViewBuilder var trailing: Trailing
     @ViewBuilder var content: Content
 
     init(
         _ title: String,
-        subtitle: String? = nil,
         icon: String? = nil,
+        @ViewBuilder subtitleContent: () -> Subtitle,
         @ViewBuilder trailing: () -> Trailing = { EmptyView() },
         @ViewBuilder content: () -> Content
     ) {
         self.title = title
-        self.subtitle = subtitle
         self.icon = icon
+        self.subtitleContent = subtitleContent()
         self.trailing = trailing()
         self.content = content()
     }
@@ -41,11 +54,7 @@ struct StudioSectionCard<Trailing: View, Content: View>: View {
                     Text(title)
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(DeckPalette.textPrimary)
-                    if let subtitle {
-                        Text(subtitle)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(DeckPalette.textSecondary)
-                    }
+                    subtitleContent
                 }
                 Spacer(minLength: 8)
                 trailing
@@ -66,6 +75,24 @@ struct StudioSectionCard<Trailing: View, Content: View>: View {
         .overlay(SpecularRimBorder(cornerRadius: 14, lineWidth: 0.9, emphasis: 1.0))
         .shadow(color: DeckPalette.contactShadow(for: scheme).opacity(0.55), radius: 1, x: 0, y: 0.5)
         .shadow(color: DeckPalette.cardShadow(for: scheme), radius: scheme == .dark ? 8 : 5, x: 0, y: 2)
+    }
+}
+
+extension StudioSectionCard where Subtitle == StudioSectionCardSubtitleText {
+    init(
+        _ title: String,
+        subtitle: String? = nil,
+        icon: String? = nil,
+        @ViewBuilder trailing: () -> Trailing = { EmptyView() },
+        @ViewBuilder content: () -> Content
+    ) {
+        self.init(
+            title,
+            icon: icon,
+            subtitleContent: { StudioSectionCardSubtitleText(text: subtitle) },
+            trailing: trailing,
+            content: content
+        )
     }
 }
 

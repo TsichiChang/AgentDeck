@@ -2,6 +2,24 @@ import AgentDeckDomain
 import AgentDeckRuntime
 import SwiftUI
 
+/// Narrow leaf observer for MADE90 master-card hardware status subtitle so parent lighting editors
+/// remain insulated from unrelated monitor and feedback ticks.
+struct Made90KeyboardLightSubtitleView: View {
+    @ObservedObject var surface: DashboardSurfaceModel
+    @ObservedObject var feedbackBannerSlice: FeedbackBannerSlice
+    let defaultSubtitle: String
+
+    var body: some View {
+        Text(
+            surface.snapshot.keyboardLightStatus == .waiting
+                ? feedbackBannerSlice.ambientMessage
+                : defaultSubtitle
+        )
+        .font(.system(size: 11.5))
+        .foregroundStyle(DeckPalette.textSecondary)
+    }
+}
+
 /// Shared MADE90 97-key matrix status light card used by both `LightingView` and `SettingsHardwarePane`.
 struct Made90KeyMatrixSectionCard: View {
     static let backgroundPresets: [(title: String, hex: String)] = [
@@ -13,7 +31,7 @@ struct Made90KeyMatrixSectionCard: View {
 
     @Binding var isEnabled: Bool
     let backgroundColorHex: String
-    let boundKeyCount: Int
+    let surface: DashboardSurfaceModel
     let onSelectPresetHex: (String) -> Void
     let onPickCustomHex: (String) -> Void
 
@@ -23,15 +41,7 @@ struct Made90KeyMatrixSectionCard: View {
             subtitle: "关闭按键背光控制或退出应用后，恢复原厂背光。",
             icon: "keyboard.fill",
             trailing: {
-                QuietStatusLabel(
-                    title: isEnabled ? "已绑定 \(boundKeyCount) 个按键" : "原厂背光",
-                    dotColor: isEnabled ? DeckPalette.signalGreen : DeckPalette.textTertiary.opacity(0.45),
-                    textColor: DeckPalette.textSecondary
-                )
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(DeckPalette.surfaceRecessed, in: Capsule())
-                .overlay(Capsule().strokeBorder(DeckPalette.border, lineWidth: 0.75))
+                Made90BoundKeyCountBadge(surface: surface, isEnabled: isEnabled)
             }
         ) {
             VStack(alignment: .leading, spacing: 12) {
@@ -90,5 +100,22 @@ struct Made90KeyMatrixSectionCard: View {
                 }
             }
         }
+    }
+}
+
+private struct Made90BoundKeyCountBadge: View {
+    @ObservedObject var surface: DashboardSurfaceModel
+    let isEnabled: Bool
+
+    var body: some View {
+        QuietStatusLabel(
+            title: isEnabled ? "已绑定 \(surface.snapshot.keyColors.count) 个按键" : "原厂背光",
+            dotColor: isEnabled ? DeckPalette.signalGreen : DeckPalette.textTertiary.opacity(0.45),
+            textColor: DeckPalette.textSecondary
+        )
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(DeckPalette.surfaceRecessed, in: Capsule())
+        .overlay(Capsule().strokeBorder(DeckPalette.border, lineWidth: 0.75))
     }
 }

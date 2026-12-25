@@ -321,21 +321,13 @@ struct SettingsWorkspacesAndAnchorsPane: View {
                             .background(DeckPalette.inputWell, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(DeckPalette.borderStrong, lineWidth: 0.9))
 
-                        if !store.allProjects.isEmpty {
-                            Menu {
-                                ForEach(store.allProjects) { proj in
-                                    Button("\(proj.name) (\(proj.path))") {
-                                        anchorDraft.applySelectedWorkspace(path: proj.path, suggestedLabel: proj.name)
-                                    }
-                                }
-                            } label: {
-                                Image(systemName: "folder")
-                                    .font(.system(size: 11.5))
+                        SettingsAnchorWorkspaceQuickPickMenu(
+                            surface: store.dashboardSurface,
+                            preferencesSlice: preferencesSlice,
+                            onSelectProject: { proj in
+                                anchorDraft.applySelectedWorkspace(path: proj.path, suggestedLabel: proj.name)
                             }
-                            .menuStyle(.button)
-                            .buttonStyle(DeckSecondaryButtonStyle(compact: true))
-                            .help("选择已有工作区")
-                        }
+                        )
 
                         Button("浏览…") {
                             let panel = NSOpenPanel()
@@ -512,6 +504,45 @@ struct SettingsWorkspacesAndAnchorsPane: View {
 }
 
 // MARK: - Narrow Surface Observers for Anchor Live State
+
+private struct SettingsAnchorWorkspaceQuickPickMenu: View {
+    @ObservedObject var surface: DashboardSurfaceModel
+    @ObservedObject var preferencesSlice: DeckPreferencesSlice
+    let onSelectProject: (DeckProject) -> Void
+
+    private var projects: [DeckProject] {
+        var result = preferencesSlice.preferences.projects
+        var seen = Set(result.map(\.path))
+        if preferencesSlice.isT3Enabled && preferencesSlice.preferences.watchAllT3Projects {
+            for project in preferencesSlice.discoveredProjects where seen.insert(project.path).inserted {
+                result.append(project)
+            }
+        }
+        for session in surface.snapshot.sessions where seen.insert(session.project.path).inserted {
+            result.append(session.project)
+        }
+        return result
+    }
+
+    var body: some View {
+        let allProjects = projects
+        if !allProjects.isEmpty {
+            Menu {
+                ForEach(allProjects) { proj in
+                    Button("\(proj.name) (\(proj.path))") {
+                        onSelectProject(proj)
+                    }
+                }
+            } label: {
+                Image(systemName: "folder")
+                    .font(.system(size: 11.5))
+            }
+            .menuStyle(.button)
+            .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+            .help("选择已有工作区")
+        }
+    }
+}
 
 private struct SettingsAddSessionAnchorMenu: View {
     @ObservedObject var surface: DashboardSurfaceModel

@@ -1,6 +1,7 @@
 import AgentDeckDomain
 import AgentDeckRuntime
 import AppKit
+import Combine
 import ServiceManagement
 import SwiftUI
 
@@ -187,18 +188,32 @@ final class LaunchAtLoginManager: ObservableObject {
     @Published private(set) var requiresApproval: Bool = false
     @Published private(set) var statusNote: String?
 
+    private let statusProvider: () -> SMAppService.Status
+
+    init(statusProvider: @escaping () -> SMAppService.Status = { SMAppService.mainApp.status }) {
+        self.statusProvider = statusProvider
+    }
+
     func refresh() {
-        let status = SMAppService.mainApp.status
+        let status = statusProvider()
+        let nextEnabled: Bool
+        let nextRequiresApproval: Bool
         switch status {
         case .enabled:
-            isEnabled = true
-            requiresApproval = false
+            nextEnabled = true
+            nextRequiresApproval = false
         case .requiresApproval:
-            isEnabled = true
-            requiresApproval = true
+            nextEnabled = true
+            nextRequiresApproval = true
         default:
-            isEnabled = false
-            requiresApproval = false
+            nextEnabled = false
+            nextRequiresApproval = false
+        }
+        if isEnabled != nextEnabled {
+            isEnabled = nextEnabled
+        }
+        if requiresApproval != nextRequiresApproval {
+            requiresApproval = nextRequiresApproval
         }
     }
 
@@ -231,16 +246,17 @@ package final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let permissions: DeckPermissionsMonitor
     private let hotkeyCenter: HotkeyCenter
     private let navigation = SettingsNavigationState()
-    private let loginManager = LaunchAtLoginManager()
+    private let loginManager: LaunchAtLoginManager
     private let harnessOnboarding: HarnessOnboardingController
     private let updater: AppUpdater
     private let visibility = DeckWindowVisibility(isVisible: false)
     private let onOpenQuickSwitcher: () -> Void
     private let onOpenLighting: () -> Void
+    private var appDidBecomeActiveCancellable: AnyCancellable?
     private var window: NSWindow?
     package var onVisibilityChanged: ((Bool) -> Void)?
 
-    package init(
+    package convenience init(
         store: DeckStore,
         permissions: DeckPermissionsMonitor,
         hotkeyCenter: HotkeyCenter,
@@ -249,14 +265,49 @@ package final class SettingsWindowController: NSObject, NSWindowDelegate {
         onOpenQuickSwitcher: @escaping () -> Void = {},
         onOpenLighting: @escaping () -> Void
     ) {
+        self.init(
+            store: store,
+            permissions: permissions,
+            hotkeyCenter: hotkeyCenter,
+            harnessOnboarding: harnessOnboarding,
+            updater: updater,
+            loginManager: LaunchAtLoginManager(),
+            notificationCenter: .default,
+            onOpenQuickSwitcher: onOpenQuickSwitcher,
+            onOpenLighting: onOpenLighting
+        )
+    }
+
+    init(
+        store: DeckStore,
+        permissions: DeckPermissionsMonitor,
+        hotkeyCenter: HotkeyCenter,
+        harnessOnboarding: HarnessOnboardingController,
+        updater: AppUpdater,
+        loginManager: LaunchAtLoginManager,
+        notificationCenter: NotificationCenter = .default,
+        onOpenQuickSwitcher: @escaping () -> Void = {},
+        onOpenLighting: @escaping () -> Void
+    ) {
         self.store = store
         self.permissions = permissions
         self.hotkeyCenter = hotkeyCenter
         self.harnessOnboarding = harnessOnboarding
         self.updater = updater
+        self.loginManager = loginManager
         self.onOpenQuickSwitcher = onOpenQuickSwitcher
         self.onOpenLighting = onOpenLighting
         super.init()
+        appDidBecomeActiveCancellable = notificationCenter
+            .publisher(for: NSApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in
+                self?.handleApplicationDidBecomeActive()
+            }
+    }
+
+    private func handleApplicationDidBecomeActive() {
+        guard let window, window.isVisible, !window.isMiniaturized else { return }
+        loginManager.refresh()
     }
 
     package var isVisible: Bool { visibility.isVisible }

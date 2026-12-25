@@ -6,8 +6,6 @@ import SwiftUI
 // MARK: - Pane 1: General & Menu Bar
 
 struct SettingsGeneralPane: View {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorScheme) private var scheme
     let store: DeckStore
     @ObservedObject private var preferencesSlice: DeckPreferencesSlice
     @ObservedObject var navigation: SettingsNavigationState
@@ -57,27 +55,17 @@ struct SettingsGeneralPane: View {
                 "菜单栏样式",
                 icon: "menubar.rectangle"
             ) {
-                let status = MenuBarStatusSignature(snapshot: store.surfaceSnapshot)
-                VStack(spacing: 10) {
-                    HStack(alignment: .top, spacing: 8) {
-                        ForEach(MenuBarDisplayStyle.allCases) { style in
-                            menuBarStyleCard(style, status: status)
-                        }
+                SettingsMenuBarStyleSectionContent(
+                    surface: store.dashboardSurface,
+                    menuBarStyle: preferences.menuBarStyle,
+                    menuBarLighting: preferences.menuBarLighting,
+                    onSelectStyle: { style in
+                        _ = store.edit(.menuBarStyle(style))
+                    },
+                    onConfigureLightBar: {
+                        navigation.navigate(to: .menuBarLight, highlight: "menubar-light")
                     }
-                    .fixedSize(horizontal: false, vertical: true)
-                    if preferences.menuBarStyle == .lightBar {
-                        HStack {
-                            Text(lightBarHint(status))
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(DeckPalette.textSecondary)
-                            Spacer(minLength: 4)
-                            Button("配置 Mac 顶部灯带…") {
-                                navigation.navigate(to: .menuBarLight, highlight: "menubar-light")
-                            }
-                            .buttonStyle(DeckSecondaryButtonStyle(compact: true))
-                        }
-                    }
-                }
+                )
             }
             .settingsSearchHighlight(["menubar-style"], highlightedID: navigation.highlightedEntryID)
 
@@ -429,6 +417,38 @@ struct SettingsGeneralPane: View {
             .padding(6)
         }
     }
+}
+
+private struct SettingsMenuBarStyleSectionContent: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorScheme) private var scheme
+    @ObservedObject var surface: DashboardSurfaceModel
+    let menuBarStyle: MenuBarDisplayStyle
+    let menuBarLighting: AmbientLightingConfig
+    let onSelectStyle: (MenuBarDisplayStyle) -> Void
+    let onConfigureLightBar: () -> Void
+
+    var body: some View {
+        let status = MenuBarStatusSignature(snapshot: surface.snapshot)
+        VStack(spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                ForEach(MenuBarDisplayStyle.allCases) { style in
+                    menuBarStyleCard(style, status: status)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            if menuBarStyle == .lightBar {
+                HStack {
+                    Text(lightBarHint(status))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(DeckPalette.textSecondary)
+                    Spacer(minLength: 4)
+                    Button("配置 Mac 顶部灯带…", action: onConfigureLightBar)
+                        .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                }
+            }
+        }
+    }
 
     private func lightBarHint(_ status: MenuBarStatusSignature) -> String {
         if reduceTransparency { return "系统已开启“降低透明度”，改用光点和计数。" }
@@ -439,10 +459,10 @@ struct SettingsGeneralPane: View {
     }
 
     private func menuBarStyleCard(_ style: MenuBarDisplayStyle, status: MenuBarStatusSignature) -> some View {
-        let selected = preferences.menuBarStyle == style
+        let selected = menuBarStyle == style
         let (tone, count) = status.indicator
         let previewTone: MenuBarSemanticTone = count > 0 ? tone : .running
-        let previewLight = MenuBarLight(tone: previewTone, lighting: preferences.menuBarLighting)
+        let previewLight = MenuBarLight(tone: previewTone, lighting: menuBarLighting)
         let tint = Color(deckHex: previewLight?.rule.color ?? "2484FF")
 
         return SelectableOptionCard(
@@ -452,7 +472,7 @@ struct SettingsGeneralPane: View {
             verticalPadding: 8.5,
             expandHeight: true
         ) {
-            _ = store.edit(.menuBarStyle(style))
+            onSelectStyle(style)
         } content: {
             VStack(alignment: .leading, spacing: 7) {
                 // Realistic mini macOS Menu Bar slice preview
@@ -544,7 +564,6 @@ struct SettingsGeneralPane: View {
 struct SettingsHardwarePane: View {
     let store: DeckStore
     @ObservedObject private var preferencesSlice: DeckPreferencesSlice
-    @ObservedObject private var feedbackBannerSlice: FeedbackBannerSlice
     @ObservedObject var navigation: SettingsNavigationState
     let openLighting: () -> Void
 
@@ -556,7 +575,6 @@ struct SettingsHardwarePane: View {
     ) {
         self.store = store
         self.preferencesSlice = store.preferencesSlice
-        self.feedbackBannerSlice = store.feedbackBannerSlice
         self.navigation = navigation
         self.openLighting = openLighting
     }
@@ -569,10 +587,14 @@ struct SettingsHardwarePane: View {
         VStack(alignment: .leading, spacing: 14) {
             StudioSectionCard(
                 "MADE90 顶部 201 颗灯带",
-                subtitle: store.surfaceSnapshot.keyboardLightStatus == .waiting
-                    ? feedbackBannerSlice.ambientMessage
-                    : "仅作用于 MelGeek MADE90 键盘，独立于 Mac 屏幕顶部灯带。",
-                icon: "sparkles"
+                icon: "sparkles",
+                subtitleContent: {
+                    Made90KeyboardLightSubtitleView(
+                        surface: store.dashboardSurface,
+                        feedbackBannerSlice: store.feedbackBannerSlice,
+                        defaultSubtitle: "仅作用于 MelGeek MADE90 键盘，独立于 Mac 屏幕顶部灯带。"
+                    )
+                }
             ) {
                 VStack(alignment: .leading, spacing: 11) {
                     StudioToggleRow(
@@ -632,7 +654,7 @@ struct SettingsHardwarePane: View {
                     set: { value in store.edit(.keyMatrixEnabled(value)) }
                 ),
                 backgroundColorHex: preferences.lighting.keyMatrixBackgroundColor,
-                boundKeyCount: store.surfaceSnapshot.keyColors.count,
+                surface: store.dashboardSurface,
                 onSelectPresetHex: { hex in
                     _ = store.edit(.keyMatrixBackgroundColor(hex))
                 },
