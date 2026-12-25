@@ -441,15 +441,43 @@ public struct AgentMonitorRuntimeSync: Sendable {
             && isDir.boolValue
     }
 
-    private func runtimeManifest(in directory: URL) throws -> (stamp: String, files: Set<String>) {
+    func runtimeManifest(in directory: URL) throws -> (stamp: String, files: Set<String>) {
         let fm = FileManager.default
         let baseStandardized = directory.resolvingSymlinksInPath().standardizedFileURL
         let basePrefix = baseStandardized.path.hasSuffix("/") ? baseStandardized.path : (baseStandardized.path + "/")
 
         var relativeFiles = Set<String>()
-        if fm.fileExists(atPath: baseStandardized.appendingPathComponent("package.json").path) {
-            relativeFiles.insert("package.json")
+        func insertRegularFileIfPresent(_ relativePath: String) {
+            var isDir: ObjCBool = false
+            let fullPath = baseStandardized.appendingPathComponent(relativePath).path
+            if fm.fileExists(atPath: fullPath, isDirectory: &isDir), !isDir.boolValue {
+                relativeFiles.insert(relativePath)
+            }
         }
+
+        // Hash top-level package manifest + npm lockfiles so dependency upgrades trigger clean sync.
+        for manifestRel in ["package.json", "package-lock.json", "node_modules/.package-lock.json"] {
+            insertRegularFileIfPresent(manifestRel)
+        }
+
+        // Also hash direct and scoped `node_modules/*/package.json` version metadata when present
+        // (shallow 1-2 level scan so dependency bumps without lockfile edits still invalidate the stamp).
+        let nodeModulesURL = baseStandardized.appendingPathComponent("node_modules", isDirectory: true)
+        if let topEntries = try? fm.contentsOfDirectory(atPath: nodeModulesURL.path) {
+            for entry in topEntries where !entry.hasPrefix(".") {
+                if entry.hasPrefix("@") {
+                    let scopeURL = nodeModulesURL.appendingPathComponent(entry, isDirectory: true)
+                    if let scopedEntries = try? fm.contentsOfDirectory(atPath: scopeURL.path) {
+                        for scoped in scopedEntries where !scoped.hasPrefix(".") {
+                            insertRegularFileIfPresent("node_modules/\(entry)/\(scoped)/package.json")
+                        }
+                    }
+                } else {
+                    insertRegularFileIfPresent("node_modules/\(entry)/package.json")
+                }
+            }
+        }
+
         if let rootEntries = try? fm.contentsOfDirectory(atPath: baseStandardized.path) {
             for item in rootEntries where item.hasPrefix("agentdeck-") && item.hasSuffix(".mjs") {
                 relativeFiles.insert(item)

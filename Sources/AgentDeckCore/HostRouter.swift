@@ -1,4 +1,3 @@
-import AppKit
 import Foundation
 
 public struct HostCommandResult: Equatable, Sendable {
@@ -682,25 +681,12 @@ public struct MacHostExecutionBackend: HostExecutionBackend {
 
     @MainActor
     public func openURL(_ url: URL, applicationBundleIdentifier: String?) async -> Bool {
-        if let bundleId = applicationBundleIdentifier?.nonEmptyTrimmed {
-            guard let appURL = Self.resolveAppURL(bundleIdentifier: bundleId) else {
-                return false
-            }
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = true
-            do {
-                _ = try await NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: config)
-                return true
-            } catch {
-                return false
-            }
-        }
-        return NSWorkspace.shared.open(url)
+        await MacAppActivation.openURL(url, applicationBundleIdentifier: applicationBundleIdentifier)
     }
 
     @MainActor
     public func activateApplication(bundleIdentifier: String) async -> Bool {
-        await Self.activateApplication(
+        await MacAppActivation.activateApplication(
             bundleIdentifier: bundleIdentifier,
             fallbackAppURL: nil,
             waitUntilFrontmost: false
@@ -708,112 +694,12 @@ public struct MacHostExecutionBackend: HostExecutionBackend {
     }
 
     @MainActor
-    static func activateApplication(
-        bundleIdentifier: String,
-        fallbackAppURL: URL? = nil,
-        waitUntilFrontmost: Bool = false
-    ) async -> Bool {
-        if waitUntilFrontmost,
-           isApplicationFrontmost(bundleIdentifier: bundleIdentifier),
-           findRunningApp(bundleIdentifier: bundleIdentifier)?.isHidden != true {
-            return true
-        }
-        let running = findRunningApp(bundleIdentifier: bundleIdentifier)
-        let wasRunning = running != nil
-        var launchedOrActivated = false
-        if let running {
-            running.unhide()
-            if let appURL = running.bundleURL {
-                let config = NSWorkspace.OpenConfiguration()
-                config.activates = true
-                if (try? await NSWorkspace.shared.openApplication(at: appURL, configuration: config)) != nil {
-                    launchedOrActivated = true
-                }
-            }
-            if !launchedOrActivated {
-                launchedOrActivated = running.activate()
-            }
-        } else if let appURL = fallbackAppURL ?? resolveAppURL(bundleIdentifier: bundleIdentifier) {
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = true
-            launchedOrActivated = (try? await NSWorkspace.shared.openApplication(at: appURL, configuration: config)) != nil
-        } else {
-            return false
-        }
-
-        guard waitUntilFrontmost else {
-            return launchedOrActivated
-        }
-        let maxWaitMs = wasRunning ? 700 : 1500
-        let deadline = ContinuousClock.now.advanced(by: .milliseconds(maxWaitMs))
-        while !isApplicationFrontmost(bundleIdentifier: bundleIdentifier) && ContinuousClock.now < deadline {
-            try? await Task.sleep(for: .milliseconds(25))
-        }
-        if isApplicationFrontmost(bundleIdentifier: bundleIdentifier) {
-            try? await Task.sleep(for: .milliseconds(55))
-        }
-        return isApplicationFrontmost(bundleIdentifier: bundleIdentifier)
-    }
-
-    @MainActor
     public func resolveApplicationBundleIdentifier(forPID pid: Int) -> String? {
-        var targetBundleId: String?
-        DarwinProcessAncestry.walk(startingAt: pid, maxDepth: 12) { current in
-            if let running = NSRunningApplication(processIdentifier: pid_t(current)),
-               let bundleId = running.bundleIdentifier?.nonEmptyTrimmed {
-                targetBundleId = bundleId
-                return nil
-            }
-            return DarwinProcessAncestry.parentPID(of: current)
-        }
-        return targetBundleId
+        MacAppActivation.resolveApplicationBundleIdentifier(forPID: pid)
     }
 
     @MainActor
     public func activateApplication(pid: Int) async -> Bool {
-        guard let targetBundleId = resolveApplicationBundleIdentifier(forPID: pid) else { return false }
-        return await activateApplication(bundleIdentifier: targetBundleId)
-    }
-
-    @MainActor
-    static func matchesApplication(_ app: NSRunningApplication, bundleIdentifier: String) -> Bool {
-        if app.bundleIdentifier == bundleIdentifier {
-            return true
-        }
-        if let descriptor = HostDescriptor.descriptor(matchingBundleIdentifier: bundleIdentifier) {
-            if descriptor.matchesBundleIdentifier(app.bundleIdentifier)
-                || descriptor.matchesAppName(app.localizedName) {
-                return true
-            }
-        }
-        return (app.bundleIdentifier ?? "").hasPrefix(bundleIdentifier + ".")
-    }
-
-    @MainActor
-    static func findRunningApp(bundleIdentifier: String) -> NSRunningApplication? {
-        if let exact = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).first {
-            return exact
-        }
-        return NSWorkspace.shared.runningApplications.first {
-            matchesApplication($0, bundleIdentifier: bundleIdentifier)
-        }
-    }
-
-    @MainActor
-    static func isApplicationFrontmost(bundleIdentifier: String) -> Bool {
-        guard let front = NSWorkspace.shared.frontmostApplication else { return false }
-        return matchesApplication(front, bundleIdentifier: bundleIdentifier)
-    }
-
-    @MainActor
-    static func resolveAppURL(bundleIdentifier: String) -> URL? {
-        if let running = findRunningApp(bundleIdentifier: bundleIdentifier),
-           let url = running.bundleURL {
-            return url
-        }
-        if T3Paths.matchesT3BundleIdentifier(bundleIdentifier) {
-            return T3Paths.resolveAppBundleURL()
-        }
-        return NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier)
+        await MacAppActivation.activateApplication(pid: pid)
     }
 }
