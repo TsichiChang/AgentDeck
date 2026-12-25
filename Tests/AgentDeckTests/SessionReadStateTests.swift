@@ -36,6 +36,7 @@ final class SessionReadStateTests: XCTestCase {
         original.ingestSnapshot(empty)
         original.ingestSnapshot(snapshot)
         XCTAssertEqual(original.attentionQueue.map(\.id), [unread.sessionId])
+        original.flushPersistence()
 
         let reopened = DeckStore(persistence: preferences, defaultProject: nil)
         reopened.ingestSnapshot(empty)
@@ -68,6 +69,7 @@ final class SessionReadStateTests: XCTestCase {
         store.ingestSnapshot(snapshot)
         XCTAssertEqual(store.finishedCount, 1)
         store.acknowledgeSession(row.sessionId)
+        store.flushPersistence()
         XCTAssertEqual(try Data(contentsOf: preferences.url), settings)
         let records = try JSONDecoder().decode([String: SessionStateWatermark].self, from: Data(contentsOf: readFile))
         XCTAssertEqual(records, [row.sessionId: try XCTUnwrap(store.sessions.first).watermark])
@@ -116,6 +118,7 @@ final class SessionReadStateTests: XCTestCase {
         let read = try XCTUnwrap(store.sessions.first { $0.id == agy.sessionId })
         XCTAssertEqual(read.state, .finished)
         XCTAssertEqual(read.effectiveAttentionState, .idle)
+        store.flushPersistence()
 
         let reopened = DeckStore(persistence: preferences, defaultProject: nil)
         reopened.ingestSnapshot(snapshot)
@@ -350,6 +353,7 @@ final class SessionReadStateTests: XCTestCase {
         let childUpdate = engine.ingest(snapshot: MonitorSnapshot(capturedAt: finishedAt, sessions: [childRead]))
         XCTAssertEqual(childUpdate.transitionedSessions.map(\.id), ["dsh:root"])
         XCTAssertEqual(engine.finishedCount, 1)
+        XCTAssertNil(childUpdate.dirtyWatermarks)
         XCTAssertTrue(readStore.watermarks.isEmpty)
 
         // Root instance completionRead == true on a new working -> finished transition reconciles in single pass with ZERO notification.
@@ -360,7 +364,8 @@ final class SessionReadStateTests: XCTestCase {
         let rootUpdate = engine.ingest(snapshot: MonitorSnapshot(capturedAt: finishedAt, sessions: [rootRead]))
         XCTAssertTrue(rootUpdate.transitionedSessions.isEmpty)
         XCTAssertEqual(engine.finishedCount, 0)
-        XCTAssertEqual(readStore.watermarks["dsh:root"]?.turnGeneration, 2)
+        XCTAssertEqual(rootUpdate.dirtyWatermarks?["dsh:root"]?.turnGeneration, 2)
+        XCTAssertTrue(readStore.watermarks.isEmpty, "Pure SessionStateEngine must hand off dirty watermarks without synchronous writes")
     }
 
     func testSessionStateEnginePrunesOldestInactiveWatermarksAndSurfacesSaveError() throws {
@@ -378,25 +383,34 @@ final class SessionReadStateTests: XCTestCase {
             )
         }
         let readStore = InMemorySessionReadStateStore(initial: initial)
+        let writer = SerializedReadStateWriter(store: readStore)
         var engine = SessionStateEngine(readStateStore: readStore)
 
         let active = session("codex:active", .codex, state: .finished)
         engine.ingest(snapshot: MonitorSnapshot(capturedAt: finishedAt, sessions: [active]))
         let ack = engine.acknowledge(sessionID: active.sessionId)
         XCTAssertTrue(ack.boardChanged)
-        XCTAssertNil(ack.readStateSaveError)
+        let prunedWatermarks = try XCTUnwrap(ack.dirtyWatermarks)
+        XCTAssertEqual(prunedWatermarks.count, SessionStateEngine.watermarkRetentionLimit)
+        XCTAssertNotNil(prunedWatermarks[active.sessionId])
+        XCTAssertNil(prunedWatermarks["codex:old-0"], "Oldest inactive watermark must be pruned first")
+        XCTAssertNotNil(prunedWatermarks["codex:old-\(SessionStateEngine.watermarkRetentionLimit + 3)"])
+
+        writer.scheduleSave(prunedWatermarks)
+        writer.flush()
+        XCTAssertNil(writer.takeLatestError())
         XCTAssertEqual(readStore.watermarks.count, SessionStateEngine.watermarkRetentionLimit)
         XCTAssertNotNil(readStore.watermarks[active.sessionId])
-        XCTAssertNil(readStore.watermarks["codex:old-0"], "Oldest inactive watermark must be pruned first")
-        XCTAssertNotNil(readStore.watermarks["codex:old-\(SessionStateEngine.watermarkRetentionLimit + 3)"])
 
-        // When persistence fails, in-memory acknowledgement still clears unread state while surfacing the error.
+        // When persistence fails, in-memory acknowledgement still clears unread state while surfacing the error via writer.
         readStore.setSaveFailure(DiskFullError())
         let another = session("claude:err", .claude, state: .error)
         engine.ingest(snapshot: MonitorSnapshot(capturedAt: finishedAt, sessions: [active, another]))
         let failedSave = engine.acknowledge(sessionID: another.sessionId)
         XCTAssertTrue(failedSave.boardChanged)
-        XCTAssertNotNil(failedSave.readStateSaveError)
+        writer.scheduleSave(try XCTUnwrap(failedSave.dirtyWatermarks))
+        writer.flush()
+        XCTAssertNotNil(writer.takeLatestError())
         XCTAssertEqual(engine.errorCount, 0)
         XCTAssertTrue(engine.attentionQueue.isEmpty)
     }

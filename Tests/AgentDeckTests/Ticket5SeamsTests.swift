@@ -431,7 +431,7 @@ final class Ticket5SeamsTests: XCTestCase {
         XCTAssertEqual(backend.openedURLs.last?.url.absoluteString, "codex://threads/cx-native-88")
         XCTAssertEqual(backend.openedURLs.last?.bundleIdentifier, "com.openai.codex")
 
-        // 3. tmux: forwards `-S <socket>`, selects window + pane, switches attached client, and activates outer app
+        // 3. tmux: forwards `-S <socket>`, batches select-window + select-pane + single client switch, and activates outer app
         backend.clearRecorded()
         let tmuxOutcome = await router.jump(
             to: session(
@@ -441,9 +441,16 @@ final class Ticket5SeamsTests: XCTestCase {
             t3Enabled: true
         )
         XCTAssertTrue(tmuxOutcome.didJump)
-        XCTAssertTrue(backend.cliCalls.contains { $0.arguments == ["-S", "/tmp/tmux-501/default", "select-window", "-t", "@3"] })
-        XCTAssertTrue(backend.cliCalls.contains { $0.arguments == ["-S", "/tmp/tmux-501/default", "select-pane", "-t", "%9"] })
-        XCTAssertTrue(backend.cliCalls.contains { $0.arguments == ["-S", "/tmp/tmux-501/default", "switch-client", "-c", "/dev/ttys004", "-t", "work"] })
+        XCTAssertTrue(backend.cliCalls.contains {
+            $0.arguments == [
+                "-S", "/tmp/tmux-501/default",
+                "select-window", "-t", "@3",
+                ";",
+                "select-pane", "-t", "%9",
+                ";",
+                "switch-client", "-c", "/dev/ttys004", "-t", "work"
+            ]
+        })
         XCTAssertEqual(backend.activatedBundles.last, "com.github.wez.wezterm")
 
         // 4. cmux: selects workspace + focuses pane (forwarding CMUX_SOCKET_PATH)

@@ -71,6 +71,83 @@ public final class InMemorySessionReadStateStore: SessionReadStateStoring, @unch
     }
 }
 
+/// Serialized asynchronous background writer for acknowledged session watermarks.
+/// Coalesces superseding snapshots while a write is in flight so rapid acknowledgements
+/// never block `@MainActor` or reorder on disk, and supports synchronous `flush()` on shutdown/tests.
+public final class SerializedReadStateWriter: @unchecked Sendable {
+    private let store: any SessionReadStateStoring
+    private let queue = DispatchQueue(label: "AgentDeck.readstate.writer", qos: .utility)
+    private let lock = NSLock()
+    private var pendingWatermarks: [String: SessionStateWatermark]?
+    private var scheduled = false
+    private var onErrorHandler: (@Sendable (any Error) -> Void)?
+    private var unconsumedError: (any Error)?
+
+    public init(
+        store: any SessionReadStateStoring,
+        onError: (@Sendable (any Error) -> Void)? = nil
+    ) {
+        self.store = store
+        self.onErrorHandler = onError
+    }
+
+    public func setErrorHandler(_ handler: (@Sendable (any Error) -> Void)?) {
+        lock.withLock { onErrorHandler = handler }
+    }
+
+    public func scheduleSave(_ watermarks: [String: SessionStateWatermark]) {
+        let shouldDispatch: Bool = lock.withLock {
+            pendingWatermarks = watermarks
+            if scheduled {
+                return false
+            }
+            scheduled = true
+            return true
+        }
+        guard shouldDispatch else { return }
+        queue.async { [self] in
+            self.drainLoop()
+        }
+    }
+
+    /// Synchronously drains any pending or in-flight watermark writes onto the backing store.
+    public func flush() {
+        queue.sync {
+            self.drainLoop()
+        }
+    }
+
+    /// Consumes and returns the latest background save error (if any) since the previous call.
+    public func takeLatestError() -> (any Error)? {
+        lock.withLock {
+            defer { unconsumedError = nil }
+            return unconsumedError
+        }
+    }
+
+    private func drainLoop() {
+        while true {
+            let next: ([String: SessionStateWatermark], (@Sendable (any Error) -> Void)?)? = lock.withLock {
+                guard let payload = pendingWatermarks else {
+                    scheduled = false
+                    return nil
+                }
+                pendingWatermarks = nil
+                return (payload, onErrorHandler)
+            }
+            guard let (payload, errorHandler) = next else {
+                return
+            }
+            do {
+                try store.save(payload)
+            } catch {
+                lock.withLock { unconsumedError = error }
+                errorHandler?(error)
+            }
+        }
+    }
+}
+
 private enum SessionBoardRevision {
     private static let lock = NSLock()
     private nonisolated(unsafe) static var counter: UInt64 = 0
@@ -177,29 +254,34 @@ public struct SessionBoardState: Equatable, Sendable {
     }
 }
 
-/// Result returned by mutating `SessionStateEngine` operations.
+/// Result returned by pure mutating `SessionStateEngine` operations.
 public struct SessionStateUpdate: Sendable {
     public let state: SessionBoardState
     public let boardChanged: Bool
     public let transitionedSessions: [DeckSession]
+    /// Non-nil when acknowledged watermarks changed during this operation and should be persisted
+    /// asynchronously by the caller (such as `DeckStore`). `SessionStateEngine` itself performs zero disk I/O.
+    public let dirtyWatermarks: [String: SessionStateWatermark]?
     public let readStateSaveError: (any Error)?
 
     public init(
         state: SessionBoardState,
         boardChanged: Bool,
         transitionedSessions: [DeckSession] = [],
+        dirtyWatermarks: [String: SessionStateWatermark]? = nil,
         readStateSaveError: (any Error)? = nil
     ) {
         self.state = state
         self.boardChanged = boardChanged
         self.transitionedSessions = transitionedSessions
+        self.dirtyWatermarks = dirtyWatermarks
         self.readStateSaveError = readStateSaveError
     }
 }
 
-/// Single deep, non-UI engine owning the full Session pipeline:
+/// Single deep, pure, non-UI engine owning the full Session pipeline:
 /// snapshot projection -> persisted/host-visit/root-completionRead reconciliation ->
-/// watermark persistence -> transition deduplication -> global Attention Queue ->
+/// pure watermark dirty-intent emission -> transition deduplication -> global Attention Queue ->
 /// filtered visible board, selection synchronization, and workspace/host/harness counts.
 public struct SessionStateEngine: Sendable {
     public static let watermarkRetentionLimit = 2048
@@ -208,19 +290,17 @@ public struct SessionStateEngine: Sendable {
     public private(set) var harnessCatalog: HarnessCatalog
     public private(set) var lastSnapshot: MonitorSnapshot?
 
-    private let readStateStore: any SessionReadStateStoring
     private var watermarks: [String: SessionStateWatermark]
     private var knownStates: [String: DeckState] = [:]
     private var lastHosts: ResolvedSnapshotHosts = .init()
     private var configuredProjects: [DeckProject] = []
 
     public init(
-        readStateStore: any SessionReadStateStoring = InMemorySessionReadStateStore(),
+        initialWatermarks: [String: SessionStateWatermark] = [:],
         favorites: Set<String> = [],
         harnessCatalog: HarnessCatalog = .bundledDefault
     ) {
-        self.readStateStore = readStateStore
-        self.watermarks = readStateStore.load()
+        self.watermarks = initialWatermarks
         self.harnessCatalog = harnessCatalog
         if !favorites.isEmpty {
             let initial = Self.buildBoardState(
@@ -236,6 +316,18 @@ public struct SessionStateEngine: Sendable {
                 sessionsRevision: SessionBoardRevision.next()
             )
         }
+    }
+
+    public init(
+        readStateStore: any SessionReadStateStoring,
+        favorites: Set<String> = [],
+        harnessCatalog: HarnessCatalog = .bundledDefault
+    ) {
+        self.init(
+            initialWatermarks: readStateStore.load(),
+            favorites: favorites,
+            harnessCatalog: harnessCatalog
+        )
     }
 
     public init(
@@ -376,7 +468,7 @@ public struct SessionStateEngine: Sendable {
         return SessionStateUpdate(state: state, boardChanged: changed)
     }
 
-    /// Marks an unseen `error` or `finished` Session as read and persists its watermark.
+    /// Marks an unseen `error` or `finished` Session as read and returns dirty watermarks for async persistence.
     /// `waiting_input` sessions remain in the `Attention Queue` until the monitor resolves the blocker.
     @discardableResult
     public mutating func acknowledge(sessionID: String) -> SessionStateUpdate {
@@ -388,7 +480,7 @@ public struct SessionStateEngine: Sendable {
         nextSessions[index].hasUnseenError = false
         nextSessions[index].hasUnseenFinished = false
         let watermark = nextSessions[index].watermark
-        let saveError = persistWatermarks([sessionID: watermark], activeSessions: nextSessions)
+        let dirtyWatermarks = mergeAndPruneWatermarks([sessionID: watermark], activeSessions: nextSessions)
         let nextState = Self.buildBoardState(
             sessions: nextSessions,
             projectFilter: state.projectFilter,
@@ -405,7 +497,7 @@ public struct SessionStateEngine: Sendable {
             state: state,
             boardChanged: true,
             transitionedSessions: [],
-            readStateSaveError: saveError
+            dirtyWatermarks: dirtyWatermarks
         )
     }
 
@@ -440,13 +532,13 @@ public struct SessionStateEngine: Sendable {
             }
         }
 
-        var saveError: (any Error)?
+        var dirtyWatermarks: [String: SessionStateWatermark]?
         var didAcknowledge = false
         if acknowledge && (nextSessions[index].hasUnseenError || nextSessions[index].hasUnseenFinished) {
             nextSessions[index].hasUnseenError = false
             nextSessions[index].hasUnseenFinished = false
             didAcknowledge = true
-            saveError = persistWatermarks([sessionID: nextSessions[index].watermark], activeSessions: nextSessions)
+            dirtyWatermarks = mergeAndPruneWatermarks([sessionID: nextSessions[index].watermark], activeSessions: nextSessions)
         }
 
         let nextState = Self.buildBoardState(
@@ -463,7 +555,7 @@ public struct SessionStateEngine: Sendable {
             state: state,
             boardChanged: changed,
             transitionedSessions: [],
-            readStateSaveError: saveError
+            dirtyWatermarks: dirtyWatermarks
         )
     }
 
@@ -616,12 +708,9 @@ public struct SessionStateEngine: Sendable {
             orderedSessions = old + added
         }
 
-        let saveError: (any Error)?
-        if newlyReconciledWatermarks.isEmpty {
-            saveError = nil
-        } else {
-            saveError = persistWatermarks(newlyReconciledWatermarks, activeSessions: orderedSessions)
-        }
+        let dirtyWatermarks: [String: SessionStateWatermark]? = newlyReconciledWatermarks.isEmpty
+            ? nil
+            : mergeAndPruneWatermarks(newlyReconciledWatermarks, activeSessions: orderedSessions)
 
         // Pass 3: Transition detection runs strictly AFTER read/visit reconciliation.
         let transitions = detectTransitions(in: orderedSessions)
@@ -648,7 +737,7 @@ public struct SessionStateEngine: Sendable {
             state: state,
             boardChanged: changed,
             transitionedSessions: transitions,
-            readStateSaveError: saveError
+            dirtyWatermarks: dirtyWatermarks
         )
     }
 
@@ -704,10 +793,10 @@ public struct SessionStateEngine: Sendable {
         return SessionStateUpdate(state: state, boardChanged: changed)
     }
 
-    private mutating func persistWatermarks(
+    private mutating func mergeAndPruneWatermarks(
         _ changes: [String: SessionStateWatermark],
         activeSessions: [DeckSession]
-    ) -> (any Error)? {
+    ) -> [String: SessionStateWatermark]? {
         guard !changes.isEmpty else { return nil }
         watermarks.merge(changes) { _, new in new }
 
@@ -722,12 +811,7 @@ public struct SessionStateEngine: Sendable {
             }
         }
 
-        do {
-            try readStateStore.save(watermarks)
-            return nil
-        } catch {
-            return error
-        }
+        return watermarks
     }
 
     private mutating func detectTransitions(in sessions: [DeckSession]) -> [DeckSession] {

@@ -211,6 +211,9 @@ final class SessionProjectionTests: XCTestCase {
         XCTAssertEqual(engine.attentionQueue.map(\.id), ["claude:s1"])
         XCTAssertEqual(engine.finishedCount, 0)
         XCTAssertEqual(engine.errorCount, 1)
+        let reconciledDirty = try XCTUnwrap(reconciled.dirtyWatermarks)
+        XCTAssertEqual(Set(reconciledDirty.keys), ["codex:s2", "dsh:fork-1"])
+        try readStore.save(reconciledDirty)
         XCTAssertEqual(Set(readStore.watermarks.keys), ["codex:s2", "dsh:fork-1"])
 
         // Filter switches update visibleSessions & selection WITHOUT auto-acknowledging unread state.
@@ -232,6 +235,9 @@ final class SessionProjectionTests: XCTestCase {
         XCTAssertNil(engine.projectFilter)
         XCTAssertNil(engine.hostFilter)
         XCTAssertTrue(engine.attentionQueue.isEmpty)
+        let revealedDirty = try XCTUnwrap(revealed.dirtyWatermarks)
+        XCTAssertEqual(Set(revealedDirty.keys), ["claude:s1", "codex:s2", "dsh:fork-1"])
+        try readStore.save(revealedDirty)
         XCTAssertEqual(Set(readStore.watermarks.keys), ["claude:s1", "codex:s2", "dsh:fork-1"])
 
         // reapplyContext(t3Enabled: false) clears .t3 host filter and drops ended T3 persistent sessions.

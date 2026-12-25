@@ -22,6 +22,7 @@ import SwiftUI
     private var notificationsEnabled = false
     private var notificationAllowed = false
     private var notificationGeneration = 0
+    private var catalogSyncTask: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -32,11 +33,12 @@ import SwiftUI
         store = DeckStore(
             monitor: monitorService,
             t3Host: t3Host,
-            persistence: .standard(),
+            persistence: PreferenceStore.standard(),
             defaultProject: defaultProject,
             hostResolver: HostResolver.live(t3Host: t3Host),
-            hostRouter: HostRouter(),
-            harnessCatalog: monitorRuntime.harnessCatalog
+            hostRouter: HostRouter(t3Host: t3Host),
+            harnessCatalog: monitorRuntime.harnessCatalog,
+            harnessCatalogProvider: { [monitorRuntime] in monitorRuntime.harnessCatalog }
         )
         lastT3AcpScanEnabled = store.isT3Enabled
         monitorService.setT3AcpScanEnabled(store.isT3Enabled)
@@ -77,7 +79,7 @@ import SwiftUI
             harnessOnboarding: HarnessOnboardingController(service: monitorRuntime.makeSetupService()),
             updater: updater,
             onOpenQuickSwitcher: { [weak self] in self?.quickSwitcher.show() },
-            onOpenLighting: { [weak self] in self?.showDashboard(tab: 2) }
+            onOpenLighting: { [weak self] in self?.showDashboard(tab: .lighting) }
         )
 
         menuBar = MenuBarController(
@@ -85,24 +87,24 @@ import SwiftUI
             permissions: permissions,
             updater: updater,
             actions: .init(
-                openDashboard: { [weak self] in self?.showDashboard(tab: 0) },
+                openDashboard: { [weak self] in self?.showDashboard(tab: .dashboard) },
                 openQuickSwitcher: { [weak self] in self?.quickSwitcher.show() },
                 inspectSession: { [weak self] session in
                     guard let self else { return }
                     self.store.selectSession(session.id)
                     self.deckUI.newMode = false
-                    self.showDashboard(tab: 0)
+                    self.showDashboard(tab: .dashboard)
                 },
                 prepareCommand: { [weak self] session, prompt in
                     guard let self else { return }
                     self.store.selectSession(session.id)
                     self.deckUI.newMode = false
                     self.store.prepareSend(prompt)
-                    self.showDashboard(tab: 0)
+                    self.showDashboard(tab: .dashboard)
                 },
                 openSettings: { [weak self] pane in self?.openSettings(pane: pane) },
                 openUpdates: { [weak self] triggerCheck in self?.openUpdates(triggerCheck: triggerCheck) },
-                openLighting: { [weak self] in self?.showDashboard(tab: 2) },
+                openLighting: { [weak self] in self?.showDashboard(tab: .lighting) },
                 quit: { [weak self] in self?.quit() }
             )
         )
@@ -143,7 +145,7 @@ import SwiftUI
         hotkeyCenter.onPresentCommandConfirmation = { [weak self] intent in
             guard let self else { return }
             if self.windowVisibility.isVisible {
-                self.showDashboard(tab: 0)
+                self.showDashboard(tab: .dashboard)
             } else {
                 self.commandConfirmationPanel.present(intent: intent)
             }
@@ -156,6 +158,11 @@ import SwiftUI
         }
         syncWindowVisibility()
         store.startMonitoring()
+        catalogSyncTask = Task { [weak self, monitorRuntime] in
+            guard let prepared = try? await monitorRuntime.prepareAsync() else { return }
+            guard !Task.isCancelled, let self else { return }
+            self.store.updateHarnessCatalog(prepared.harnessCatalog)
+        }
     }
 
     private func setupMainMenu() {
@@ -260,12 +267,12 @@ import SwiftUI
             window.orderOut(nil)
             windowVisibility.update(false)
         } else {
-            showDashboard(tab: 0)
+            showDashboard(tab: .dashboard)
         }
     }
 
-    private func showDashboard(tab: Int? = nil) {
-        if let tab { deckUI.tab = tab }
+    private func showDashboard(tab: DeckTab? = nil) {
+        if let tab { deckUI.tab = tab.rawValue }
         let wasVisible = window.isVisible
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
@@ -350,6 +357,8 @@ import SwiftUI
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ notification: Notification) {
+        catalogSyncTask?.cancel()
+        catalogSyncTask = nil
         updater?.stop()
         quickSwitcher?.close()
         commandConfirmationPanel?.close()

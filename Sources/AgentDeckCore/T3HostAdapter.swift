@@ -482,6 +482,7 @@ public final class T3HostAdapter: @unchecked Sendable {
     private let stateCache = ReadOnlySQLiteSnapshotCache<CachedStateSnapshot>(initialValue: .empty)
     private let statsLock = NSLock()
     private var _databaseOpenCount = 0
+    private var _lastConsumedCatalogGeneration: UInt64 = 0
 
     @MainActor private var promptedAccessibility = false
     @MainActor private var latestShortcutID: UInt64 = 0
@@ -600,6 +601,24 @@ public final class T3HostAdapter: @unchecked Sendable {
         ) ?? candidates.first ?? "/usr/local/bin/t3"
     }
 
+    /// Returns the pinned `executable` override (when explicitly configured) or the resolved
+    /// on-disk `t3` CLI path, returning `nil` if no executable was found.
+    public var resolvedCLIExecutable: String? {
+        if let pinnedExecutable {
+            return pinnedExecutable
+        }
+        if let staticAvailability {
+            return staticAvailability.cliExecutablePath
+        }
+        let env = effectiveEnvironment
+        let candidates = cliSearchPaths ?? T3Paths.cliCandidates(homeDirectory: homeDirectory, environment: env)
+        return T3Paths.resolveCLIExecutable(
+            homeDirectory: homeDirectory,
+            environment: env,
+            explicitCandidates: candidates
+        )
+    }
+
     // MARK: - Local Availability Probing
 
     public func detectAvailability() -> T3AvailabilitySnapshot {
@@ -672,6 +691,7 @@ public final class T3HostAdapter: @unchecked Sendable {
 
     func identityCatalogWithGeneration() -> (catalog: T3IdentityCatalog, generation: UInt64) {
         let loaded = loadStateSnapshot()
+        statsLock.withLock { _lastConsumedCatalogGeneration = loaded.generation }
         return (loaded.value.catalog, loaded.generation)
     }
 
@@ -1018,5 +1038,36 @@ public final class T3HostAdapter: @unchecked Sendable {
             return "无法生成 ⌘\(digit) 键盘事件。"
         }
         return nil
+    }
+}
+
+// MARK: - Host Capability Protocol Conformances
+
+extension T3HostAdapter: HostReadStateProvider {
+    public var hostKind: DeckHostKind { .t3 }
+
+    public var hasVisitChanges: Bool {
+        guard !disableSQLite else { return false }
+        let lastSeen = statsLock.withLock { _lastConsumedCatalogGeneration }
+        return hasChanges(since: lastSeen)
+    }
+
+    public func isMonitoringEnabled(t3Enabled: Bool) -> Bool {
+        t3Enabled
+    }
+}
+
+extension T3HostAdapter: HostActionPerforming {
+    public var isActionAvailable: Bool {
+        detectAvailability().isAvailable
+    }
+
+    public func performAction(_ intent: ActionIntent) async throws -> HostActionReceipt {
+        let receipt = try await perform(intent)
+        return HostActionReceipt(
+            hostKind: .t3,
+            targetSessionId: receipt.threadId,
+            delivery: receipt.delivery
+        )
     }
 }

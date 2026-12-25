@@ -776,15 +776,140 @@ public struct ResolvedSnapshotHosts: Equatable, Sendable {
     }
 }
 
+/// Dedicated off-main, off-cooperative-pool utility executor for blocking host I/O
+/// (SQLite snapshot reads, Darwin `sysctl` process probes, `stat()` checks, and app bundle discovery).
+enum HostBackgroundExecutor {
+    private final class CancelFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+
+        var isCancelled: Bool { lock.withLock { cancelled } }
+        func cancel() { lock.withLock { cancelled = true } }
+    }
+
+    private static let queue = DispatchQueue(
+        label: "AgentDeck.host.io",
+        qos: .utility,
+        attributes: .concurrent
+    )
+
+    /// Executes synchronous blocking host I/O on a dedicated utility GCD queue, keeping
+    /// `@MainActor` and Swift's cooperative thread pool unblocked. Returns `nil` without
+    /// running `work` if the calling task is cancelled before execution begins.
+    static func run<T: Sendable>(
+        _ work: @escaping @Sendable () -> T
+    ) async -> T? {
+        guard !Task.isCancelled else { return nil }
+        let cancelFlag = CancelFlag()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                queue.async {
+                    if cancelFlag.isCancelled {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    continuation.resume(returning: work())
+                }
+            }
+        } onCancel: {
+            cancelFlag.cancel()
+        }
+    }
+}
+
+/// Capability protocol for Host adapters that maintain local read/visit state (such as T3 Code
+/// or Codex Desktop) which can mark finished sessions as read while the monitor stream is quiet.
+public protocol HostReadStateProvider: Sendable {
+    var hostKind: DeckHostKind { get }
+    var hasVisitChanges: Bool { get }
+    func isMonitoringEnabled(t3Enabled: Bool) -> Bool
+}
+
+public extension HostReadStateProvider {
+    func isMonitoringEnabled(t3Enabled: Bool) -> Bool { true }
+}
+
+/// Receipt returned by a `HostActionPerforming` adapter after executing a confirmed `ActionIntent`.
+public struct HostActionReceipt: Equatable, Sendable {
+    public var hostKind: DeckHostKind
+    public var targetSessionId: String?
+    public var delivery: String?
+
+    public init(
+        hostKind: DeckHostKind,
+        targetSessionId: String? = nil,
+        delivery: String? = nil
+    ) {
+        self.hostKind = hostKind
+        self.targetSessionId = targetSessionId?.nonEmptyTrimmed
+        self.delivery = delivery?.nonEmptyTrimmed
+    }
+}
+
+/// Capability protocol for Host adapters supporting optional write/control Host Actions
+/// gated behind `CommandGate` (such as sending a prompt to an existing session or creating a new one).
+public protocol HostActionPerforming: Sendable {
+    var hostKind: DeckHostKind { get }
+    var isActionAvailable: Bool { get }
+    func performAction(_ intent: ActionIntent) async throws -> HostActionReceipt
+}
+
+/// Zero-side-effect `HostActionPerforming` conformance for isolated unit tests and read-only hosts.
+public struct NoopHostActionPerformer: HostActionPerforming {
+    public let hostKind: DeckHostKind
+    public let isActionAvailable: Bool
+    public let defaultTargetSessionId: String?
+
+    public init(
+        hostKind: DeckHostKind = .t3,
+        isActionAvailable: Bool = true,
+        defaultTargetSessionId: String? = nil
+    ) {
+        self.hostKind = hostKind
+        self.isActionAvailable = isActionAvailable
+        self.defaultTargetSessionId = defaultTargetSessionId?.nonEmptyTrimmed
+    }
+
+    public func performAction(_ intent: ActionIntent) async throws -> HostActionReceipt {
+        let fallbackTarget: String? = {
+            if case .existing(let sessionID, _, _) = intent.target {
+                return sessionID
+            }
+            return defaultTargetSessionId
+        }()
+        return HostActionReceipt(
+            hostKind: hostKind,
+            targetSessionId: fallbackTarget,
+            delivery: "noop"
+        )
+    }
+}
+
 public protocol SessionHostResolving: Sendable {
     var hasVisitChanges: Bool { get }
+    func monitoredReadStateHostKinds(t3Enabled: Bool) -> Set<DeckHostKind>
     func setWorkspaceProbeUpdatedHandler(_ handler: (@Sendable () -> Void)?)
     func resolveHosts(for snapshot: MonitorSnapshot, t3Enabled: Bool) -> ResolvedSnapshotHosts
 }
 
 public extension SessionHostResolving {
     var hasVisitChanges: Bool { false }
+    func monitoredReadStateHostKinds(t3Enabled: Bool) -> Set<DeckHostKind> { [] }
     func setWorkspaceProbeUpdatedHandler(_ handler: (@Sendable () -> Void)?) {}
+
+    /// Runs `resolveHosts(for:t3Enabled:)` off `@MainActor` and off Swift's cooperative pool.
+    func resolveHostsAsync(for snapshot: MonitorSnapshot, t3Enabled: Bool) async -> ResolvedSnapshotHosts? {
+        await HostBackgroundExecutor.run {
+            self.resolveHosts(for: snapshot, t3Enabled: t3Enabled)
+        }
+    }
+
+    /// Runs `hasVisitChanges` off `@MainActor` and off Swift's cooperative pool.
+    func checkHasVisitChangesAsync() async -> Bool {
+        await HostBackgroundExecutor.run {
+            self.hasVisitChanges
+        } ?? false
+    }
 }
 
 public struct PassthroughHostResolver: SessionHostResolving {

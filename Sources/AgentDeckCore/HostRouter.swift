@@ -44,6 +44,11 @@ public protocol HostExecutionBackend: Sendable {
     @MainActor func openURL(_ url: URL, applicationBundleIdentifier: String?) async -> Bool
     @MainActor func activateApplication(bundleIdentifier: String) async -> Bool
     @MainActor func activateApplication(pid: Int) async -> Bool
+    @MainActor func resolveApplicationBundleIdentifier(forPID pid: Int) -> String?
+}
+
+public extension HostExecutionBackend {
+    @MainActor func resolveApplicationBundleIdentifier(forPID pid: Int) -> String? { nil }
 }
 
 public protocol HostRouting: Sendable {
@@ -101,10 +106,41 @@ public struct NoopHostRouter: HostRouting {
 /// Deterministic Host router dispatching exclusively via public CLIs and official URL schemes
 /// (strictly zero AppleScript or Accessibility UI element scripting per ADR-0002).
 public struct HostRouter: HostRouting, Sendable {
-    private let backend: any HostExecutionBackend
+    public struct TmuxClient: Equatable, Sendable {
+        public let name: String
+        public let session: String
+        public let pid: Int?
 
-    public init(backend: any HostExecutionBackend = MacHostExecutionBackend()) {
+        public init(name: String, session: String, pid: Int?) {
+            self.name = name
+            self.session = session
+            self.pid = pid
+        }
+    }
+
+    private let backend: any HostExecutionBackend
+    private let t3ExecutableProvider: (@Sendable () -> String?)?
+
+    public init(
+        backend: any HostExecutionBackend = MacHostExecutionBackend(),
+        t3Executable: String? = nil,
+        t3ExecutableProvider: (@Sendable () -> String?)? = nil
+    ) {
         self.backend = backend
+        if let t3ExecutableProvider {
+            self.t3ExecutableProvider = t3ExecutableProvider
+        } else if let t3Executable = t3Executable?.nonEmptyTrimmed {
+            self.t3ExecutableProvider = { t3Executable }
+        } else {
+            self.t3ExecutableProvider = nil
+        }
+    }
+
+    public init(
+        backend: any HostExecutionBackend = MacHostExecutionBackend(),
+        t3Host: T3HostAdapter
+    ) {
+        self.init(backend: backend, t3ExecutableProvider: { t3Host.resolvedCLIExecutable })
     }
 
     @MainActor
@@ -255,6 +291,9 @@ public struct HostRouter: HostRouting, Sendable {
     // MARK: - Specific Host Handlers
 
     private func resolveCLI(for kind: DeckHostKind) -> String? {
+        if kind == .t3, let override = t3ExecutableProvider?()?.nonEmptyTrimmed {
+            return override
+        }
         guard let cli = kind.descriptor.cli else { return nil }
         return backend.resolveExecutable(named: cli.binaryName, candidates: cli.candidatePaths())
     }
@@ -300,6 +339,54 @@ public struct HostRouter: HostRouting, Sendable {
         return .failed(host: .codexDesktop, message: "未能跳转到 Codex Desktop 会话。")
     }
 
+    /// Chooses a single attached tmux client to focus/switch instead of switching every attached client.
+    /// Preference order:
+    /// 1. Client already attached to `targetSessionName` AND matching `outerAppBundleId`
+    /// 2. Client already attached to `targetSessionName` (avoids disrupting other sessions)
+    /// 3. Client matching `outerAppBundleId`
+    /// 4. First attached client
+    public static func selectTmuxClient(
+        clients: [TmuxClient],
+        targetSessionName: String?,
+        outerAppBundleId: String?,
+        bundleIdentifierForPID: (Int) -> String?
+    ) -> (client: TmuxClient, matchedBundleId: String?)? {
+        guard !clients.isEmpty else { return nil }
+        let normalizedOuter = outerAppBundleId?.nonEmptyTrimmed
+
+        func bundleMatchesOuter(_ candidate: String?, outer: String) -> Bool {
+            guard let candidate = candidate?.nonEmptyTrimmed else { return false }
+            if candidate == outer {
+                return true
+            }
+            if let descriptor = HostDescriptor.descriptor(matchingBundleIdentifier: outer) {
+                return descriptor.matchesBundleIdentifier(candidate)
+            }
+            return false
+        }
+
+        let annotated: [(client: TmuxClient, bundleId: String?)] = clients.map { client in
+            let bundleId = client.pid.flatMap(bundleIdentifierForPID)?.nonEmptyTrimmed
+            return (client, bundleId)
+        }
+
+        if let target = targetSessionName?.nonEmptyTrimmed {
+            if let outer = normalizedOuter,
+               let exact = annotated.first(where: { $0.client.session == target && bundleMatchesOuter($0.bundleId, outer: outer) }) {
+                return (exact.client, exact.bundleId)
+            }
+            if let onSession = annotated.first(where: { $0.client.session == target }) {
+                return (onSession.client, onSession.bundleId)
+            }
+        }
+        if let outer = normalizedOuter,
+           let matchingOuter = annotated.first(where: { bundleMatchesOuter($0.bundleId, outer: outer) }) {
+            return (matchingOuter.client, matchingOuter.bundleId)
+        }
+        let fallback = annotated[0]
+        return (fallback.client, fallback.bundleId)
+    }
+
     @MainActor
     private func jumpToTmux(
         paneId: String,
@@ -334,26 +421,7 @@ public struct HostRouter: HostRouting, Sendable {
                 }
             }
 
-            let windowTarget = targetWindowId ?? paneId
-            _ = try await backend.runCLI(
-                executable: exe,
-                arguments: prefix + ["select-window", "-t", windowTarget],
-                environmentOverrides: [:],
-                timeout: 4
-            )
-
-            let paneRes = try await backend.runCLI(
-                executable: exe,
-                arguments: prefix + ["select-pane", "-t", paneId],
-                environmentOverrides: [:],
-                timeout: 4
-            )
-            guard paneRes.exitCode == 0 else {
-                let err = paneRes.stderr.nonEmptyTrimmed ?? "退出码 \(paneRes.exitCode)"
-                return .failed(host: .tmux, message: "tmux 切换窗格失败：\(err)")
-            }
-
-            var detectedClientPID: Int?
+            var clients: [TmuxClient] = []
             let clientsRes = try await backend.runCLI(
                 executable: exe,
                 arguments: prefix + ["list-clients", "-F", "#{client_name}\t#{client_session}\t#{client_pid}"],
@@ -363,29 +431,50 @@ public struct HostRouter: HostRouting, Sendable {
             if clientsRes.exitCode == 0 {
                 for rawLine in clientsRes.stdout.split(whereSeparator: \.isNewline) {
                     let cols = rawLine.split(separator: "\t", omittingEmptySubsequences: false)
-                    guard cols.count >= 2 else { continue }
-                    let clientName = String(cols[0]).nonEmptyTrimmed
-                    let clientSession = String(cols[1]).nonEmptyTrimmed
+                    guard cols.count >= 2,
+                          let clientName = String(cols[0]).nonEmptyTrimmed,
+                          let clientSession = String(cols[1]).nonEmptyTrimmed else { continue }
                     let clientPID = cols.count >= 3 ? Int(cols[2].trimmingCharacters(in: .whitespaces)) : nil
-                    if detectedClientPID == nil {
-                        detectedClientPID = clientPID
-                    }
-                    if let targetSessionName,
-                       let clientName,
-                       clientSession != targetSessionName {
-                        _ = try? await backend.runCLI(
-                            executable: exe,
-                            arguments: prefix + ["switch-client", "-c", clientName, "-t", targetSessionName],
-                            environmentOverrides: [:],
-                            timeout: 4
-                        )
-                    }
+                    clients.append(TmuxClient(name: clientName, session: clientSession, pid: clientPID))
                 }
             }
 
-            if let outerBundle = outerAppBundleId?.nonEmptyTrimmed {
+            let selected = Self.selectTmuxClient(
+                clients: clients,
+                targetSessionName: targetSessionName,
+                outerAppBundleId: outerAppBundleId,
+                bundleIdentifierForPID: { backend.resolveApplicationBundleIdentifier(forPID: $0) }
+            )
+
+            // Batch window selection, pane selection, and (at most one) client switch into a single tmux command.
+            let windowTarget = targetWindowId ?? paneId
+            var batchedArgs = prefix + [
+                "select-window", "-t", windowTarget,
+                ";",
+                "select-pane", "-t", paneId
+            ]
+            if let targetSessionName,
+               let chosenClient = selected?.client,
+               chosenClient.session != targetSessionName {
+                batchedArgs += [";", "switch-client", "-c", chosenClient.name, "-t", targetSessionName]
+            }
+
+            let batchRes = try await backend.runCLI(
+                executable: exe,
+                arguments: batchedArgs,
+                environmentOverrides: [:],
+                timeout: 4
+            )
+            guard batchRes.exitCode == 0 else {
+                let err = batchRes.stderr.nonEmptyTrimmed ?? "退出码 \(batchRes.exitCode)"
+                return .failed(host: .tmux, message: "tmux 切换窗格失败：\(err)")
+            }
+
+            if let matchedBundle = selected?.matchedBundleId {
+                _ = await backend.activateApplication(bundleIdentifier: matchedBundle)
+            } else if let outerBundle = outerAppBundleId?.nonEmptyTrimmed {
                 _ = await backend.activateApplication(bundleIdentifier: outerBundle)
-            } else if let clientPID = detectedClientPID {
+            } else if let clientPID = selected?.client.pid {
                 _ = await backend.activateApplication(pid: clientPID)
             }
 
@@ -667,17 +756,22 @@ public struct MacHostExecutionBackend: HostExecutionBackend {
     }
 
     @MainActor
-    public func activateApplication(pid: Int) async -> Bool {
+    public func resolveApplicationBundleIdentifier(forPID pid: Int) -> String? {
         var targetBundleId: String?
         DarwinProcessAncestry.walk(startingAt: pid, maxDepth: 12) { current in
             if let running = NSRunningApplication(processIdentifier: pid_t(current)),
-               let bundleId = running.bundleIdentifier {
+               let bundleId = running.bundleIdentifier?.nonEmptyTrimmed {
                 targetBundleId = bundleId
                 return nil
             }
             return DarwinProcessAncestry.parentPID(of: current)
         }
-        guard let targetBundleId else { return false }
+        return targetBundleId
+    }
+
+    @MainActor
+    public func activateApplication(pid: Int) async -> Bool {
+        guard let targetBundleId = resolveApplicationBundleIdentifier(forPID: pid) else { return false }
         return await activateApplication(bundleIdentifier: targetBundleId)
     }
 

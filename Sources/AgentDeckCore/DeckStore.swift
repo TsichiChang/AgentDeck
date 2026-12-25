@@ -9,12 +9,32 @@ public final class DeckStore: ObservableObject {
         weak var surface: (any DisplaySurface)?
     }
 
+    private final class AsyncPreferenceErrorBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var latestError: (any Error)?
+
+        func store(_ error: any Error) {
+            lock.withLock { latestError = error }
+        }
+
+        func take() -> (any Error)? {
+            lock.withLock {
+                defer { latestError = nil }
+                return latestError
+            }
+        }
+    }
+
     @Published public private(set) var preferences: DeckPreferences
     @Published public private(set) var t3Availability: T3AvailabilitySnapshot
     @Published public private(set) var discoveredProjects: [DeckProject] = []
     @Published public private(set) var boardState: SessionBoardState = .empty
     @Published public private(set) var surfaceSnapshot: DeckSurfaceSnapshot = .empty
     public let dashboardSurface = DashboardSurfaceModel()
+    public let preferencesSlice: DeckPreferencesSlice
+    public let commandGateSlice: CommandGateSlice
+    public let feedbackBannerSlice: FeedbackBannerSlice
+    public let monitorStatusSlice: MonitorStatusSlice
     public private(set) var keyIndicators: [Made90Key: DeckKeyIndicator] = [:]
 
     public var filter: UUID? {
@@ -50,22 +70,37 @@ public final class DeckStore: ObservableObject {
     public var intent: ActionIntent? { commands.intent }
     @Published public private(set) var errors: [String] = []
     @Published public private(set) var lastRefresh: Date?
-    @Published public var message: String?
-    @Published public var hotkeyMessage: String?
-    @Published public var ambientMessage = "灯带同步已关闭。"
+    @Published public var message: String? {
+        didSet { feedbackBannerSlice.update(message: message) }
+    }
+    @Published public var hotkeyMessage: String? {
+        didSet { feedbackBannerSlice.update(hotkeyMessage: hotkeyMessage) }
+    }
+    @Published public var ambientMessage = "灯带同步已关闭。" {
+        didSet { feedbackBannerSlice.update(ambientMessage: ambientMessage) }
+    }
     public let ambientLive = AmbientLiveState()
 
     private let monitor: any AgentMonitorStreaming
     private let t3Host: T3HostAdapter
+    private let actionPerformers: [DeckHostKind: any HostActionPerforming]
     private let hostResolver: any SessionHostResolving
     private let hostRouter: any HostRouting
-    private let persistence: PreferenceStore
+    private let persistence: any PreferenceStoring
+    private let readStateWriter: SerializedReadStateWriter
+    private let preferenceWriteErrors = AsyncPreferenceErrorBox()
+    private let harnessCatalogProvider: (@Sendable () -> HarnessCatalog)?
     private var engine: SessionStateEngine
     private var monitorTask: Task<Void, Never>?
+    private var hostResolutionTask: Task<Void, Never>?
+    private var contextReapplyTask: Task<Void, Never>?
     private var hostVisitTask: Task<Void, Never>?
     private var discoveredProjectsTask: Task<Void, Never>?
+    private var t3AvailabilityTask: Task<Void, Never>?
     private var monitorTaskGeneration: UInt64 = 0
+    private var hostResolutionGeneration: UInt64 = 0
     private var discoveredProjectsGeneration: UInt64 = 0
+    private var t3AvailabilityGeneration: UInt64 = 0
     private var monitoringRequested = false
     private var ambientHardwareCancellable: AnyCancellable?
     private var lastDesktopWarning: String?
@@ -83,35 +118,79 @@ public final class DeckStore: ObservableObject {
     public init(
         monitor: any AgentMonitorStreaming = NoopAgentMonitorStream(),
         t3Host: T3HostAdapter = .noop(),
-        persistence: PreferenceStore,
+        persistence: any PreferenceStoring,
         defaultProject: String?,
         hostResolver: any SessionHostResolving = PassthroughHostResolver(),
         hostRouter: any HostRouting = NoopHostRouter(),
         readStateStore: (any SessionReadStateStoring)? = nil,
-        harnessCatalog: HarnessCatalog = .bundledDefault
+        harnessCatalog: HarnessCatalog = .bundledDefault,
+        actionPerformers: [any HostActionPerforming]? = nil,
+        harnessCatalogProvider: (@Sendable () -> HarnessCatalog)? = nil
     ) {
         self.monitor = monitor
         self.t3Host = t3Host
+        let performers = actionPerformers ?? [t3Host]
+        self.actionPerformers = Dictionary(
+            performers.map { ($0.hostKind, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
         self.persistence = persistence
         self.hostResolver = hostResolver
         self.hostRouter = hostRouter
-        self.t3Availability = t3Host.detectAvailability()
+        self.harnessCatalogProvider = harnessCatalogProvider
+        let initialT3Availability = t3Host.detectAvailability()
+        self.t3Availability = initialT3Availability
         let loaded = persistence.load(defaultProject: defaultProject)
-        preferences = loaded.value
-        message = loaded.warning
+        let initialPreferences = loaded.value
+        let resolvedReadStateStore: any SessionReadStateStoring = readStateStore
+            ?? persistence.storageURL.map { FileSessionReadStateStore(preferencesURL: $0) }
+            ?? InMemorySessionReadStateStore()
+        self.readStateWriter = SerializedReadStateWriter(store: resolvedReadStateStore)
+
+        let initialT3Enabled = initialPreferences.isT3Enabled(detectedAvailable: initialT3Availability.isAvailable)
+        let initialAvailableHosts = Self.computeAvailableHosts(t3Enabled: initialT3Enabled)
+        self.preferencesSlice = DeckPreferencesSlice(
+            preferences: initialPreferences,
+            availableHosts: initialAvailableHosts,
+            t3Availability: initialT3Availability,
+            discoveredProjects: []
+        )
+        self.commandGateSlice = CommandGateSlice()
+        self.feedbackBannerSlice = FeedbackBannerSlice(
+            message: loaded.warning,
+            hotkeyMessage: nil,
+            ambientMessage: "灯带同步已关闭。"
+        )
+        self.monitorStatusSlice = MonitorStatusSlice()
+
+        self.preferences = initialPreferences
+        self.message = loaded.warning
         self.engine = SessionStateEngine(
-            readStateStore: readStateStore ?? FileSessionReadStateStore(preferencesURL: persistence.url),
-            favorites: loaded.value.favorites,
+            readStateStore: resolvedReadStateStore,
+            favorites: initialPreferences.favorites,
             harnessCatalog: harnessCatalog
         )
         self.boardState = engine.state
+        syncCommandGateSlice()
         surfaceSnapshot = buildSurfaceSnapshot(ambientHardwareActive: false)
         dashboardSurface.render(board: boardState, snapshot: surfaceSnapshot)
         registerSurface(dashboardSurface)
 
+        readStateWriter.setErrorHandler { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.consumePendingPersistenceErrors()
+            }
+        }
+        persistence.setAsyncWriteErrorHandler { [weak self, preferenceWriteErrors] error in
+            preferenceWriteErrors.store(error)
+            Task { @MainActor [weak self] in
+                self?.consumePendingPersistenceErrors()
+            }
+        }
+
         hostResolver.setWorkspaceProbeUpdatedHandler { [weak self] in
             Task { @MainActor [weak self] in
-                self?.reapplyEngineContext(reResolveHosts: true)
+                await self?.reapplyEngineContextAsync(reResolveHosts: true)
             }
         }
 
@@ -126,6 +205,78 @@ public final class DeckStore: ObservableObject {
                     ambientHardwareActiveOverride: (self.preferences.nativeAmbient || self.preferences.lighting.keyMatrixEnabled) && active
                 )
             }
+    }
+
+    private static func computeAvailableHosts(t3Enabled: Bool) -> [DeckHostKind] {
+        DeckHostKind.allCases.filter { kind in
+            kind.supportsEmptyWorkspaceLaunch && (kind != .t3 || t3Enabled)
+        }
+    }
+
+    private func syncPreferencesSlice() {
+        preferencesSlice.update(
+            preferences: preferences,
+            availableHosts: Self.computeAvailableHosts(t3Enabled: isT3Enabled),
+            t3Availability: t3Availability,
+            discoveredProjects: discoveredProjects
+        )
+    }
+
+    private func syncCommandGateSlice() {
+        commandGateSlice.update(
+            intent: commands.intent,
+            isSending: commands.isSending,
+            enabledActionHosts: enabledActionHosts,
+            canUseQuickCommandsOnSelection: canUseQuickCommandsOnSelection,
+            recentActions: commands.recentActions
+        )
+    }
+
+    private func syncMonitorStatusSlice() {
+        let state: MonitorConnectionState
+        if isMonitorConnected {
+            state = .connected
+        } else if let firstError = errors.first {
+            state = .error(firstError)
+        } else if monitoringRequested {
+            state = .connecting
+        } else {
+            state = .disconnected
+        }
+        monitorStatusSlice.update(
+            connectionState: state,
+            lastRefresh: lastRefresh,
+            errors: errors
+        )
+    }
+
+    private func consumePendingPersistenceErrors() {
+        if readStateWriter.takeLatestError() != nil {
+            message = "已读记录保存失败，重启后可能再次提醒。"
+        }
+        if let prefError = preferenceWriteErrors.take() {
+            message = "配置未保存：\(prefError.localizedDescription)"
+        }
+    }
+
+    /// Synchronously drains pending serialized preference and read-state watermark writes.
+    /// Called on app shutdown (`stopMonitoring(synchronously: true)`) and deterministic tests.
+    public func flushPersistence() {
+        persistence.flush()
+        readStateWriter.flush()
+        consumePendingPersistenceErrors()
+    }
+
+    /// Propagates an updated `HarnessCatalog` (for example after `AgentMonitorRuntime.prepareAsync()`
+    /// finishes syncing `Vendor/agent-monitor`) into `SessionStateEngine` and all `DisplaySurface`s.
+    public func updateHarnessCatalog(_ catalog: HarnessCatalog) {
+        guard catalog != engine.harnessCatalog else { return }
+        let update = engine.reapplyContext(
+            harnessCatalog: catalog,
+            autoSort: true
+        )
+        applyEngineReadErrorAndTransitions(update, updateLastRefresh: false)
+        publishBoardUpdate()
     }
 
     // MARK: - DisplaySurface Registration & Broadcast
@@ -285,7 +436,21 @@ public final class DeckStore: ObservableObject {
     }
 
     public var enabledActionHosts: Set<DeckHostKind> {
-        isT3Enabled ? [.t3] : []
+        var enabled = Set<DeckHostKind>()
+        for (kind, performer) in actionPerformers {
+            if let adapter = performer as? T3HostAdapter, adapter === t3Host {
+                if isT3Enabled {
+                    enabled.insert(kind)
+                }
+            } else if kind == .t3 {
+                if preferences.isT3Enabled(detectedAvailable: performer.isActionAvailable) {
+                    enabled.insert(kind)
+                }
+            } else if performer.isActionAvailable {
+                enabled.insert(kind)
+            }
+        }
+        return enabled
     }
 
     public var canCreateNewT3Session: Bool {
@@ -301,16 +466,66 @@ public final class DeckStore: ObservableObject {
         canSendHostAction(to: selection)
     }
 
+    /// Re-probes local T3 installation availability asynchronously off `@MainActor`
+    /// and updates store/slice/board state once complete.
     public func refreshT3Availability() {
-        let previousEnabled = isT3Enabled
-        let next = t3Host.detectAvailability()
+        t3AvailabilityTask?.cancel()
+        t3AvailabilityGeneration &+= 1
+        let generation = t3AvailabilityGeneration
+        t3AvailabilityTask = Task { [weak self] in
+            guard let self else { return }
+            await self.performRefreshT3Availability(generation: generation)
+            if self.t3AvailabilityGeneration == generation {
+                self.t3AvailabilityTask = nil
+            }
+        }
+    }
+
+    /// Awaits an off-`@MainActor` refresh of T3 installation availability and any resulting
+    /// off-`@MainActor` host re-resolution before committing on `@MainActor`.
+    public func refreshT3AvailabilityAsync() async {
+        t3AvailabilityTask?.cancel()
+        t3AvailabilityTask = nil
+        t3AvailabilityGeneration &+= 1
+        let generation = t3AvailabilityGeneration
+        await performRefreshT3Availability(generation: generation)
+    }
+
+    private func performRefreshT3Availability(generation: UInt64) async {
+        let adapter = t3Host
+        guard let next = await HostBackgroundExecutor.run({
+            adapter.detectAvailability()
+        }) else {
+            return
+        }
+        guard !Task.isCancelled, t3AvailabilityGeneration == generation else { return }
         guard t3Availability != next else { return }
+
+        let previousEnabled = isT3Enabled
         t3Availability = next
         let currentEnabled = isT3Enabled
         if !currentEnabled {
             commands.cancel()
         }
-        let resolvedHosts = engine.lastSnapshot.map { hostResolver.resolveHosts(for: $0, t3Enabled: currentEnabled) }
+        syncPreferencesSlice()
+        syncCommandGateSlice()
+
+        var resolvedHosts: ResolvedSnapshotHosts?
+        if let snapshot = engine.lastSnapshot {
+            hostResolutionTask?.cancel()
+            contextReapplyTask?.cancel()
+            hostResolutionGeneration &+= 1
+            let resGen = hostResolutionGeneration
+            let resolver = hostResolver
+            resolvedHosts = await HostBackgroundExecutor.run {
+                resolver.resolveHosts(for: snapshot, t3Enabled: currentEnabled)
+            }
+            guard !Task.isCancelled, t3AvailabilityGeneration == generation else { return }
+            if hostResolutionGeneration != resGen {
+                resolvedHosts = nil
+            }
+        }
+
         let update = engine.reapplyContext(
             hosts: resolvedHosts,
             projects: configuredProjects,
@@ -328,6 +543,7 @@ public final class DeckStore: ObservableObject {
 
     private func publishBoardUpdate() {
         updateHostVisitMonitoring()
+        syncCommandGateSlice()
         let snapshotChanged = updateSurfaceSnapshot()
         dashboardSurface.render(board: boardState, snapshot: surfaceSnapshot)
         if snapshotChanged {
@@ -380,6 +596,7 @@ public final class DeckStore: ObservableObject {
     public func startMonitoring() {
         monitoringRequested = true
         updateHostVisitMonitoring()
+        syncMonitorStatusSlice()
         guard monitorTask == nil else { return }
         monitorTaskGeneration &+= 1
         let generation = monitorTaskGeneration
@@ -399,6 +616,7 @@ public final class DeckStore: ObservableObject {
         stopMonitoring(synchronously: false)
         if !errors.isEmpty {
             errors = []
+            syncMonitorStatusSlice()
             publishBoardUpdate()
         }
         startMonitoring()
@@ -410,17 +628,29 @@ public final class DeckStore: ObservableObject {
         discoveredProjectsGeneration &+= 1
         discoveredProjectsTask?.cancel()
         discoveredProjectsTask = nil
+        t3AvailabilityGeneration &+= 1
+        t3AvailabilityTask?.cancel()
+        t3AvailabilityTask = nil
+        hostResolutionGeneration &+= 1
+        hostResolutionTask?.cancel()
+        hostResolutionTask = nil
+        contextReapplyTask?.cancel()
+        contextReapplyTask = nil
         monitorTaskGeneration &+= 1
         monitorTask?.cancel()
         monitorTask = nil
         if synchronously {
             monitor.stopSynchronously(timeoutMilliseconds: 300)
+            flushPersistence()
         } else {
             monitor.stop()
         }
         if isMonitorConnected {
             isMonitorConnected = false
+            syncMonitorStatusSlice()
             refreshSurfaceSnapshot(broadcast: true)
+        } else {
+            syncMonitorStatusSlice()
         }
     }
 
@@ -458,11 +688,13 @@ public final class DeckStore: ObservableObject {
                   isT3Enabled && preferences.watchAllT3Projects else { return }
             if discoveredProjects != found {
                 discoveredProjects = found
+                syncPreferencesSlice()
                 reapplyEngineContext(reResolveHosts: false)
             }
         } else if !discoveredProjects.isEmpty {
             guard discoveredProjectsGeneration == generation else { return }
             discoveredProjects = []
+            syncPreferencesSlice()
             reapplyEngineContext(reResolveHosts: false)
         }
     }
@@ -470,27 +702,88 @@ public final class DeckStore: ObservableObject {
     private func handleStreamEvent(_ event: AgentMonitorStreamEvent) {
         switch event {
         case .connected:
+            if let latestCatalog = harnessCatalogProvider?(), latestCatalog != engine.harnessCatalog {
+                updateHarnessCatalog(latestCatalog)
+            }
             let changed = !isMonitorConnected || !errors.isEmpty
             isMonitorConnected = true
             if !errors.isEmpty { errors = [] }
+            syncMonitorStatusSlice()
             if changed { publishBoardUpdate() }
         case .snapshot(let snapshot):
             if !isMonitorConnected { isMonitorConnected = true }
             if !errors.isEmpty { errors = [] }
-            ingestSnapshot(snapshot)
+            syncMonitorStatusSlice()
+            scheduleAsyncSnapshotIngestion(snapshot)
         case .disconnected(let reason):
             isMonitorConnected = false
             if let reason, !reason.isEmpty {
                 let next = [reason]
                 if errors != next { errors = next }
             }
+            syncMonitorStatusSlice()
             publishBoardUpdate()
         }
     }
 
+    /// Synchronous snapshot ingestion preserved for direct unit tests and `ProjectionPerformanceTests`.
+    /// Cancels any older in-flight async host resolution via generation bump so out-of-order commits cannot occur.
     public func ingestSnapshot(_ snapshot: MonitorSnapshot) {
-        let isFirstSnapshot = !engine.hasIngestedSnapshot
+        hostResolutionTask?.cancel()
+        hostResolutionTask = nil
+        contextReapplyTask?.cancel()
+        contextReapplyTask = nil
+        hostResolutionGeneration &+= 1
         let hosts = hostResolver.resolveHosts(for: snapshot, t3Enabled: isT3Enabled)
+        commitResolvedSnapshot(snapshot, hosts: hosts)
+    }
+
+    /// Resolves host metadata off `@MainActor` (on a dedicated utility executor) before committing
+    /// the snapshot on `@MainActor`, dropping stale out-of-order resolutions via generation counter.
+    public func ingestSnapshotAsync(_ snapshot: MonitorSnapshot) async {
+        hostResolutionTask?.cancel()
+        hostResolutionTask = nil
+        contextReapplyTask?.cancel()
+        contextReapplyTask = nil
+        hostResolutionGeneration &+= 1
+        let generation = hostResolutionGeneration
+        let t3Enabled = isT3Enabled
+        let resolver = hostResolver
+        guard let hosts = await HostBackgroundExecutor.run({
+            resolver.resolveHosts(for: snapshot, t3Enabled: t3Enabled)
+        }) else {
+            return
+        }
+        guard !Task.isCancelled, hostResolutionGeneration == generation else { return }
+        commitResolvedSnapshot(snapshot, hosts: hosts)
+    }
+
+    private func scheduleAsyncSnapshotIngestion(_ snapshot: MonitorSnapshot) {
+        hostResolutionTask?.cancel()
+        contextReapplyTask?.cancel()
+        contextReapplyTask = nil
+        hostResolutionGeneration &+= 1
+        let generation = hostResolutionGeneration
+        let t3Enabled = isT3Enabled
+        let resolver = hostResolver
+        hostResolutionTask = Task { [weak self] in
+            guard let hosts = await HostBackgroundExecutor.run({
+                resolver.resolveHosts(for: snapshot, t3Enabled: t3Enabled)
+            }) else {
+                return
+            }
+            guard !Task.isCancelled,
+                  let self,
+                  self.hostResolutionGeneration == generation else {
+                return
+            }
+            self.hostResolutionTask = nil
+            self.commitResolvedSnapshot(snapshot, hosts: hosts)
+        }
+    }
+
+    private func commitResolvedSnapshot(_ snapshot: MonitorSnapshot, hosts: ResolvedSnapshotHosts) {
+        let isFirstSnapshot = !engine.hasIngestedSnapshot
         let update = engine.ingest(
             snapshot: snapshot,
             hosts: hosts,
@@ -503,6 +796,13 @@ public final class DeckStore: ObservableObject {
 
     private func reapplyEngineContext(reResolveHosts: Bool) {
         guard engine.hasIngestedSnapshot else { return }
+        if reResolveHosts {
+            hostResolutionTask?.cancel()
+            hostResolutionTask = nil
+            contextReapplyTask?.cancel()
+            contextReapplyTask = nil
+            hostResolutionGeneration &+= 1
+        }
         let hosts: ResolvedSnapshotHosts? = reResolveHosts
             ? engine.lastSnapshot.map { hostResolver.resolveHosts(for: $0, t3Enabled: isT3Enabled) }
             : nil
@@ -516,19 +816,65 @@ public final class DeckStore: ObservableObject {
         handleIngestionUpdate(update, isFirstSnapshot: false)
     }
 
+    private func reapplyEngineContextAsync(reResolveHosts: Bool) async {
+        guard engine.hasIngestedSnapshot else { return }
+        guard reResolveHosts else {
+            reapplyEngineContext(reResolveHosts: false)
+            return
+        }
+        // If a newer live snapshot resolution is already in flight, let it pick up the latest host state.
+        guard hostResolutionTask == nil, let snapshot = engine.lastSnapshot else { return }
+        contextReapplyTask?.cancel()
+        hostResolutionGeneration &+= 1
+        let generation = hostResolutionGeneration
+        let t3Enabled = isT3Enabled
+        let resolver = hostResolver
+        let task = Task { [weak self] in
+            guard let hosts = await HostBackgroundExecutor.run({
+                resolver.resolveHosts(for: snapshot, t3Enabled: t3Enabled)
+            }) else {
+                return
+            }
+            guard !Task.isCancelled,
+                  let self,
+                  self.hostResolutionGeneration == generation else {
+                return
+            }
+            self.contextReapplyTask = nil
+            let update = self.engine.reapplyContext(
+                hosts: hosts,
+                projects: self.configuredProjects,
+                favorites: self.preferences.favorites,
+                t3Enabled: self.isT3Enabled,
+                autoSort: true
+            )
+            self.handleIngestionUpdate(update, isFirstSnapshot: false)
+        }
+        contextReapplyTask = task
+        await task.value
+    }
+
+    private func scheduleWatermarkPersistenceIfNeeded(_ update: SessionStateUpdate) {
+        if let dirtyWatermarks = update.dirtyWatermarks {
+            readStateWriter.scheduleSave(dirtyWatermarks)
+        }
+        if update.readStateSaveError != nil {
+            message = "已读记录保存失败，重启后可能再次提醒。"
+        }
+    }
+
     private func applyEngineReadErrorAndTransitions(
         _ update: SessionStateUpdate,
         updateLastRefresh: Bool,
         forceRefreshTimestamp: Bool = false
     ) {
-        if update.readStateSaveError != nil {
-            message = "已读记录保存失败，重启后可能再次提醒。"
-        }
+        scheduleWatermarkPersistenceIfNeeded(update)
         if update.boardChanged {
             boardState = update.state
         }
         if updateLastRefresh && (update.boardChanged || forceRefreshTimestamp || lastRefresh == nil) {
             lastRefresh = Date()
+            syncMonitorStatusSlice()
         }
         for transitioned in update.transitionedSessions {
             didTransition?(transitioned)
@@ -549,11 +895,10 @@ public final class DeckStore: ObservableObject {
     }
 
     private func applyBoardMutation(_ update: SessionStateUpdate) {
-        if update.readStateSaveError != nil {
-            message = "已读记录保存失败，重启后可能再次提醒。"
-        }
+        scheduleWatermarkPersistenceIfNeeded(update)
         guard update.boardChanged else { return }
         boardState = update.state
+        syncCommandGateSlice()
         if boardState.sessionsRevision != 0 && boardState.sessionsRevision == surfaceSnapshot.sourceSessionsRevision {
             dashboardSurface.render(board: boardState, snapshot: nil)
             didUpdate?()
@@ -562,15 +907,14 @@ public final class DeckStore: ObservableObject {
         }
     }
 
-    // A host with local read-state (T3 Code or Codex Desktop) may mark a result read
-    // while the monitor stream is quiet. Also watch T3 fallback-classified sessions
-    // (`host.kind == .t3` before `provider_threads` lands).
+    // Hosts conforming to `HostReadStateProvider` (e.g. T3 Code, Codex Desktop) may mark a result read
+    // while the monitor stream is quiet. Poll `hasVisitChanges` and re-resolve hosts off `@MainActor`.
     private func updateHostVisitMonitoring() {
+        let monitoredKinds = hostResolver.monitoredReadStateHostKinds(t3Enabled: isT3Enabled)
         let shouldMonitorVisits = attentionQueue.contains {
             $0.hasUnseenFinished && (
                 $0.hasPersistentHostEntry
-                || (isT3Enabled && $0.host.kind == .t3)
-                || $0.host.kind == .codexDesktop
+                || monitoredKinds.contains($0.host.kind)
             )
         }
         guard monitoringRequested, shouldMonitorVisits else {
@@ -583,9 +927,9 @@ public final class DeckStore: ObservableObject {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
                 guard let self, !Task.isCancelled else { return }
-                if self.hostResolver.hasVisitChanges, self.engine.hasIngestedSnapshot {
-                    self.reapplyEngineContext(reResolveHosts: true)
-                }
+                let hasChanges = await self.hostResolver.checkHasVisitChangesAsync()
+                guard !Task.isCancelled, hasChanges, self.engine.hasIngestedSnapshot else { continue }
+                await self.reapplyEngineContextAsync(reResolveHosts: true)
             }
         }
     }
@@ -686,6 +1030,8 @@ public final class DeckStore: ObservableObject {
         if !currentT3Enabled {
             commands.cancel()
         }
+        syncPreferencesSlice()
+        syncCommandGateSlice()
 
         var engineChanged = false
         let needsContextReapply = !removed.isEmpty
@@ -693,6 +1039,13 @@ public final class DeckStore: ObservableObject {
             || previous.projects != preferences.projects
             || previousT3Enabled != currentT3Enabled
         if needsContextReapply {
+            if previousT3Enabled != currentT3Enabled {
+                hostResolutionTask?.cancel()
+                hostResolutionTask = nil
+                contextReapplyTask?.cancel()
+                contextReapplyTask = nil
+                hostResolutionGeneration &+= 1
+            }
             let resolvedHosts: ResolvedSnapshotHosts? = (previousT3Enabled != currentT3Enabled)
                 ? engine.lastSnapshot.map { hostResolver.resolveHosts(for: $0, t3Enabled: currentT3Enabled) }
                 : nil
@@ -737,6 +1090,7 @@ public final class DeckStore: ObservableObject {
                 prompt: prompt,
                 enabledActionHosts: enabledActionHosts
             )
+            syncCommandGateSlice()
         } catch {
             message = error.localizedDescription
         }
@@ -751,12 +1105,16 @@ public final class DeckStore: ObservableObject {
                 hostKind: hostKind,
                 enabledActionHosts: enabledActionHosts
             )
+            syncCommandGateSlice()
         } catch {
             message = error.localizedDescription
         }
     }
 
-    public func cancelIntent() { commands.cancel() }
+    public func cancelIntent() {
+        commands.cancel()
+        syncCommandGateSlice()
+    }
 
     private var activeT3EnvironmentId: String? {
         if let env = t3Availability.environmentId {
@@ -778,37 +1136,80 @@ public final class DeckStore: ObservableObject {
                 projects: allProjects,
                 enabledActionHosts: enabledActionHosts
             ) else { return }
+            syncCommandGateSlice()
+            guard let performer = actionPerformers[confirmed.hostKind] else {
+                commands.finish(confirmed.id)
+                commands.recordAction(CommandActionRecord(
+                    hostKind: confirmed.hostKind,
+                    targetTitle: confirmed.title,
+                    prompt: confirmed.prompt,
+                    succeeded: false,
+                    detail: "未注册 \(confirmed.hostKind.displayName) 动作执行器。"
+                ))
+                syncCommandGateSlice()
+                message = "操作未确认成功：未注册 \(confirmed.hostKind.displayName) 动作执行器。"
+                return
+            }
             let envId = activeT3EnvironmentId
             Task {
-                defer { commands.finish(confirmed.id) }
+                defer {
+                    commands.finish(confirmed.id)
+                    syncCommandGateSlice()
+                }
                 do {
-                    let receipt = try await t3Host.perform(confirmed)
-                    let targetThreadId: String?
+                    let receipt = try await performer.performAction(confirmed)
+                    let targetSessionId: String?
                     let fallbackWorkspace: String
                     switch confirmed.target {
                     case .existing(let sessionID, _, let project):
-                        targetThreadId = receipt.threadId ?? sessionID
+                        targetSessionId = receipt.targetSessionId ?? sessionID
                         fallbackWorkspace = project.path
                     case .new(let project):
-                        targetThreadId = receipt.threadId
+                        targetSessionId = receipt.targetSessionId
                         fallbackWorkspace = project.path
                     }
+                    commands.recordAction(CommandActionRecord(
+                        hostKind: confirmed.hostKind,
+                        targetTitle: confirmed.title,
+                        prompt: confirmed.prompt,
+                        succeeded: true,
+                        detail: receipt.delivery ?? targetSessionId
+                    ))
                     message = "操作已发送。"
-                    if let targetThreadId {
-                        _ = await hostRouter.jumpToT3Thread(
-                            threadId: targetThreadId,
-                            environmentId: envId,
-                            fallbackWorkspacePath: fallbackWorkspace,
-                            t3Enabled: isT3Enabled
-                        )
+                    if confirmed.hostKind == .t3 {
+                        if let targetSessionId {
+                            _ = await hostRouter.jumpToT3Thread(
+                                threadId: targetSessionId,
+                                environmentId: envId,
+                                fallbackWorkspacePath: fallbackWorkspace,
+                                t3Enabled: isT3Enabled
+                            )
+                        } else {
+                            _ = await openNewSessionInHost(workspacePath: fallbackWorkspace, preferredHost: confirmed.hostKind)
+                        }
+                    } else if let targetSessionId,
+                              let matchingSession = sessions.first(where: {
+                                  $0.host.kind == confirmed.hostKind && $0.host.hostActionTargetID == targetSessionId
+                              }) {
+                        _ = await hostRouter.jump(to: matchingSession, t3Enabled: isT3Enabled)
                     } else {
                         _ = await openNewSessionInHost(workspacePath: fallbackWorkspace, preferredHost: confirmed.hostKind)
                     }
                 } catch {
+                    commands.recordAction(CommandActionRecord(
+                        hostKind: confirmed.hostKind,
+                        targetTitle: confirmed.title,
+                        prompt: confirmed.prompt,
+                        succeeded: false,
+                        detail: error.localizedDescription
+                    ))
                     message = "操作未确认成功：\(error.localizedDescription)"
                 }
             }
-        } catch { message = error.localizedDescription }
+        } catch {
+            syncCommandGateSlice()
+            message = error.localizedDescription
+        }
     }
 
     // MARK: - Variable 0…N Spatial Anchors & T3 Shortcuts

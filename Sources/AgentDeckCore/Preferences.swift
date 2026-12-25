@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct DeckCommand: Codable, Identifiable, Hashable, Sendable {
@@ -22,7 +23,7 @@ public struct DeckCommand: Codable, Identifiable, Hashable, Sendable {
     ]
 }
 
-public struct DeckProfile: Codable, Identifiable, Sendable {
+public struct DeckProfile: Codable, Identifiable, Equatable, Sendable {
     public var id = UUID()
     public var name: String
     public var commands: [DeckCommand]
@@ -121,7 +122,7 @@ public enum MenuBarDisplayStyle: String, Codable, CaseIterable, Identifiable, Se
     }
 }
 
-public struct DeckPreferences: Codable, Sendable {
+public struct DeckPreferences: Codable, Equatable, Sendable {
     public var projects: [DeckProject]
     /// `nil` = auto-detect local T3 installation; `true` / `false` = manual user override.
     public var t3IntegrationEnabled: Bool? = nil
@@ -288,36 +289,276 @@ public enum PreferenceEdit {
     case saveProfile(String), updateProfile(UUID), applyProfile(UUID), removeProfile(UUID)
 }
 
-public struct LoadedPreferences {
+public struct LoadedPreferences: Sendable {
     public var value: DeckPreferences
     public var warning: String?
+
+    public init(value: DeckPreferences, warning: String? = nil) {
+        self.value = value
+        self.warning = warning
+    }
+}
+
+/// Persistence seam for `DeckPreferences`, enabling file-backed production storage
+/// (with serialized background writes and corrupt-file protection) and zero-disk
+/// in-memory storage in unit tests.
+public protocol PreferenceStoring: Sendable {
+    var storageURL: URL? { get }
+    func load(defaultProject: String?) -> LoadedPreferences
+    func apply(_ edit: PreferenceEdit, to current: DeckPreferences) throws -> DeckPreferences
+    func saveSynchronously(_ preferences: DeckPreferences) throws
+    func flush()
+    func setAsyncWriteErrorHandler(_ handler: (@Sendable (any Error) -> Void)?)
+}
+
+public extension PreferenceStoring {
+    var storageURL: URL? { nil }
+    func flush() {}
+    func setAsyncWriteErrorHandler(_ handler: (@Sendable (any Error) -> Void)?) {}
 }
 
 /// The preference module owns validation, old-file normalization, profiles, and atomic persistence.
-/// Edits publish a new value only after it has been saved; callers cannot bypass these rules.
-public struct PreferenceStore {
-    public let url: URL
-    public struct Rejection: LocalizedError {
+/// Edits validate and normalize through a single pure reducer and protect corrupt on-disk files.
+public struct PreferenceStore: PreferenceStoring, Sendable {
+    public enum WriteMode: Equatable, Sendable {
+        /// Persists atomically on the calling thread (serialized with the writer queue).
+        case synchronous
+        /// Validates corrupt-file safety up front, then writes atomically on a dedicated serial
+        /// utility background queue (coalescing rapid edits) with deterministic `flush()`.
+        case asynchronous
+    }
+
+    public struct Rejection: LocalizedError, Sendable {
         public let message: String
         public var errorDescription: String? { message }
-    }
-    public init(url: URL) {
-        self.url = url
-    }
-    public static func standard() -> Self {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("AgentDeck", isDirectory: true)
-        return Self(url: dir.appendingPathComponent("preferences.json"))
-    }
-    public func load(defaultProject: String?) -> LoadedPreferences {
-        do {
-            let data = try Data(contentsOf: url)
-            return LoadedPreferences(value: Self.normalize(try JSONDecoder().decode(DeckPreferences.self, from: data)))
-        } catch {
-            let missing = Self.isMissing(error)
-            return LoadedPreferences(value: Self.normalize(.initial(project: defaultProject)), warning: missing ? nil : "配置读取失败，已使用默认值。修改前请先备份或修复原文件。")
+
+        public init(message: String) {
+            self.message = message
         }
     }
+
+    private struct FileStamp: Equatable, Sendable {
+        let exists: Bool
+        let ino: UInt64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let size: Int64
+
+        static func inspect(_ path: String) -> Self {
+            var info = stat()
+            guard stat(path, &info) == 0 else {
+                return Self(exists: false, ino: 0, mtimeSec: 0, mtimeNsec: 0, size: 0)
+            }
+            return Self(
+                exists: true,
+                ino: info.st_ino,
+                mtimeSec: info.st_mtimespec.tv_sec,
+                mtimeNsec: info.st_mtimespec.tv_nsec,
+                size: info.st_size
+            )
+        }
+    }
+
+    private final class SerializedFileWriter: @unchecked Sendable {
+        let url: URL
+        private let writeQueue = DispatchQueue(label: "AgentDeck.preferences.writer", qos: .utility)
+        private let lock = NSLock()
+        private var lastVerifiedStamp: FileStamp?
+        private var pendingPreferences: DeckPreferences?
+        private var pendingErrorHandler: (@Sendable (any Error) -> Void)?
+        private var writeScheduled = false
+        private var defaultErrorHandler: (@Sendable (any Error) -> Void)?
+
+        init(url: URL) {
+            self.url = url
+        }
+
+        func setDefaultErrorHandler(_ handler: (@Sendable (any Error) -> Void)?) {
+            lock.withLock { defaultErrorHandler = handler }
+        }
+
+        func recordVerifiedStampFromDisk() {
+            let stamp = FileStamp.inspect(url.path)
+            lock.withLock {
+                lastVerifiedStamp = stamp.exists ? stamp : nil
+            }
+        }
+
+        func clearVerifiedStamp() {
+            lock.withLock {
+                lastVerifiedStamp = nil
+            }
+        }
+
+        func verifyWritableOrThrow() throws {
+            let currentStamp = FileStamp.inspect(url.path)
+            guard currentStamp.exists else {
+                // First save (file does not exist yet).
+                return
+            }
+            let alreadyVerified = lock.withLock { lastVerifiedStamp == currentStamp }
+            if alreadyVerified {
+                return
+            }
+            // Never overwrite a file that this version cannot read.
+            do {
+                _ = try JSONDecoder().decode(DeckPreferences.self, from: Data(contentsOf: url))
+                lock.withLock { lastVerifiedStamp = currentStamp }
+            } catch where PreferenceStore.isMissing(error) {
+                // File vanished concurrently; safe to write.
+            } catch {
+                throw Rejection(message: "原配置无法读取，未覆盖。请先备份或修复 preferences.json。")
+            }
+        }
+
+        func writeSynchronously(_ preferences: DeckPreferences) throws {
+            try writeQueue.sync {
+                // Clear any older queued async write that this synchronous save supersedes.
+                lock.withLock {
+                    pendingPreferences = nil
+                    pendingErrorHandler = nil
+                }
+                try self.writeAtomicallyUnlocked(preferences)
+            }
+        }
+
+        func enqueueWrite(
+            _ preferences: DeckPreferences,
+            onError: (@Sendable (any Error) -> Void)?
+        ) {
+            let shouldDispatch: Bool = lock.withLock {
+                pendingPreferences = preferences
+                if let onError {
+                    pendingErrorHandler = onError
+                }
+                if writeScheduled {
+                    return false
+                }
+                writeScheduled = true
+                return true
+            }
+            guard shouldDispatch else { return }
+            writeQueue.async { [self] in
+                self.drainLoop()
+            }
+        }
+
+        func flush() {
+            writeQueue.sync {
+                self.drainLoop()
+            }
+        }
+
+        private func drainLoop() {
+            while true {
+                let next: (DeckPreferences, (@Sendable (any Error) -> Void)?)? = lock.withLock {
+                    guard let prefs = pendingPreferences else {
+                        writeScheduled = false
+                        return nil
+                    }
+                    let handler = pendingErrorHandler ?? defaultErrorHandler
+                    pendingPreferences = nil
+                    pendingErrorHandler = nil
+                    return (prefs, handler)
+                }
+                guard let (prefs, errorHandler) = next else {
+                    return
+                }
+                do {
+                    try writeAtomicallyUnlocked(prefs)
+                } catch {
+                    errorHandler?(error)
+                }
+            }
+        }
+
+        private func writeAtomicallyUnlocked(_ preferences: DeckPreferences) throws {
+            try verifyWritableOrThrow()
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(preferences).write(to: url, options: .atomic)
+            let newStamp = FileStamp.inspect(url.path)
+            lock.withLock {
+                lastVerifiedStamp = newStamp.exists ? newStamp : nil
+            }
+        }
+    }
+
+    public let url: URL
+    public let writeMode: WriteMode
+    private let writer: SerializedFileWriter
+
+    public var storageURL: URL? { url }
+
+    public init(url: URL, writeMode: WriteMode = .synchronous) {
+        self.url = url
+        self.writeMode = writeMode
+        self.writer = SerializedFileWriter(url: url)
+    }
+
+    public static func standard() -> Self {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("AgentDeck", isDirectory: true)
+        return Self(url: dir.appendingPathComponent("preferences.json"), writeMode: .asynchronous)
+    }
+
+    public func setAsyncWriteErrorHandler(_ handler: (@Sendable (any Error) -> Void)?) {
+        writer.setDefaultErrorHandler(handler)
+    }
+
+    public func load(defaultProject: String?) -> LoadedPreferences {
+        writer.flush()
+        do {
+            let data = try Data(contentsOf: url)
+            let decoded = Self.normalize(try JSONDecoder().decode(DeckPreferences.self, from: data))
+            writer.recordVerifiedStampFromDisk()
+            return LoadedPreferences(value: decoded)
+        } catch {
+            let missing = Self.isMissing(error)
+            writer.clearVerifiedStamp()
+            return LoadedPreferences(
+                value: Self.normalize(.initial(project: defaultProject)),
+                warning: missing ? nil : "配置读取失败，已使用默认值。修改前请先备份或修复原文件。"
+            )
+        }
+    }
+
     public func apply(_ edit: PreferenceEdit, to current: DeckPreferences) throws -> DeckPreferences {
+        let next = try Self.reduce(edit, to: current)
+        switch writeMode {
+        case .synchronous:
+            try writer.writeSynchronously(next)
+        case .asynchronous:
+            try writer.verifyWritableOrThrow()
+            writer.enqueueWrite(next, onError: nil)
+        }
+        return next
+    }
+
+    public func saveSynchronously(_ preferences: DeckPreferences) throws {
+        let normalized = Self.normalize(preferences)
+        try writer.writeSynchronously(normalized)
+    }
+
+    public func saveAsynchronously(
+        _ preferences: DeckPreferences,
+        onError: (@Sendable (any Error) -> Void)? = nil
+    ) throws {
+        let normalized = Self.normalize(preferences)
+        try writer.verifyWritableOrThrow()
+        writer.enqueueWrite(normalized, onError: onError)
+    }
+
+    public func flush() {
+        writer.flush()
+    }
+
+    /// Pure preference edit reducer shared by `PreferenceStore` and `InMemoryPreferenceStore`.
+    static func reduce(_ edit: PreferenceEdit, to current: DeckPreferences) throws -> DeckPreferences {
         var next = current
         switch edit {
         case .addProject(let path):
@@ -449,26 +690,12 @@ public struct PreferenceStore {
             if let savedMenuBar = profile.menuBarLighting { next.menuBarLighting = savedMenuBar.normalized() }
         case .removeProfile(let id): next.profiles.removeAll { $0.id == id }
         }
-        next = Self.normalize(next)
-        try persist(next)
-        return next
+        return Self.normalize(next)
     }
+
     private static func isMissing(_ error: Error) -> Bool {
         let cocoa = error as NSError
         return cocoa.domain == NSCocoaErrorDomain && cocoa.code == NSFileReadNoSuchFileError
-    }
-    private func persist(_ preferences: DeckPreferences) throws {
-        // Never overwrite a file that this version cannot read.
-        do {
-            _ = try JSONDecoder().decode(DeckPreferences.self, from: Data(contentsOf: url))
-        } catch where Self.isMissing(error) {
-            // First save.
-        } catch {
-            throw Rejection(message: "原配置无法读取，未覆盖。请先备份或修复 preferences.json。")
-        }
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(preferences).write(to: url, options: .atomic)
     }
     private static func normalizedPath(_ path: String) -> String { URL(fileURLWithPath: (path as NSString).expandingTildeInPath).standardizedFileURL.path }
     private static func validColor(_ raw: String) -> String? {
@@ -496,7 +723,7 @@ public struct PreferenceStore {
             var copy = command; if !ids.insert(copy.id).inserted { copy.id = UUID(); ids.insert(copy.id) }; return copy
         }
     }
-    private static func normalize(_ value: DeckPreferences) -> DeckPreferences {
+    static func normalize(_ value: DeckPreferences) -> DeckPreferences {
         var next = value, paths = Set<String>(), projectIDs = Set<UUID>(), profileIDs = Set<UUID>()
         next.projects = value.projects.compactMap { project in
             guard !project.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
@@ -533,5 +760,61 @@ public struct PreferenceStore {
             return copy
         }
         return next
+    }
+}
+
+/// Zero-disk in-memory `PreferenceStoring` implementation sharing `PreferenceStore`'s exact
+/// validation, legacy normalization, and profile rules for fast, isolated unit tests.
+public final class InMemoryPreferenceStore: PreferenceStoring, @unchecked Sendable {
+    public let storageURL: URL? = nil
+    private let lock = NSLock()
+    private var stored: DeckPreferences?
+    private var loadWarning: String?
+    private var saveFailure: (any Error)?
+
+    public init(
+        initial: DeckPreferences? = nil,
+        loadWarning: String? = nil,
+        saveFailure: (any Error)? = nil
+    ) {
+        self.stored = initial.map(PreferenceStore.normalize)
+        self.loadWarning = loadWarning
+        self.saveFailure = saveFailure
+    }
+
+    public var currentPreferences: DeckPreferences? {
+        lock.withLock { stored }
+    }
+
+    public func setSaveFailure(_ error: (any Error)?) {
+        lock.withLock { saveFailure = error }
+    }
+
+    public func load(defaultProject: String?) -> LoadedPreferences {
+        lock.withLock {
+            if let stored {
+                return LoadedPreferences(value: PreferenceStore.normalize(stored), warning: loadWarning)
+            }
+            return LoadedPreferences(
+                value: PreferenceStore.normalize(.initial(project: defaultProject)),
+                warning: loadWarning
+            )
+        }
+    }
+
+    public func apply(_ edit: PreferenceEdit, to current: DeckPreferences) throws -> DeckPreferences {
+        let next = try PreferenceStore.reduce(edit, to: current)
+        try saveSynchronously(next)
+        return next
+    }
+
+    public func saveSynchronously(_ preferences: DeckPreferences) throws {
+        let normalized = PreferenceStore.normalize(preferences)
+        try lock.withLock {
+            if let saveFailure {
+                throw saveFailure
+            }
+            stored = normalized
+        }
     }
 }

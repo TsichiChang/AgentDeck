@@ -1,10 +1,42 @@
 import Foundation
 
+/// Audit record of a confirmed Host Action dispatched through `CommandGate`.
+public struct CommandActionRecord: Equatable, Identifiable, Sendable {
+    public let id: UUID
+    public let hostKind: DeckHostKind
+    public let targetTitle: String
+    public let prompt: String
+    public let succeeded: Bool
+    public let detail: String?
+    public let timestamp: Date
+
+    public init(
+        id: UUID = UUID(),
+        hostKind: DeckHostKind,
+        targetTitle: String,
+        prompt: String,
+        succeeded: Bool,
+        detail: String? = nil,
+        timestamp: Date = Date()
+    ) {
+        self.id = id
+        self.hostKind = hostKind
+        self.targetTitle = targetTitle
+        self.prompt = prompt
+        self.succeeded = succeeded
+        self.detail = detail
+        self.timestamp = timestamp
+    }
+}
+
 /// Host-agnostic single-use confirmation gate for optional Host Actions. No I/O here.
 /// A draft freezes its target Host, Session/project, and prompt text; a later UI change cannot retarget it.
 struct CommandGate: Sendable {
+    static let maxRecentActions = 20
+
     private enum Phase: Sendable { case idle, awaiting(ActionIntent), sending(UUID) }
     private var phase = Phase.idle
+    private(set) var recentActions: [CommandActionRecord] = []
     var intent: ActionIntent? { if case let .awaiting(intent) = phase { return intent }; return nil }
     var isSending: Bool { if case .sending = phase { return true }; return false }
 
@@ -94,4 +126,11 @@ struct CommandGate: Sendable {
     }
 
     mutating func finish(_ id: UUID) { if case let .sending(current) = phase, current == id { phase = .idle } }
+
+    mutating func recordAction(_ record: CommandActionRecord) {
+        recentActions.insert(record, at: 0)
+        if recentActions.count > Self.maxRecentActions {
+            recentActions.removeLast(recentActions.count - Self.maxRecentActions)
+        }
+    }
 }
