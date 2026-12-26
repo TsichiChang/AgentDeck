@@ -94,7 +94,7 @@ public final class DeckStore: ObservableObject {
     private var engine: SessionStateEngine
     private var monitorTask: Task<Void, Never>?
     private var hostResolutionTask: Task<Void, Never>?
-    private var contextReapplyTask: Task<Void, Never>?
+    private var contextReapplyTask: Task<Bool, Never>?
     private var hostVisitTask: Task<Void, Never>?
     private var discoveredProjectsTask: Task<Void, Never>?
     private var t3AvailabilityTask: Task<Void, Never>?
@@ -113,6 +113,7 @@ public final class DeckStore: ObservableObject {
     public var preferencesChanged: (() -> Void)?
     public var ambientPreviewRequested: ((AmbientPreviewRequest) -> Void)?
     var discoverProjectsOverride: (@Sendable () async -> [DeckProject])?
+    var hostVisitPollBaseInterval: Duration = .seconds(1)
 
     public init(
         monitor: any AgentMonitorStreaming = NoopAgentMonitorStream(),
@@ -780,29 +781,31 @@ public final class DeckStore: ObservableObject {
         handleIngestionUpdate(update, isFirstSnapshot: false)
     }
 
-    private func reapplyEngineContextAsync(reResolveHosts: Bool) async {
-        guard engine.hasIngestedSnapshot else { return }
+    @discardableResult
+    private func reapplyEngineContextAsync(reResolveHosts: Bool) async -> Bool {
+        guard engine.hasIngestedSnapshot else { return false }
         guard reResolveHosts else {
+            let beforeRevision = boardState.sessionsRevision
             reapplyEngineContext(reResolveHosts: false)
-            return
+            return boardState.sessionsRevision != beforeRevision
         }
         // If a newer live snapshot resolution is already in flight, let it pick up the latest host state.
-        guard hostResolutionTask == nil, let snapshot = engine.lastSnapshot else { return }
+        guard hostResolutionTask == nil, let snapshot = engine.lastSnapshot else { return false }
         contextReapplyTask?.cancel()
         hostResolutionGeneration &+= 1
         let generation = hostResolutionGeneration
         let t3Enabled = isT3Enabled
         let resolver = hostResolver
-        let task = Task { [weak self] in
+        let task = Task<Bool, Never> { [weak self] in
             guard let hosts = await HostBackgroundExecutor.run({
                 resolver.resolveHosts(for: snapshot, t3Enabled: t3Enabled)
             }) else {
-                return
+                return false
             }
             guard !Task.isCancelled,
                   let self,
                   self.hostResolutionGeneration == generation else {
-                return
+                return false
             }
             self.contextReapplyTask = nil
             let update = self.engine.reapplyContext(
@@ -813,9 +816,10 @@ public final class DeckStore: ObservableObject {
                 autoSort: true
             )
             self.handleIngestionUpdate(update, isFirstSnapshot: false)
+            return update.boardChanged
         }
         contextReapplyTask = task
-        await task.value
+        return await task.value
     }
 
     private func scheduleWatermarkPersistenceIfNeeded(_ update: SessionStateUpdate) {
@@ -872,7 +876,8 @@ public final class DeckStore: ObservableObject {
     }
 
     // Hosts conforming to `HostReadStateProvider` (e.g. T3 Code, Codex Desktop) may mark a result read
-    // while the monitor stream is quiet. Poll `hasVisitChanges` and re-resolve hosts off `@MainActor`.
+    // while the monitor stream is quiet. Poll `hasVisitChanges` and re-resolve hosts off `@MainActor`,
+    // backing off (1x -> 2x -> 4x) when unrelated WAL writes produce no board/visit changes.
     private func updateHostVisitMonitoring() {
         let monitoredKinds = hostResolver.monitoredReadStateHostKinds(t3Enabled: isT3Enabled)
         let shouldMonitorVisits = attentionQueue.contains {
@@ -887,13 +892,29 @@ public final class DeckStore: ObservableObject {
             return
         }
         guard hostVisitTask == nil else { return }
+        let baseInterval = hostVisitPollBaseInterval
         hostVisitTask = Task { [weak self] in
+            var consecutiveNoOpReloads = 0
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                let multiplier: Int = switch consecutiveNoOpReloads {
+                case 0: 1
+                case 1: 2
+                default: 4
+                }
+                do { try await Task.sleep(for: baseInterval * multiplier) } catch { return }
                 guard let self, !Task.isCancelled else { return }
                 let hasChanges = await self.hostResolver.checkHasVisitChangesAsync()
-                guard !Task.isCancelled, hasChanges, self.engine.hasIngestedSnapshot else { continue }
-                await self.reapplyEngineContextAsync(reResolveHosts: true)
+                guard !Task.isCancelled else { return }
+                if !hasChanges || !self.engine.hasIngestedSnapshot {
+                    consecutiveNoOpReloads = 0
+                    continue
+                }
+                let boardChanged = await self.reapplyEngineContextAsync(reResolveHosts: true)
+                if boardChanged {
+                    consecutiveNoOpReloads = 0
+                } else {
+                    consecutiveNoOpReloads = min(consecutiveNoOpReloads + 1, 2)
+                }
             }
         }
     }

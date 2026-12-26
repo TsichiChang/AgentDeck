@@ -45,6 +45,7 @@ for required in \
   "Vendor/agent-monitor/node_modules/yaml/dist/index.js" \
   "Vendor/agent-monitor/src/observe.js" \
   "Vendor/agent-monitor/src/validators.cjs" \
+  "Vendor/agent-monitor/agentdeck-fast-scanners.mjs" \
   "Vendor/agent-monitor/agentdeck-t3-agy.mjs" \
   "Vendor/agent-monitor/agentdeck-monitor-host.mjs"; do
   if [ ! -f "$required" ]; then

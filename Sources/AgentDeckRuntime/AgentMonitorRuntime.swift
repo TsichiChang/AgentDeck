@@ -399,9 +399,28 @@ public struct AgentMonitorRuntimeSync: Sendable {
         let stagingDir = parentDir.appendingPathComponent("agent-monitor.staging-\(UUID().uuidString)", isDirectory: true)
         defer { try? fm.removeItem(at: stagingDir) }
 
-        try fm.copyItem(at: sourceDirectory, to: stagingDir)
+        let sourceBundledNodeURL = sourceDirectory.appendingPathComponent("runtime/bin/node")
+        let sourceBundledNodePath = sourceBundledNodeURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let symlinkBundledNode = fm.fileExists(atPath: sourceBundledNodePath)
+            && Self.shouldSymlinkBundledNode(sourceNodePath: sourceBundledNodePath)
+
+        if symlinkBundledNode {
+            try Self.stageRuntimeDirectorySymlinkingBundledNode(
+                from: sourceDirectory,
+                to: stagingDir,
+                bundledNodeTargetPath: sourceBundledNodePath,
+                fileManager: fm
+            )
+        } else {
+            try fm.copyItem(at: sourceDirectory, to: stagingDir)
+        }
+
         let entryPoints = files.filter { $0.hasPrefix("agentdeck-") && $0.hasSuffix(".mjs") }
-        for execRel in entryPoints.union(["bin/agent-monitor.js", "runtime/bin/node"]) {
+        var executableRelPaths = entryPoints.union(["bin/agent-monitor.js"])
+        if !symlinkBundledNode {
+            executableRelPaths.insert("runtime/bin/node")
+        }
+        for execRel in executableRelPaths {
             let execPath = stagingDir.appendingPathComponent(execRel).path
             if fm.fileExists(atPath: execPath) {
                 try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: execPath)
@@ -416,6 +435,52 @@ public struct AgentMonitorRuntimeSync: Sendable {
         }
 
         return (SyncResult(runtimeDirectory: destinationDirectory, didCopyFiles: true, stamp: stamp), files)
+    }
+
+    /// Symlinks the embedded ~107 MB `runtime/bin/node` binary into Application Support instead of
+    /// duplicating it on disk whenever the source `.app` bundle resides on a permanent local path
+    /// (excluding ejectable `/Volumes/...` mounts and Gatekeeper `/AppTranslocation/...` paths).
+    static func shouldSymlinkBundledNode(sourceNodePath: String) -> Bool {
+        let resolved = URL(fileURLWithPath: sourceNodePath).resolvingSymlinksInPath().standardizedFileURL.path
+        if resolved.hasPrefix("/Volumes/") { return false }
+        if resolved.contains("/AppTranslocation/") { return false }
+        return true
+    }
+
+    private static func stageRuntimeDirectorySymlinkingBundledNode(
+        from sourceDir: URL,
+        to stagingDir: URL,
+        bundledNodeTargetPath: String,
+        fileManager fm: FileManager
+    ) throws {
+        try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        for entry in try fm.contentsOfDirectory(atPath: sourceDir.path) {
+            let srcEntry = sourceDir.appendingPathComponent(entry)
+            let dstEntry = stagingDir.appendingPathComponent(entry)
+            guard entry == "runtime" else {
+                try fm.copyItem(at: srcEntry, to: dstEntry)
+                continue
+            }
+            try fm.createDirectory(at: dstEntry, withIntermediateDirectories: true)
+            for runtimeEntry in try fm.contentsOfDirectory(atPath: srcEntry.path) {
+                let srcRuntimeEntry = srcEntry.appendingPathComponent(runtimeEntry)
+                let dstRuntimeEntry = dstEntry.appendingPathComponent(runtimeEntry)
+                guard runtimeEntry == "bin" else {
+                    try fm.copyItem(at: srcRuntimeEntry, to: dstRuntimeEntry)
+                    continue
+                }
+                try fm.createDirectory(at: dstRuntimeEntry, withIntermediateDirectories: true)
+                for binEntry in try fm.contentsOfDirectory(atPath: srcRuntimeEntry.path) {
+                    let srcBinEntry = srcRuntimeEntry.appendingPathComponent(binEntry)
+                    let dstBinEntry = dstRuntimeEntry.appendingPathComponent(binEntry)
+                    if binEntry == "node" {
+                        try fm.createSymbolicLink(atPath: dstBinEntry.path, withDestinationPath: bundledNodeTargetPath)
+                    } else {
+                        try fm.copyItem(at: srcBinEntry, to: dstBinEntry)
+                    }
+                }
+            }
+        }
     }
 
     func isDestinationUpToDate(expectedStamp: String, files: Set<String>) -> Bool {
@@ -434,8 +499,17 @@ public struct AgentMonitorRuntimeSync: Sendable {
         }
         let sourceBundledNode = sourceDirectory.appendingPathComponent("runtime/bin/node").path
         let destBundledNode = destinationDirectory.appendingPathComponent("runtime/bin/node").path
-        if fm.fileExists(atPath: sourceBundledNode) && !fm.isExecutableFile(atPath: destBundledNode) {
-            return false
+        if fm.fileExists(atPath: sourceBundledNode) {
+            guard fm.isExecutableFile(atPath: destBundledNode) else {
+                return false
+            }
+            if Self.shouldSymlinkBundledNode(sourceNodePath: sourceBundledNode) {
+                let expectedTarget = URL(fileURLWithPath: sourceBundledNode).resolvingSymlinksInPath().standardizedFileURL.path
+                guard let linkTarget = try? fm.destinationOfSymbolicLink(atPath: destBundledNode),
+                      URL(fileURLWithPath: linkTarget).resolvingSymlinksInPath().standardizedFileURL.path == expectedTarget else {
+                    return false
+                }
+            }
         }
         var isDir: ObjCBool = false
         return fm.fileExists(atPath: destinationDirectory.appendingPathComponent("node_modules").path, isDirectory: &isDir)

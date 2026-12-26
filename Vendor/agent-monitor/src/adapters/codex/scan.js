@@ -338,10 +338,12 @@ async function scanWriters(writers, stateDb, historyDb, scannedAt, previousSnaps
   return { snapshots, scope: hasIncomplete ? 'partial' : 'full' }
 }
 
-export async function scan({ home = profileDirectory('codex'), signal, previousSnapshots } = {}) {
+export async function scan({ home = profileDirectory('codex'), signal, previousSnapshots, listWriters = listActiveWriters } = {}) {
   const scannedAt = new Date().toISOString()
-  const writers = await listActiveWriters(home, signal)
-  const stateDb = openReadOnlyDatabase(join(home, 'state_5.sqlite'))
+  const writers = await listWriters(home, signal)
+  const statePath = join(home, 'state_5.sqlite')
+  if (writers.size === 0 && existsSync(statePath)) return { snapshots: [], scope: 'full' }
+  const stateDb = openReadOnlyDatabase(statePath)
   let historyDb
   try {
     const historyPath = join(home, 'thread_history_1.sqlite')

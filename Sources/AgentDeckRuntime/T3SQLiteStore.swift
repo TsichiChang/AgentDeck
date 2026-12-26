@@ -256,10 +256,12 @@ public final class T3SQLiteStore: @unchecked Sendable {
         """ : ""
         // A fork owns its visits and deep link even when rootThreadId points to
         // the original conversation. Only subagents inherit their parent's
-        // visible thread. Walk down from owners so cycles cannot recurse.
+        // visible thread. Materialize `lineage` once so SQLite never flattens it
+        // into an O(N^2) per-row full table JSON scan inside the recursive step.
+        // Walk down from owners so cycles cannot recurse.
         // Intentionally omits any T3 `status` column (ADR-0002).
         let sql = """
-        WITH RECURSIVE lineage(thread_id, parent_id, fork_source) AS (
+        WITH RECURSIVE lineage(thread_id, parent_id, fork_source) AS MATERIALIZED (
           SELECT thread_id, CASE WHEN json_valid(payload_json) THEN
             CASE WHEN json_extract(payload_json, '$.lineage.relationshipToParent') = 'subagent'
               THEN COALESCE(
@@ -274,11 +276,13 @@ public final class T3SQLiteStore: @unchecked Sendable {
             END
           END
           FROM orchestration_v2_projection_threads
+        ), subagents(thread_id, parent_id) AS MATERIALIZED (
+          SELECT thread_id, parent_id FROM lineage WHERE parent_id IS NOT NULL
         ), owners(thread_id, target_id, fork_source) AS (
           SELECT thread_id, thread_id, fork_source FROM lineage WHERE parent_id IS NULL
           UNION ALL
           SELECT child.thread_id, owner.target_id, owner.fork_source
-          FROM owners owner JOIN lineage child ON child.parent_id = owner.thread_id
+          FROM owners owner JOIN subagents child ON child.parent_id = owner.thread_id
         )
         SELECT
           COALESCE(

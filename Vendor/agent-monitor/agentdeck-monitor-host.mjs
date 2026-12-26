@@ -48,7 +48,20 @@ function parseDaemonArgs(args, env = process.env) {
 async function runDaemon(args) {
   try {
     const { t3AcpScan, ...options } = parseDaemonArgs(args)
-    if (t3AcpScan && options.harnesses.includes('agy')) {
+    if (process.platform === 'darwin' && options.harnesses.length > 0) {
+      const [{ buildDarwinHostScanners }, t3AgyModule] = await Promise.all([
+        import('./agentdeck-fast-scanners.mjs'),
+        t3AcpScan && options.harnesses.includes('agy') ? import('./agentdeck-t3-agy.mjs') : Promise.resolve(null),
+      ])
+      const fast = buildDarwinHostScanners({
+        harnesses: options.harnesses,
+        t3AcpScan,
+        scanIntervalMs: options.scanIntervalMs,
+        createT3AgyScanner: t3AgyModule?.createT3AgyScanner,
+      })
+      options.harnesses = fast.harnesses
+      options.scanners = fast.scanners
+    } else if (t3AcpScan && options.harnesses.includes('agy')) {
       const { createT3AgyScanner } = await import('./agentdeck-t3-agy.mjs')
       options.scanners = [createT3AgyScanner()]
     }
