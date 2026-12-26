@@ -1044,7 +1044,7 @@ final class InteractiveFunctionalTests: XCTestCase {
         try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
 
         var prefs = DeckPreferences(projects: [DeckProject(path: repo.path)])
-        prefs.menuBarStyle = .lightBar
+        prefs.menuBarLightEnabled = true
         var errRule = prefs.menuBarLighting.rule(for: .error)
         errRule.enabled = false
         prefs.menuBarLighting.setRule(errRule, for: .error)
@@ -1244,7 +1244,7 @@ final class InteractiveFunctionalTests: XCTestCase {
         try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
 
         var prefs = DeckPreferences(projects: [DeckProject(path: repo.path)])
-        prefs.menuBarStyle = .lightBar
+        prefs.menuBarLightEnabled = true
 
         let store = DeckStore(
             t3Host: .noop(availability: .available()),
@@ -2045,7 +2045,8 @@ final class InteractiveFunctionalTests: XCTestCase {
             errors: 1,
             finished: 1,
             hasSyncError: false,
-            style: .lightBar,
+            style: .smartCount,
+            lightBarEnabled: true,
             ambientActive: false,
             lighting: lighting
         )
@@ -2065,7 +2066,8 @@ final class InteractiveFunctionalTests: XCTestCase {
             errors: 1,
             finished: 1,
             hasSyncError: false,
-            style: .lightBar,
+            style: .smartCount,
+            lightBarEnabled: true,
             ambientActive: false,
             lighting: lighting
         )
@@ -2073,22 +2075,26 @@ final class InteractiveFunctionalTests: XCTestCase {
         XCTAssertEqual(StatusBarIconSurface.tone(for: allDisabledSig), .error)
         XCTAssertEqual(StatusBarIconSurface.badgeTitle(for: allDisabledSig), " 1")
 
-        // Style toggles across all 4 MenuBarDisplayStyle cases
+        // Style toggles across all 3 orthogonal MenuBarDisplayStyle cases x lightBarEnabled combinations
         for style in MenuBarDisplayStyle.allCases {
-            let sig = MenuBarStatusSignature(
-                running: 2,
-                pending: 0,
-                errors: 0,
-                finished: 0,
-                hasSyncError: false,
-                style: style,
-                ambientActive: false,
-                lighting: .standard
-            )
-            XCTAssertEqual(StatusBarIconSurface.badgeTitle(for: sig), style.showsCount ? " 2" : "")
-            XCTAssertEqual(sig.lightBar != nil, style == .lightBar)
-            let icon = StatusBarIconSurface.makeIcon(for: sig, lightVisible: style == .lightBar)
-            XCTAssertGreaterThan(icon.size.width, 0)
+            for lightBarEnabled in [false, true] {
+                let sig = MenuBarStatusSignature(
+                    running: 2,
+                    pending: 0,
+                    errors: 0,
+                    finished: 0,
+                    hasSyncError: false,
+                    style: style,
+                    lightBarEnabled: lightBarEnabled,
+                    ambientActive: false,
+                    lighting: .standard
+                )
+                XCTAssertEqual(StatusBarIconSurface.badgeTitle(for: sig), style.showsCount ? " 2" : "")
+                XCTAssertEqual(sig.lightBar != nil, lightBarEnabled)
+                let icon = StatusBarIconSurface.makeIcon(for: sig, lightVisible: lightBarEnabled)
+                XCTAssertGreaterThan(icon.size.width, 0)
+                XCTAssertEqual(icon.isTemplate, !style.showsDot)
+            }
         }
     }
 

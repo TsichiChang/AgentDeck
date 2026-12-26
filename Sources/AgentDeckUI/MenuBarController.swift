@@ -10,7 +10,10 @@ public struct MenuBarStatusSignature: Equatable, Sendable {
     public let finished: Int
     public let unknown: Int
     public let hasSyncError: Bool
+    public let iconEnabled: Bool
     public let style: MenuBarDisplayStyle
+    public let lightBarEnabled: Bool
+    public let lightBarDisplayTarget: ScreenLightDisplayTarget
     public let ambientActive: Bool
     public let priorityOrder: [AmbientStateKey]
     private let resolvedIndicatorState: AmbientStateKey?
@@ -41,7 +44,10 @@ public struct MenuBarStatusSignature: Equatable, Sendable {
         finished: Int = 0,
         unknown: Int = 0,
         hasSyncError: Bool,
+        iconEnabled: Bool = true,
         style: MenuBarDisplayStyle,
+        lightBarEnabled: Bool = false,
+        lightBarDisplayTarget: ScreenLightDisplayTarget = .all,
         ambientActive: Bool,
         lighting: AmbientLightingConfig? = .standard,
         priorityOrder: [AmbientStateKey]? = nil
@@ -52,7 +58,10 @@ public struct MenuBarStatusSignature: Equatable, Sendable {
         self.finished = finished
         self.unknown = unknown
         self.hasSyncError = hasSyncError
+        self.iconEnabled = iconEnabled
         self.style = style
+        self.lightBarEnabled = lightBarEnabled
+        self.lightBarDisplayTarget = lightBarDisplayTarget.normalized()
         self.ambientActive = ambientActive
 
         var effectiveConfig = (lighting ?? .standard).normalized()
@@ -92,7 +101,7 @@ public struct MenuBarStatusSignature: Equatable, Sendable {
         )
         self.resolvedIndicatorState = enabledState ?? fallbackState
 
-        if style == .lightBar, lighting != nil, let enabledState {
+        if lightBarEnabled, lighting != nil, let enabledState {
             lightBar = MenuBarLight(state: enabledState, lighting: effectiveConfig)
         }
     }
@@ -105,7 +114,10 @@ public struct MenuBarStatusSignature: Equatable, Sendable {
             finished: snapshot.unseenFinishedCount,
             unknown: snapshot.sessions.count(where: \.isStale),
             hasSyncError: snapshot.hasMonitorError,
+            iconEnabled: snapshot.menuBarIconEnabled,
             style: snapshot.menuBarStyle,
+            lightBarEnabled: snapshot.menuBarLightEnabled,
+            lightBarDisplayTarget: snapshot.menuBarLightDisplayTarget,
             ambientActive: snapshot.ambientHardwareActive,
             lighting: snapshot.menuBarLighting,
             priorityOrder: snapshot.menuBarLighting.priorityOrder
@@ -180,7 +192,7 @@ public enum StatusBarIconSurface {
 
     static func makeIcon(for state: MenuBarStatusSignature, lightVisible: Bool = false) -> NSImage {
         let semantic = tone(for: state)
-        let showDot = state.style != .iconOnly && !lightVisible && semantic.dotColor != nil
+        let showDot = state.style.showsDot && semantic.dotColor != nil
         let symbolName = (semantic == .error || semantic == .waiting) ? "command.square.fill" : "command.square"
         let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
 
@@ -332,6 +344,7 @@ package final class MenuBarController: NSObject, DisplaySurface {
             monitorBackend: monitorBackend
         )
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        self.statusItem.isVisible = store.preferences.menuBarIconEnabled
         super.init()
 
         if let button = statusItem.button {
@@ -350,6 +363,10 @@ package final class MenuBarController: NSObject, DisplaySurface {
         panelHost.isVisible
     }
 
+    var isStatusItemVisible: Bool {
+        statusItem.isVisible
+    }
+
     package func render(snapshot: DeckSurfaceSnapshot) {
         applyStatusSignature(MenuBarStatusSignature(snapshot: snapshot), force: false)
     }
@@ -361,9 +378,16 @@ package final class MenuBarController: NSObject, DisplaySurface {
     private func applyStatusSignature(_ signature: MenuBarStatusSignature, force: Bool) {
         if !force, lastSignature == signature { return }
         lastSignature = signature
-        lightBar.update(signature.lightBar)
+        lightBar.update(signature.lightBar, displayTarget: signature.lightBarDisplayTarget)
 
-        guard let button = statusItem.button else { return }
+        if statusItem.isVisible != signature.iconEnabled {
+            if !signature.iconEnabled {
+                closePanel()
+            }
+            statusItem.isVisible = signature.iconEnabled
+        }
+
+        guard signature.iconEnabled, let button = statusItem.button else { return }
         button.image = StatusBarIconSurface.makeIcon(for: signature, lightVisible: lightBar.isVisible)
         let titleText = StatusBarIconSurface.badgeTitle(for: signature)
         if titleText.isEmpty {
@@ -402,8 +426,8 @@ package final class MenuBarController: NSObject, DisplaySurface {
     }
 
     func openPanel() {
+        guard statusItem.isVisible, let button = statusItem.button else { return }
         let panel = ensurePanel()
-        guard let button = statusItem.button else { return }
 
         permissions.refresh()
         panelOpenDate = Date()
@@ -533,7 +557,7 @@ package final class MenuBarController: NSObject, DisplaySurface {
     }
 
     private func repositionPanelForSize(_ size: NSSize) {
-        guard let panel = panelHost.panel, panel.isVisible, let button = statusItem.button else { return }
+        guard statusItem.isVisible, let panel = panelHost.panel, panel.isVisible, let button = statusItem.button else { return }
         let clamped = NSSize(width: 376, height: max(220, min(680, size.height)))
         let target = anchoredFrame(for: clamped, relativeTo: button)
         if abs(panel.frame.height - target.height) > 0.5 || abs(panel.frame.origin.y - target.origin.y) > 0.5 {

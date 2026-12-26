@@ -760,6 +760,14 @@ struct MenuBarPopoverView: View {
                         }
                     }
                     Divider()
+                    Button {
+                        _ = store.edit(.menuBarLightEnabled(!preferences.menuBarLightEnabled))
+                    } label: {
+                        HStack {
+                            Text("Mac 顶部灯带")
+                            if preferences.menuBarLightEnabled { Image(systemName: "checkmark") }
+                        }
+                    }
                     Button("Mac 顶部灯带设置…") { onOpenSettings(.menuBarLight) }
                     Button("MADE90 灯光设置…") { onOpenLighting() }
                 } label: {

@@ -32,8 +32,8 @@ public enum SettingsPane: String, CaseIterable, Identifiable, Hashable, Sendable
 
     public var subtitle: String {
         switch self {
-        case .general: "外观、菜单栏样式、启动与软件更新"
-        case .menuBarLight: "设置 Mac 屏幕顶部灯带的颜色、亮度与优先级"
+        case .general: "外观、菜单栏图标、启动与软件更新"
+        case .menuBarLight: "设置 Mac 屏幕顶部灯带的显示屏幕、颜色、亮度与优先级"
         case .hardware: "设置 MADE90 顶部 201 颗灯带和 97 键按键背光"
         case .harnesses: "配置会话监控、只读插件和 T3 集成"
         case .workspaces: "管理工作区和常用会话的快捷入口"
@@ -97,13 +97,14 @@ public enum SettingsSearchIndex {
         [
             // General
             SettingsSearchEntry(id: "appearance", pane: .general, title: "外观", subtitle: "跟随系统、浅色或深色", keywords: ["theme", "dark", "light", "appearance", "暗黑", "深色", "浅色", "主题"]),
-            SettingsSearchEntry(id: "menubar-style", pane: .general, title: "菜单栏样式", subtitle: "选择图标、计数、光点或屏幕顶部灯带", keywords: ["menubar", "menu bar", "light", "status", "icon", "badge", "notch", "菜单栏灯带", "灯箱", "背光", "光点", "灯光"]),
-            SettingsSearchEntry(id: "launch-window", pane: .general, title: "启动时打开控制台", subtitle: "关闭后只显示菜单栏图标", keywords: ["startup", "launch", "window", "silent", "静默", "启动", "窗口", "主控制台"]),
+            SettingsSearchEntry(id: "menubar-style", pane: .general, title: "菜单栏与屏幕灯带", subtitle: "独立开关菜单栏图标与屏幕顶部灯带，并选择图标样式", keywords: ["menubar", "menu bar", "light", "status", "icon", "badge", "notch", "hide", "隐藏菜单栏", "菜单栏图标", "菜单栏灯带", "灯箱", "背光", "光点", "灯光"]),
+            SettingsSearchEntry(id: "launch-window", pane: .general, title: "启动时打开控制台", subtitle: "关闭后仅在后台运行或显示菜单栏图标", keywords: ["startup", "launch", "window", "silent", "静默", "启动", "窗口", "主控制台"]),
             SettingsSearchEntry(id: "login-item", pane: .general, title: "登录时自动启动", subtitle: "登录 Mac 后启动 AgentDeck", keywords: ["login", "autostart", "boot", "smappservice", "开机", "自启", "登录"]),
             SettingsSearchEntry(id: "software-updates", pane: .general, title: "软件更新", subtitle: "通过 GitHub Releases 自动检查并安装新版本", keywords: ["update", "upgrade", "release", "github", "version", "auto", "更新", "升级", "版本", "自动更新", "检查更新"]),
 
             // Mac Menu Bar Light Strip
             SettingsSearchEntry(id: "menubar-light", pane: .menuBarLight, title: "Mac 顶部灯带", subtitle: "独立控制屏幕菜单栏后方的状态灯带、亮度与预设", keywords: ["mac", "menubar", "menu bar", "light", "lightbar", "notch", "顶部灯带", "菜单栏灯带", "屏幕顶部", "灯箱", "背光", "灯光", "亮度", "预设"]),
+            SettingsSearchEntry(id: "menubar-light-displays", pane: .menuBarLight, title: "Mac 顶部灯带显示屏幕", subtitle: "多显示器时选择在所有屏幕或指定屏幕上展示顶部灯带", keywords: ["mac", "menubar", "display", "screen", "monitor", "multi", "多屏", "多显示器", "显示器", "屏幕", "指定屏幕", "所有屏幕", "副屏", "外接"]),
             SettingsSearchEntry(id: "menubar-light-rules", pane: .menuBarLight, title: "Mac 顶部灯带状态优先级", subtitle: "自定义异常、等待输入、待验收与工作中的颜色和动效", keywords: ["mac", "menubar", "priority", "color", "rule", "顶部灯带", "优先级", "颜色", "动效", "闪烁", "呼吸"]),
             SettingsSearchEntry(id: "menubar-light-transition", pane: .menuBarLight, title: "Mac 顶部灯带颜色过渡", subtitle: "调整屏幕顶部灯带切换颜色时的渐变时长", keywords: ["mac", "menubar", "transition", "fade", "过渡", "渐变", "时长"]),
 

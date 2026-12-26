@@ -265,12 +265,14 @@ final class Wave2CoreHostTests: XCTestCase {
             let hex = String(format: "%06X", idx * 0x010101)
             current = try asyncStore.apply(.color(.working, hex), to: current)
         }
-        current = try asyncStore.apply(.menuBarStyle(.lightBar), to: current)
+        current = try asyncStore.apply(.menuBarLightEnabled(true), to: current)
+        current = try asyncStore.apply(.menuBarIconEnabled(false), to: current)
         asyncStore.flush()
 
         let reloaded = PreferenceStore(url: asyncURL).load(defaultProject: nil).value
         XCTAssertEqual(reloaded.colors["working"], "0C0C0C")
-        XCTAssertEqual(reloaded.menuBarStyle, .lightBar)
+        XCTAssertEqual(reloaded.menuBarLightEnabled, true)
+        XCTAssertEqual(reloaded.menuBarIconEnabled, false)
 
         // 3. Corrupt-file invariant: never overwrite an unreadable preferences.json (even in async mode,
         //    and even if externally corrupted AFTER a valid load/save!)

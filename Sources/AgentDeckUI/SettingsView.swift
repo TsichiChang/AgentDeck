@@ -327,7 +327,7 @@ struct SettingsWindowView: View {
                 }
             }
         case .menuBarLight:
-            if preferencesSlice.preferences.menuBarStyle == .lightBar {
+            if preferencesSlice.preferences.menuBarLightEnabled {
                 Circle()
                     .fill(DeckPalette.signalGreen)
                     .frame(width: 5.5, height: 5.5)
@@ -536,7 +536,7 @@ struct SettingsWindowView: View {
             }
 
         case .menuBarLight:
-            let enabled = preferencesSlice.preferences.menuBarStyle == .lightBar
+            let enabled = preferencesSlice.preferences.menuBarLightEnabled
             QuietStatusLabel(
                 title: enabled ? "已开启" : "未开启",
                 dotColor: enabled ? DeckPalette.signalGreen : DeckPalette.textTertiary.opacity(0.5),

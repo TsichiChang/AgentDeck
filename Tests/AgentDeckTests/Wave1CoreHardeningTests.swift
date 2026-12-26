@@ -205,14 +205,23 @@ final class Wave1CoreHardeningTests: XCTestCase {
 
         // MenuBar preference edits always broadcast a fresh snapshot to registered DisplaySurfaces (e.g. MenuBarController).
         let rendersBeforeMenuStyle = spySurface.snapshots.count
-        XCTAssertTrue(store.edit(.menuBarStyle(.lightBar)))
+        XCTAssertTrue(store.edit(.menuBarLightEnabled(true)))
         XCTAssertEqual(spySurface.snapshots.count, rendersBeforeMenuStyle + 1)
-        XCTAssertEqual(spySurface.snapshots.last?.menuBarStyle, .lightBar)
+        XCTAssertEqual(spySurface.snapshots.last?.menuBarLightEnabled, true)
+
+        XCTAssertTrue(store.edit(.menuBarIconEnabled(false)))
+        XCTAssertEqual(spySurface.snapshots.count, rendersBeforeMenuStyle + 2)
+        XCTAssertEqual(spySurface.snapshots.last?.menuBarIconEnabled, false)
+
+        let target = ScreenLightDisplayTarget(mode: .specific, displayIDs: ["disp-a"], displayNames: ["disp-a": "Studio Display"])
+        XCTAssertTrue(store.edit(.menuBarLightDisplayTarget(target)))
+        XCTAssertEqual(spySurface.snapshots.count, rendersBeforeMenuStyle + 3)
+        XCTAssertEqual(spySurface.snapshots.last?.menuBarLightDisplayTarget, target)
 
         var customMenuBarLighting = store.preferences.menuBarLighting
         customMenuBarLighting.brightness = 0.55
         XCTAssertTrue(store.edit(.updateMenuBarLighting(customMenuBarLighting)))
-        XCTAssertEqual(spySurface.snapshots.count, rendersBeforeMenuStyle + 2)
+        XCTAssertEqual(spySurface.snapshots.count, rendersBeforeMenuStyle + 4)
         XCTAssertEqual(spySurface.snapshots.last?.menuBarLighting.brightness, 0.55)
     }
 

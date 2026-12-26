@@ -54,7 +54,10 @@ public struct DeckSurfaceSnapshot: Equatable, Sendable {
     public let isMonitorConnected: Bool
     public let monitorErrors: [String]
     public var hasMonitorError: Bool { !monitorErrors.isEmpty }
+    public let menuBarIconEnabled: Bool
     public let menuBarStyle: MenuBarDisplayStyle
+    public let menuBarLightEnabled: Bool
+    public let menuBarLightDisplayTarget: ScreenLightDisplayTarget
     public let ambientEnabled: Bool
     public let nativeAmbientEnabled: Bool
     public let ambientHardwareActive: Bool
@@ -89,7 +92,10 @@ public struct DeckSurfaceSnapshot: Equatable, Sendable {
         unseenFinishedCount: Int = 0,
         isMonitorConnected: Bool = false,
         monitorErrors: [String] = [],
+        menuBarIconEnabled: Bool = true,
         menuBarStyle: MenuBarDisplayStyle = .smartCount,
+        menuBarLightEnabled: Bool = false,
+        menuBarLightDisplayTarget: ScreenLightDisplayTarget = .all,
         ambientEnabled: Bool = true,
         nativeAmbientEnabled: Bool = false,
         ambientHardwareActive: Bool = false,
@@ -110,7 +116,10 @@ public struct DeckSurfaceSnapshot: Equatable, Sendable {
             unseenFinishedCount: unseenFinishedCount,
             isMonitorConnected: isMonitorConnected,
             monitorErrors: monitorErrors,
+            menuBarIconEnabled: menuBarIconEnabled,
             menuBarStyle: menuBarStyle,
+            menuBarLightEnabled: menuBarLightEnabled,
+            menuBarLightDisplayTarget: menuBarLightDisplayTarget,
             ambientEnabled: ambientEnabled,
             nativeAmbientEnabled: nativeAmbientEnabled,
             ambientHardwareActive: ambientHardwareActive,
@@ -134,7 +143,10 @@ public struct DeckSurfaceSnapshot: Equatable, Sendable {
         unseenFinishedCount: Int = 0,
         isMonitorConnected: Bool = false,
         monitorErrors: [String] = [],
+        menuBarIconEnabled: Bool = true,
         menuBarStyle: MenuBarDisplayStyle = .smartCount,
+        menuBarLightEnabled: Bool = false,
+        menuBarLightDisplayTarget: ScreenLightDisplayTarget = .all,
         ambientEnabled: Bool = true,
         nativeAmbientEnabled: Bool = false,
         ambientHardwareActive: Bool = false,
@@ -222,7 +234,10 @@ public struct DeckSurfaceSnapshot: Equatable, Sendable {
         self.unseenFinishedCount = unseenFinishedCount
         self.isMonitorConnected = isMonitorConnected
         self.monitorErrors = monitorErrors
+        self.menuBarIconEnabled = menuBarIconEnabled
         self.menuBarStyle = menuBarStyle
+        self.menuBarLightEnabled = menuBarLightEnabled
+        self.menuBarLightDisplayTarget = menuBarLightDisplayTarget.normalized()
         self.ambientEnabled = ambientEnabled
         self.nativeAmbientEnabled = nativeAmbientEnabled
         self.ambientHardwareActive = ambientHardwareActive
@@ -249,7 +264,10 @@ public struct DeckSurfaceSnapshot: Equatable, Sendable {
               lhs.workingCount == rhs.workingCount,
               lhs.unseenFinishedCount == rhs.unseenFinishedCount,
               lhs.isMonitorConnected == rhs.isMonitorConnected,
+              lhs.menuBarIconEnabled == rhs.menuBarIconEnabled,
               lhs.menuBarStyle == rhs.menuBarStyle,
+              lhs.menuBarLightEnabled == rhs.menuBarLightEnabled,
+              lhs.menuBarLightDisplayTarget == rhs.menuBarLightDisplayTarget,
               lhs.ambientEnabled == rhs.ambientEnabled,
               lhs.nativeAmbientEnabled == rhs.nativeAmbientEnabled,
               lhs.ambientHardwareActive == rhs.ambientHardwareActive,

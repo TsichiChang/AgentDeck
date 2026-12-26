@@ -53,7 +53,7 @@ final class Wave1UIHardwareFixesTests: XCTestCase {
             unseenErrorCount: 1,
             workingCount: 3,
             unseenFinishedCount: 1,
-            menuBarStyle: .lightBar,
+            menuBarLightEnabled: true,
             lighting: .standard,
             menuBarLighting: config
         ))
@@ -73,7 +73,7 @@ final class Wave1UIHardwareFixesTests: XCTestCase {
             unseenErrorCount: 1,
             workingCount: 3,
             unseenFinishedCount: 4,
-            menuBarStyle: .lightBar,
+            menuBarLightEnabled: true,
             lighting: .standard,
             menuBarLighting: config
         ))
@@ -93,7 +93,7 @@ final class Wave1UIHardwareFixesTests: XCTestCase {
             unseenErrorCount: 1,
             workingCount: 3,
             unseenFinishedCount: 4,
-            menuBarStyle: .lightBar,
+            menuBarLightEnabled: true,
             lighting: .standard,
             menuBarLighting: config
         ))
@@ -114,7 +114,7 @@ final class Wave1UIHardwareFixesTests: XCTestCase {
             unseenErrorCount: 1,
             workingCount: 3,
             unseenFinishedCount: 4,
-            menuBarStyle: .lightBar,
+            menuBarLightEnabled: true,
             lighting: .standard,
             menuBarLighting: config
         ))

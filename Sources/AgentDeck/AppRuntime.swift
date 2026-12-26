@@ -29,7 +29,6 @@ import SwiftUI
     private var catalogSyncTask: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
         setupMainMenu()
 
         let defaultProject = defaultProjectPath()
@@ -45,6 +44,7 @@ import SwiftUI
             harnessCatalog: monitorRuntime.harnessCatalog,
             harnessCatalogProvider: { [monitorRuntime] in monitorRuntime.harnessCatalog }
         )
+        syncActivationPolicy(menuBarIconEnabled: store.preferences.menuBarIconEnabled, activateIfNeeded: false)
         let initialT3AcpScanEnabled = store.isT3Enabled
         monitorService.setT3AcpScanEnabled(initialT3AcpScanEnabled)
 
@@ -281,6 +281,29 @@ import SwiftUI
     func applicationDidUnhide(_ notification: Notification) { syncWindowVisibility() }
     func applicationDidBecomeActive(_ notification: Notification) { permissions.refresh() }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            showDashboard()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        return true
+    }
+
+    private func syncActivationPolicy(menuBarIconEnabled: Bool, activateIfNeeded: Bool) {
+        let desired: NSApplication.ActivationPolicy = menuBarIconEnabled ? .accessory : .regular
+        guard NSApp.activationPolicy() != desired else { return }
+        let wasActive = NSApp.isActive
+        let frontWindow = NSApp.keyWindow ?? NSApp.mainWindow
+        NSApp.setActivationPolicy(desired)
+        if activateIfNeeded && wasActive {
+            DispatchQueue.main.async {
+                NSApp.activate(ignoringOtherApps: true)
+                frontWindow?.makeKeyAndOrderFront(nil)
+            }
+        }
+    }
+
     @objc private func openMainWindow() {
         showDashboard(tab: nil)
     }
@@ -338,6 +361,10 @@ import SwiftUI
 
     private func updatePreferences(requestPermission: Bool = true) {
         guard let session else { return }
+        syncActivationPolicy(
+            menuBarIconEnabled: session.store.preferences.menuBarIconEnabled,
+            activateIfNeeded: requestPermission
+        )
         session.hotkeyCenter.sync()
         session.updater.setAutomaticChecksEnabled(session.store.preferences.autoCheckUpdates)
         let currentT3Enabled = session.store.isT3Enabled

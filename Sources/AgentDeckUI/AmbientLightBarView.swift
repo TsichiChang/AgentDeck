@@ -1,7 +1,10 @@
 import AgentDeckDomain
 import AgentDeckRuntime
+import AppKit
+import Combine
 import CoreGraphics
 import Foundation
+import QuartzCore
 import SwiftUI
 
 // MARK: - MADE90 201-LED Lightbar Row Geometry (68 + 65 + 68)
@@ -104,10 +107,10 @@ enum Made90LightbarRowGeometry: Sendable {
 
 // MARK: - Local Software Preview Model
 
-/// Local software preview model that mirrors `Made90AmbientEngine` for smooth, real-time
-/// 201-LED previews even when no physical MADE90 keyboard is connected.
-/// Drives its animation loop on an explicit timer outside SwiftUI `body` evaluation so
-/// views read a pure `renderedOutput` snapshot without mutating state during layout/render.
+/// Local software preview model that mirrors `Made90AmbientEngine` for exact multi-state
+/// transition demos (`previewOnly = true`) and direct unit-test simulation (`previewOnly = false`).
+/// Streams frames through `frameSubject` so `OpticalLightBarNSView` updates its `CALayer`
+/// directly without triggering SwiftUI `body` evaluation or layout passes.
 @MainActor
 final class LocalAmbientPreviewModel: ObservableObject {
     private var engine = Made90AmbientEngine()
@@ -115,13 +118,17 @@ final class LocalAmbientPreviewModel: ObservableObject {
     private var currentActivity: AmbientActivity = .empty
     private var currentConfig: AmbientLightingConfig = .standard
     private var isVisible = false
+    private var previewOnly = false
     private var frameInterval: TimeInterval = 1.0 / 30.0
     private var activeTimerInterval: TimeInterval?
     nonisolated(unsafe) private var animationTimer: Timer?
 
-    @Published private(set) var renderedOutput: Made90AmbientOutput = .releaseNative(state: nil)
-    @Published private(set) var hasRendered = false
-    @Published private(set) var isAnimating = false
+    private(set) var renderedOutput: Made90AmbientOutput = .releaseNative(state: nil)
+    private(set) var hasRendered = false
+    private(set) var isAnimating = false
+
+    let frameSubject = CurrentValueSubject<Made90AmbientOutput, Never>(.releaseNative(state: nil))
+    let previewActiveSubject = CurrentValueSubject<Bool, Never>(false)
 
     init(origin: Date = Date()) {
         self.origin = origin
@@ -135,18 +142,24 @@ final class LocalAmbientPreviewModel: ObservableObject {
         activity: AmbientActivity,
         config: AmbientLightingConfig,
         visible: Bool,
-        frameInterval: TimeInterval
+        frameInterval: TimeInterval,
+        previewOnly: Bool = false
     ) {
         currentActivity = activity
         currentConfig = config
         isVisible = visible
         self.frameInterval = frameInterval
+        self.previewOnly = previewOnly
 
         let now = elapsedSeconds()
         engine.observe(activity, now: now)
-        let output = engine.render(at: now, config: config)
-        let nextAnimating = engine.needsAnimation(at: now, config: config)
-        applyRendered(output: output, animating: nextAnimating)
+        if !previewOnly || engine.isPreviewActive {
+            let output = engine.render(at: now, config: config)
+            let nextAnimating = engine.needsAnimation(at: now, config: config)
+            applyRendered(output: output, animating: nextAnimating)
+        } else {
+            syncPreviewActiveSubject()
+        }
         syncTimer()
     }
 
@@ -154,7 +167,11 @@ final class LocalAmbientPreviewModel: ObservableObject {
         guard isVisible != visible else { return }
         isVisible = visible
         if visible {
-            stepNow()
+            if !previewOnly || engine.isPreviewActive {
+                stepNow()
+            } else {
+                stopTimer()
+            }
         } else {
             stopTimer()
         }
@@ -192,14 +209,24 @@ final class LocalAmbientPreviewModel: ObservableObject {
         }
         if renderedOutput != output {
             renderedOutput = output
+            frameSubject.send(output)
         }
         if isAnimating != animating {
             isAnimating = animating
         }
+        syncPreviewActiveSubject()
+    }
+
+    private func syncPreviewActiveSubject() {
+        let active = engine.isPreviewActive
+        if previewActiveSubject.value != active {
+            previewActiveSubject.send(active)
+        }
     }
 
     private func syncTimer() {
-        guard isVisible && isAnimating else {
+        let shouldTick = isVisible && isAnimating && (!previewOnly || engine.isPreviewActive)
+        guard shouldTick else {
             stopTimer()
             return
         }
@@ -226,7 +253,7 @@ final class LocalAmbientPreviewModel: ObservableObject {
     }
 }
 
-// MARK: - Hardware-Synchronized + Live Software-Simulated 201-LED Preview Strip
+// MARK: - Hardware-Synchronized + Live GPU Core Animation Preview Strip
 
 struct AmbientLivePreviewHeader: View {
     @ObservedObject var live: AmbientLiveState
@@ -341,10 +368,15 @@ struct SurfaceDrivenAmbientLightBar: View {
     }
 }
 
-/// Renders the exact 201-LED (3 rows: 68 + 65 + 68) optical diffuser lightbar.
-/// Observes only low-frequency `AmbientLiveState` status at the shell level and delegates
-/// 25 Hz RGB updates to a dedicated child canvas, avoiding eager local simulator allocation
-/// when hardware mirroring or an injected `localPreview` is already active.
+/// Renders the exact 201-LED (3 rows: 68 + 65 + 68) optical diffuser lightbar on a pure
+/// Core Animation `CALayer` host (`OpticalLightBarNSView`).
+///
+/// - Steady-state local animations (`.breath`, `.pingPong`, `.flowRight`, `.flash`, `.steady`)
+///   run purely on the GPU via `CAAnimation` with zero app-side timers and zero SwiftUI layout
+///   passes.
+/// - Hardware 25 Hz RGB mirroring (`live.frame.$rgb`) and explicit `LightingView` transition
+///   demos (`localPreview`) update the `CALayer` directly via Combine without invalidating
+///   SwiftUI's view graph.
 struct AmbientLightBarView: View {
     @Environment(\.deckWindowVisible) private var windowVisible
     @ObservedObject var live: AmbientLiveState
@@ -360,135 +392,74 @@ struct AmbientLightBarView: View {
         height > 20 ? 9 : (height > 12 ? 6.5 : 5)
     }
 
-    private var frameInterval: Double {
-        height > 20 ? (1.0 / 30.0) : (1.0 / 20.0)
+    private var bezelPadding: CGFloat {
+        showBezel ? 3.0 : 0.0
+    }
+
+    private var totalHeight: CGFloat {
+        height + bezelPadding * 2
     }
 
     var body: some View {
-        let ambientEnabled = snapshot.ambientEnabled
-        let fallbackHex = snapshot.macroColorHex
-        let config = lightingOverride ?? snapshot.lighting
-        let activity = snapshot.ambientActivity
-
-        Group {
-            if live.hasHardwareFrame {
-                HardwareAmbientLightBarCanvas(
-                    frame: live.frame,
-                    fallbackLabel: config.inactiveLightBarLabel,
-                    height: height,
-                    cornerRadius: cornerRadius,
-                    showFallbackLabel: showFallbackLabel,
-                    showBezel: showBezel,
-                    ambientGlow: ambientGlow
-                )
-            } else if !windowVisible, ambientEnabled, let fallbackHex {
-                AmbientLightBarOpticalCanvas(
-                    rgb: AmbientLightBarOpticalCanvas.solidRGB(fallbackHex),
-                    overlayLabel: nil,
-                    height: height,
-                    cornerRadius: cornerRadius,
-                    showFallbackLabel: showFallbackLabel,
-                    showBezel: showBezel,
-                    ambientGlow: ambientGlow
-                )
-            } else if ambientEnabled {
-                if let localPreview {
-                    LocalSimulatedLightBarView(
-                        simulator: localPreview,
-                        activity: activity,
-                        config: config,
-                        fallbackHex: fallbackHex,
-                        windowVisible: windowVisible,
-                        frameInterval: frameInterval,
-                        height: height,
-                        cornerRadius: cornerRadius,
-                        showFallbackLabel: showFallbackLabel,
-                        showBezel: showBezel,
-                        ambientGlow: ambientGlow
-                    )
-                } else {
-                    OwnedLocalSimulatedLightBarView(
-                        activity: activity,
-                        config: config,
-                        fallbackHex: fallbackHex,
-                        windowVisible: windowVisible,
-                        frameInterval: frameInterval,
-                        height: height,
-                        cornerRadius: cornerRadius,
-                        showFallbackLabel: showFallbackLabel,
-                        showBezel: showBezel,
-                        ambientGlow: ambientGlow
-                    )
-                }
-            } else {
-                AmbientLightBarNativeFallback(
-                    label: config.inactiveLightBarLabel,
-                    height: height,
-                    cornerRadius: cornerRadius,
-                    showFallbackLabel: showFallbackLabel,
-                    showBezel: showBezel
-                )
-            }
-        }
+        let config = (lightingOverride ?? snapshot.lighting).normalized()
+        OpticalLightBarLayerView(
+            live: live,
+            hasHardwareFrame: live.hasHardwareFrame,
+            activity: snapshot.ambientActivity,
+            config: config,
+            ambientEnabled: snapshot.ambientEnabled,
+            fallbackHex: snapshot.macroColorHex,
+            localPreview: localPreview,
+            windowVisible: windowVisible,
+            barHeight: height,
+            cornerRadius: cornerRadius,
+            showFallbackLabel: showFallbackLabel,
+            showBezel: showBezel,
+            ambientGlow: ambientGlow
+        )
+        .frame(height: totalHeight)
         .accessibilityLabel("灯带状态 \(live.label)")
     }
 }
 
-private struct HardwareAmbientLightBarCanvas: View {
-    @ObservedObject var frame: AmbientLiveFrameState
-    let fallbackLabel: String
-    let height: CGFloat
-    let cornerRadius: CGFloat
-    let showFallbackLabel: Bool
-    let showBezel: Bool
-    let ambientGlow: Bool
+// MARK: - Pure CALayer Optical Lightbar Host
 
-    var body: some View {
-        if let rgb = frame.rgb, rgb.count == Made90LightbarRowGeometry.totalLEDs * 3 {
-            AmbientLightBarOpticalCanvas(
-                rgb: rgb,
-                overlayLabel: nil,
-                height: height,
-                cornerRadius: cornerRadius,
-                showFallbackLabel: showFallbackLabel,
-                showBezel: showBezel,
-                ambientGlow: ambientGlow
-            )
-        } else {
-            AmbientLightBarNativeFallback(
-                label: fallbackLabel,
-                height: height,
-                cornerRadius: cornerRadius,
-                showFallbackLabel: showFallbackLabel,
-                showBezel: showBezel
-            )
-        }
-    }
-}
-
-/// Only instantiated when software preview is active without an injected `localPreview`.
-private struct OwnedLocalSimulatedLightBarView: View {
-    @StateObject private var simulator = LocalAmbientPreviewModel()
+private struct OpticalLightBarLayerView: NSViewRepresentable {
+    let live: AmbientLiveState
+    let hasHardwareFrame: Bool
     let activity: AmbientActivity
     let config: AmbientLightingConfig
+    let ambientEnabled: Bool
     let fallbackHex: String?
+    let localPreview: LocalAmbientPreviewModel?
     let windowVisible: Bool
-    let frameInterval: Double
-    let height: CGFloat
+    let barHeight: CGFloat
     let cornerRadius: CGFloat
     let showFallbackLabel: Bool
     let showBezel: Bool
     let ambientGlow: Bool
 
-    var body: some View {
-        LocalSimulatedLightBarView(
-            simulator: simulator,
+    func makeNSView(context: Context) -> OpticalLightBarNSView {
+        let view = OpticalLightBarNSView()
+        apply(to: view)
+        return view
+    }
+
+    func updateNSView(_ nsView: OpticalLightBarNSView, context: Context) {
+        apply(to: nsView)
+    }
+
+    private func apply(to view: OpticalLightBarNSView) {
+        view.configure(
+            live: live,
+            hasHardwareFrame: hasHardwareFrame,
             activity: activity,
             config: config,
+            ambientEnabled: ambientEnabled,
             fallbackHex: fallbackHex,
+            localPreview: localPreview,
             windowVisible: windowVisible,
-            frameInterval: frameInterval,
-            height: height,
+            barHeight: barHeight,
             cornerRadius: cornerRadius,
             showFallbackLabel: showFallbackLabel,
             showBezel: showBezel,
@@ -497,213 +468,874 @@ private struct OwnedLocalSimulatedLightBarView: View {
     }
 }
 
-private struct LocalSimulatedLightBarView: View {
-    @ObservedObject var simulator: LocalAmbientPreviewModel
-    let activity: AmbientActivity
-    let config: AmbientLightingConfig
-    let fallbackHex: String?
-    let windowVisible: Bool
-    let frameInterval: Double
-    let height: CGFloat
-    let cornerRadius: CGFloat
-    let showFallbackLabel: Bool
-    let showBezel: Bool
-    let ambientGlow: Bool
-
-    var body: some View {
-        Group {
-            if !simulator.hasRendered {
-                if let fallbackHex {
-                    AmbientLightBarOpticalCanvas(
-                        rgb: AmbientLightBarOpticalCanvas.solidRGB(fallbackHex),
-                        overlayLabel: nil,
-                        height: height,
-                        cornerRadius: cornerRadius,
-                        showFallbackLabel: showFallbackLabel,
-                        showBezel: showBezel,
-                        ambientGlow: ambientGlow
-                    )
-                } else {
-                    AmbientLightBarNativeFallback(
-                        label: config.inactiveLightBarLabel,
-                        height: height,
-                        cornerRadius: cornerRadius,
-                        showFallbackLabel: showFallbackLabel,
-                        showBezel: showBezel
-                    )
-                }
-            } else {
-                switch simulator.renderedOutput {
-                case .frame(_, _, let rgb):
-                    if !simulator.isAnimating, AmbientLightBarOpticalCanvas.isNearlyBlack(rgb), let fallbackHex {
-                        AmbientLightBarOpticalCanvas(
-                            rgb: AmbientLightBarOpticalCanvas.solidRGB(fallbackHex),
-                            overlayLabel: nil,
-                            height: height,
-                            cornerRadius: cornerRadius,
-                            showFallbackLabel: showFallbackLabel,
-                            showBezel: showBezel,
-                            ambientGlow: ambientGlow
-                        )
-                    } else {
-                        AmbientLightBarOpticalCanvas(
-                            rgb: rgb,
-                            overlayLabel: nil,
-                            height: height,
-                            cornerRadius: cornerRadius,
-                            showFallbackLabel: showFallbackLabel,
-                            showBezel: showBezel,
-                            ambientGlow: ambientGlow
-                        )
-                    }
-                case .releaseNative:
-                    AmbientLightBarNativeFallback(
-                        label: config.inactiveLightBarLabel,
-                        height: height,
-                        cornerRadius: cornerRadius,
-                        showFallbackLabel: showFallbackLabel,
-                        showBezel: showBezel
-                    )
-                }
-            }
-        }
-        .onAppear {
-            simulator.configure(
-                activity: activity,
-                config: config,
-                visible: windowVisible,
-                frameInterval: frameInterval
-            )
-        }
-        .onChange(of: activity) { _, nextActivity in
-            simulator.configure(
-                activity: nextActivity,
-                config: config,
-                visible: windowVisible,
-                frameInterval: frameInterval
-            )
-        }
-        .onChange(of: config) { _, nextConfig in
-            simulator.configure(
-                activity: activity,
-                config: nextConfig,
-                visible: windowVisible,
-                frameInterval: frameInterval
-            )
-        }
-        .onChange(of: windowVisible) { _, visible in
-            simulator.setVisible(visible)
-        }
-        .onDisappear {
-            simulator.setVisible(false)
-        }
-    }
-}
-
-private struct AmbientLightBarOpticalCanvas: View {
-    let rgb: [UInt8]
-    let overlayLabel: String?
-    let height: CGFloat
-    let cornerRadius: CGFloat
-    let showFallbackLabel: Bool
-    let showBezel: Bool
-    let ambientGlow: Bool
-
-    var body: some View {
-        let uniform = Self.uniformColor(rgb)
-        let bloomColor = uniform ?? Self.averageColor(rgb)
-        let inner = ZStack {
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(Color(red: 0.05, green: 0.06, blue: 0.09))
-
-            // Fast path: uniform modes (breath / steady / flash / solid) fill a single shape;
-            // spatial modes (pingPong / flowRight / hardware per-LED) upload a 68x3 RGBA texture
-            // rendered via GPU bilinear interpolation (zero offscreen blur & 1 draw call).
-            if let uniform {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(uniform)
-            } else if let image = Self.makeOpticalImage(rgb: rgb) {
-                Image(decorative: image, scale: 1.0)
-                    .resizable()
-                    .interpolation(.medium)
-                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            }
-
-            // Frosted acrylic specular sheen across top edge
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [
-                            Color.white.opacity(0.32),
-                            Color.white.opacity(0.06),
-                            Color.clear,
-                            Color.black.opacity(0.22)
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
-
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .strokeBorder(
-                    LinearGradient(
-                        colors: [Color.white.opacity(0.30), Color.white.opacity(0.08)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    lineWidth: 0.75
-                )
-
-            if let overlayLabel, showFallbackLabel {
-                Text(overlayLabel)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.85))
-            }
-        }
-        .frame(height: height)
-        .shadow(
-            color: ambientGlow ? bloomColor.opacity(height > 18 ? 0.42 : 0.34) : .clear,
-            radius: height > 18 ? 14 : 6,
-            x: 0,
-            y: height > 18 ? 4 : 2
-        )
-
-        Group {
-            if showBezel {
-                inner
-                    .padding(3)
-                    .background(DeckPalette.hardwareStage, in: RoundedRectangle(cornerRadius: cornerRadius + 3, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: cornerRadius + 3, style: .continuous)
-                            .strokeBorder(
-                                LinearGradient(
-                                    colors: [Color.black.opacity(0.40), Color.white.opacity(0.14)],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                ),
-                                lineWidth: 0.85
-                            )
-                    )
-            } else {
-                inner
-            }
-        }
+@MainActor
+final class OpticalLightBarNSView: NSView {
+    enum RenderMode: Equatable {
+        case hardwareFrames
+        case localPreviewDemo
+        case gpuAmbient
+        case hiddenStatic
+        case nativeFallback
     }
 
-    static func solidRGB(_ hex: String) -> [UInt8] {
-        let (r, g, b) = DeckColorHex.rgbBytes(hex) ?? (0x51, 0x56, 0x5F)
-        let count = Made90LightbarRowGeometry.totalLEDs
-        var bytes = [UInt8](repeating: 0, count: count * 3)
-        for index in 0..<count {
-            let offset = index * 3
-            bytes[offset] = r
-            bytes[offset + 1] = g
-            bytes[offset + 2] = b
-        }
-        return bytes
+    private struct GPUVisualKey: Equatable {
+        let state: AmbientStateKey
+        let rule: AmbientStateRule
+        let brightness: Double
+        let burstStart: CFTimeInterval?
+        let trackWidth: CGFloat
+        let ambientGlow: Bool
+        let barHeight: CGFloat
     }
+
+    private static let disabledActions: [String: CAAction] = [
+        "bounds": NSNull(),
+        "position": NSNull(),
+        "frame": NSNull(),
+        "backgroundColor": NSNull(),
+        "contents": NSNull(),
+        "opacity": NSNull(),
+        "hidden": NSNull(),
+        "shadowColor": NSNull(),
+        "shadowOpacity": NSNull(),
+        "shadowOffset": NSNull(),
+        "shadowRadius": NSNull(),
+        "shadowPath": NSNull(),
+        "path": NSNull(),
+        "colors": NSNull(),
+        "locations": NSNull(),
+        "cornerRadius": NSNull()
+    ]
 
     private static let srgbColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    private static let hardwareStageCGColor = CGColor(srgbRed: 0.085, green: 0.088, blue: 0.098, alpha: 1.0)
+    private static let trackDarkBaseCGColor = CGColor(srgbRed: 0.05, green: 0.06, blue: 0.09, alpha: 1.0)
+    private static let gaussianStopPositions: [Double] = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
+    private static let gaussianStopLocations: [NSNumber] = gaussianStopPositions.map { NSNumber(value: $0) }
+    private static let gaussianStopWeights: [Double] = {
+        let sigma = 0.22
+        let invDenom = -1.15 / (2.0 * sigma * sigma)
+        return gaussianStopPositions.enumerated().map { idx, s in
+            if idx == 0 || idx == gaussianStopPositions.count - 1 { return 0.0 }
+            let d = (s - 0.5) * 1.1
+            return exp(d * d * invDenom)
+        }
+    }()
+
+    private let bezelLayer = CALayer()
+    private let bezelRimGradient = CAGradientLayer()
+    private let bezelRimMask = CAShapeLayer()
+    private let glowLayer = CALayer()
+    private let trackClipLayer = CALayer()
+    private let gpuSolidLayer = CALayer()
+    private let gpuSpatialBaseLayer = CALayer()
+    private let gpuSpatialBeamLayer = CAGradientLayer()
+    private let pixelFrameLayer = CALayer()
+    private let fallbackGradientLayer = CAGradientLayer()
+    private let sheenLayer = CAGradientLayer()
+    private let innerRimGradient = CAGradientLayer()
+    private let innerRimMask = CAShapeLayer()
+    private let fallbackLabelContainer = NSStackView()
+    private let fallbackIconView = NSImageView()
+    private let fallbackTextField = NSTextField(labelWithString: "")
+
+    private weak var observedLive: AmbientLiveState?
+    private weak var observedLocalPreview: LocalAmbientPreviewModel?
+    private var hardwareFrameCancellable: AnyCancellable?
+    private var localPreviewFrameCancellable: AnyCancellable?
+    private var localPreviewActiveCancellable: AnyCancellable?
+
+    private var hasHardwareFrame = false
+    private var currentActivity: AmbientActivity = .empty
+    private var lastObservedActivity: AmbientActivity?
+    private var burstStarts: [AmbientStateKey: CFTimeInterval] = [:]
+    nonisolated(unsafe) private var flashExpiryTask: Task<Void, Never>?
+    private var currentConfig: AmbientLightingConfig = .standard
+    private var ambientEnabled = true
+    private var fallbackHex: String?
+    private var windowVisible = true
+    private var barHeight: CGFloat = 22
+    private var cornerRadius: CGFloat = 9
+    private var showFallbackLabel = false
+    private var showBezel = true
+    private var ambientGlow = false
+
+    private(set) var activeRenderMode: RenderMode = .nativeFallback
+    private var lastGPUVisualKey: GPUVisualKey?
+    private var lastDisplayedGPUState: AmbientStateKey?
+    private var lastLaidOutBounds: CGRect = .zero
+
+    var hasActiveGPUAnimation: Bool {
+        !(gpuSolidLayer.animationKeys()?.isEmpty ?? true)
+            || !(gpuSpatialBeamLayer.animationKeys()?.isEmpty ?? true)
+    }
+
+    var hasHardwareFrameSubscription: Bool {
+        hardwareFrameCancellable != nil
+    }
+
+    var hasLocalPreviewSubscription: Bool {
+        localPreviewFrameCancellable != nil
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let padding: CGFloat = showBezel ? 3.0 : 0.0
+        return NSSize(width: NSView.noIntrinsicMetric, height: barHeight + padding * 2)
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.masksToBounds = false
+        layer?.actions = Self.disabledActions
+        setupLayers()
+        setupFallbackLabel()
+        syncBackingScale()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    deinit {
+        flashExpiryTask?.cancel()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        syncBackingScale()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        syncBackingScale()
+    }
+
+    private func syncBackingScale() {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        layer?.contentsScale = scale
+        bezelLayer.contentsScale = scale
+        bezelRimGradient.contentsScale = scale
+        bezelRimMask.contentsScale = scale
+        glowLayer.contentsScale = scale
+        trackClipLayer.contentsScale = scale
+        gpuSolidLayer.contentsScale = scale
+        gpuSpatialBaseLayer.contentsScale = scale
+        gpuSpatialBeamLayer.contentsScale = scale
+        fallbackGradientLayer.contentsScale = scale
+        sheenLayer.contentsScale = scale
+        innerRimGradient.contentsScale = scale
+        innerRimMask.contentsScale = scale
+    }
+
+    private func setupLayers() {
+        guard let root = layer else { return }
+
+        bezelLayer.actions = Self.disabledActions
+        bezelLayer.backgroundColor = Self.hardwareStageCGColor
+        bezelLayer.cornerCurve = .continuous
+
+        bezelRimGradient.actions = Self.disabledActions
+        bezelRimGradient.startPoint = CGPoint(x: 0.5, y: 1)
+        bezelRimGradient.endPoint = CGPoint(x: 0.5, y: 0)
+        bezelRimGradient.colors = [
+            CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.40),
+            CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.14)
+        ]
+        bezelRimMask.actions = Self.disabledActions
+        bezelRimMask.fillColor = nil
+        bezelRimMask.strokeColor = CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
+        bezelRimMask.lineWidth = 0.85
+        bezelRimGradient.mask = bezelRimMask
+        bezelLayer.addSublayer(bezelRimGradient)
+        root.addSublayer(bezelLayer)
+
+        glowLayer.actions = Self.disabledActions
+        glowLayer.masksToBounds = false
+        root.addSublayer(glowLayer)
+
+        trackClipLayer.actions = Self.disabledActions
+        trackClipLayer.masksToBounds = true
+        trackClipLayer.cornerCurve = .continuous
+        trackClipLayer.backgroundColor = Self.trackDarkBaseCGColor
+        root.addSublayer(trackClipLayer)
+
+        gpuSolidLayer.actions = Self.disabledActions
+        trackClipLayer.addSublayer(gpuSolidLayer)
+
+        gpuSpatialBaseLayer.actions = Self.disabledActions
+        trackClipLayer.addSublayer(gpuSpatialBaseLayer)
+
+        gpuSpatialBeamLayer.actions = Self.disabledActions
+        gpuSpatialBeamLayer.startPoint = CGPoint(x: 0, y: 0.5)
+        gpuSpatialBeamLayer.endPoint = CGPoint(x: 1, y: 0.5)
+        gpuSpatialBeamLayer.locations = Self.gaussianStopLocations
+        trackClipLayer.addSublayer(gpuSpatialBeamLayer)
+
+        pixelFrameLayer.actions = Self.disabledActions
+        pixelFrameLayer.magnificationFilter = .linear
+        pixelFrameLayer.minificationFilter = .linear
+        pixelFrameLayer.contentsGravity = .resize
+        trackClipLayer.addSublayer(pixelFrameLayer)
+
+        fallbackGradientLayer.actions = Self.disabledActions
+        fallbackGradientLayer.startPoint = CGPoint(x: 0, y: 0.5)
+        fallbackGradientLayer.endPoint = CGPoint(x: 1, y: 0.5)
+        fallbackGradientLayer.colors = [
+            CGColor(srgbRed: 0.11, green: 0.13, blue: 0.18, alpha: 1.0),
+            CGColor(srgbRed: 0.08, green: 0.10, blue: 0.14, alpha: 1.0)
+        ]
+        trackClipLayer.addSublayer(fallbackGradientLayer)
+
+        sheenLayer.actions = Self.disabledActions
+        sheenLayer.startPoint = CGPoint(x: 0.5, y: 1)
+        sheenLayer.endPoint = CGPoint(x: 0.5, y: 0)
+        sheenLayer.locations = [0, 0.35, 0.65, 1]
+        sheenLayer.colors = [
+            CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.32),
+            CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.06),
+            CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.0),
+            CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.22)
+        ]
+        trackClipLayer.addSublayer(sheenLayer)
+
+        innerRimGradient.actions = Self.disabledActions
+        innerRimGradient.startPoint = CGPoint(x: 0.5, y: 1)
+        innerRimGradient.endPoint = CGPoint(x: 0.5, y: 0)
+        innerRimMask.actions = Self.disabledActions
+        innerRimMask.fillColor = nil
+        innerRimMask.strokeColor = CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
+        innerRimMask.lineWidth = 0.75
+        innerRimGradient.mask = innerRimMask
+        trackClipLayer.addSublayer(innerRimGradient)
+    }
+
+    private func setupFallbackLabel() {
+        fallbackIconView.image = NSImage(systemSymbolName: "keyboard", accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .regular))
+        fallbackIconView.contentTintColor = NSColor.white.withAlphaComponent(0.55)
+        fallbackIconView.setContentHuggingPriority(.required, for: .horizontal)
+
+        fallbackTextField.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        fallbackTextField.textColor = NSColor.white.withAlphaComponent(0.55)
+        fallbackTextField.lineBreakMode = .byTruncatingTail
+        fallbackTextField.backgroundColor = .clear
+        fallbackTextField.isBezeled = false
+        fallbackTextField.isEditable = false
+        fallbackTextField.isSelectable = false
+
+        fallbackLabelContainer.orientation = .horizontal
+        fallbackLabelContainer.alignment = .centerY
+        fallbackLabelContainer.spacing = 6
+        fallbackLabelContainer.addArrangedSubview(fallbackIconView)
+        fallbackLabelContainer.addArrangedSubview(fallbackTextField)
+        fallbackLabelContainer.translatesAutoresizingMaskIntoConstraints = false
+        fallbackLabelContainer.isHidden = true
+        addSubview(fallbackLabelContainer)
+
+        NSLayoutConstraint.activate([
+            fallbackLabelContainer.centerXAnchor.constraint(equalTo: centerXAnchor),
+            fallbackLabelContainer.centerYAnchor.constraint(equalTo: centerYAnchor),
+            fallbackLabelContainer.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 8),
+            fallbackLabelContainer.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8)
+        ])
+    }
+
+    func configure(
+        live: AmbientLiveState,
+        hasHardwareFrame: Bool,
+        activity: AmbientActivity,
+        config: AmbientLightingConfig,
+        ambientEnabled: Bool,
+        fallbackHex: String?,
+        localPreview: LocalAmbientPreviewModel?,
+        windowVisible: Bool,
+        barHeight: CGFloat,
+        cornerRadius: CGFloat,
+        showFallbackLabel: Bool,
+        showBezel: Bool,
+        ambientGlow: Bool
+    ) {
+        let sizeChanged = self.barHeight != barHeight || self.showBezel != showBezel || self.cornerRadius != cornerRadius
+        self.hasHardwareFrame = hasHardwareFrame
+        self.currentActivity = activity
+        self.currentConfig = config
+        self.ambientEnabled = ambientEnabled
+        self.fallbackHex = fallbackHex
+        self.windowVisible = windowVisible
+        self.barHeight = barHeight
+        self.cornerRadius = cornerRadius
+        self.showFallbackLabel = showFallbackLabel
+        self.showBezel = showBezel
+        self.ambientGlow = ambientGlow
+
+        observeActivityBursts(activity)
+        syncSubscriptions(live: live, localPreview: localPreview)
+
+        if let localPreview {
+            let interval = barHeight > 20 ? (1.0 / 30.0) : (1.0 / 20.0)
+            localPreview.configure(
+                activity: activity,
+                config: config,
+                visible: windowVisible && !hasHardwareFrame && ambientEnabled,
+                frameInterval: interval,
+                previewOnly: true
+            )
+        }
+
+        if sizeChanged {
+            invalidateIntrinsicContentSize()
+            syncLayerGeometry()
+        }
+        syncRenderState(allowTransition: true)
+    }
+
+    override func layout() {
+        super.layout()
+        guard bounds != lastLaidOutBounds else { return }
+        lastLaidOutBounds = bounds
+        syncLayerGeometry()
+        if activeRenderMode == .gpuAmbient {
+            syncRenderState(allowTransition: false)
+        }
+    }
+
+    private func observeActivityBursts(_ next: AmbientActivity) {
+        guard lastObservedActivity !== next else { return }
+        let previous = lastObservedActivity
+        lastObservedActivity = next
+        guard previous != next else { return }
+        let now = CACurrentMediaTime()
+        for key in AmbientStateKey.allCases where key != .idle {
+            if !next.contains(key) {
+                burstStarts[key] = nil
+            } else if next.hasNewOccurrence(of: key, since: previous) {
+                burstStarts[key] = now
+            }
+        }
+    }
+
+    private func syncSubscriptions(live: AmbientLiveState, localPreview: LocalAmbientPreviewModel?) {
+        let wantsHardwareSub = hasHardwareFrame && windowVisible
+        if wantsHardwareSub {
+            if observedLive !== live || hardwareFrameCancellable == nil {
+                observedLive = live
+                hardwareFrameCancellable = live.frame.$rgb.sink { [weak self] rgb in
+                    self?.handleHardwareRGBFrame(rgb)
+                }
+            }
+        } else {
+            hardwareFrameCancellable?.cancel()
+            hardwareFrameCancellable = nil
+            observedLive = live
+        }
+
+        if observedLocalPreview !== localPreview {
+            localPreviewActiveCancellable?.cancel()
+            localPreviewActiveCancellable = nil
+            localPreviewFrameCancellable?.cancel()
+            localPreviewFrameCancellable = nil
+            observedLocalPreview = localPreview
+
+            if let localPreview {
+                localPreviewActiveCancellable = localPreview.previewActiveSubject
+                    .removeDuplicates()
+                    .sink { [weak self] _ in
+                        self?.syncRenderState(allowTransition: false)
+                    }
+            }
+        }
+
+        let wantsLocalPreviewFrames = !hasHardwareFrame && ambientEnabled && windowVisible && (observedLocalPreview?.isPreviewActive == true)
+        if wantsLocalPreviewFrames, let localPreview = observedLocalPreview {
+            if localPreviewFrameCancellable == nil {
+                localPreviewFrameCancellable = localPreview.frameSubject.sink { [weak self] output in
+                    self?.handleLocalPreviewOutput(output)
+                }
+            }
+        } else {
+            localPreviewFrameCancellable?.cancel()
+            localPreviewFrameCancellable = nil
+        }
+    }
+
+    private func syncLayerGeometry() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        let padding: CGFloat = showBezel ? 3.0 : 0.0
+        let innerRect = bounds.insetBy(dx: padding, dy: padding)
+        let safeInner = CGRect(
+            x: innerRect.origin.x,
+            y: innerRect.origin.y,
+            width: max(0, innerRect.width),
+            height: max(0, innerRect.height)
+        )
+
+        bezelLayer.isHidden = !showBezel
+        if showBezel {
+            let outerRadius = cornerRadius + padding
+            bezelLayer.frame = bounds
+            bezelLayer.cornerRadius = outerRadius
+            bezelRimGradient.frame = bezelLayer.bounds
+            bezelRimMask.frame = bezelLayer.bounds
+            let bezelStrokeRect = bezelLayer.bounds.insetBy(dx: 0.425, dy: 0.425)
+            if bezelStrokeRect.width > 0 && bezelStrokeRect.height > 0 {
+                let r = min(outerRadius, min(bezelStrokeRect.width, bezelStrokeRect.height) * 0.5)
+                bezelRimMask.path = CGPath(roundedRect: bezelStrokeRect, cornerWidth: r, cornerHeight: r, transform: nil)
+            } else {
+                bezelRimMask.path = nil
+            }
+        }
+
+        glowLayer.frame = safeInner
+        if safeInner.width > 0 && safeInner.height > 0 {
+            let r = min(cornerRadius, min(safeInner.width, safeInner.height) * 0.5)
+            glowLayer.shadowPath = CGPath(roundedRect: glowLayer.bounds, cornerWidth: r, cornerHeight: r, transform: nil)
+        } else {
+            glowLayer.shadowPath = nil
+        }
+        glowLayer.shadowRadius = barHeight > 18 ? 14 : 6
+        glowLayer.shadowOffset = CGSize(width: 0, height: -(barHeight > 18 ? 4 : 2))
+
+        trackClipLayer.frame = safeInner
+        trackClipLayer.cornerRadius = cornerRadius
+
+        let trackBounds = trackClipLayer.bounds
+        gpuSolidLayer.frame = trackBounds
+        gpuSpatialBaseLayer.frame = trackBounds
+        pixelFrameLayer.frame = trackBounds
+        fallbackGradientLayer.frame = trackBounds
+        sheenLayer.frame = trackBounds
+        innerRimGradient.frame = trackBounds
+        innerRimMask.frame = trackBounds
+        let innerStrokeRect = trackBounds.insetBy(dx: 0.375, dy: 0.375)
+        if innerStrokeRect.width > 0 && innerStrokeRect.height > 0 {
+            let r = min(cornerRadius, min(innerStrokeRect.width, innerStrokeRect.height) * 0.5)
+            innerRimMask.path = CGPath(roundedRect: innerStrokeRect, cornerWidth: r, cornerHeight: r, transform: nil)
+        } else {
+            innerRimMask.path = nil
+        }
+    }
+
+    private func syncRenderState(allowTransition: Bool) {
+        if let live = observedLive {
+            syncSubscriptions(live: live, localPreview: observedLocalPreview)
+        }
+
+        let targetMode: RenderMode
+        if hasHardwareFrame {
+            targetMode = .hardwareFrames
+        } else if !ambientEnabled {
+            targetMode = .nativeFallback
+        } else if !windowVisible {
+            targetMode = fallbackHex != nil ? .hiddenStatic : .nativeFallback
+        } else if observedLocalPreview?.isPreviewActive == true {
+            targetMode = .localPreviewDemo
+        } else {
+            targetMode = .gpuAmbient
+        }
+
+        let previousMode = activeRenderMode
+        activeRenderMode = targetMode
+
+        if targetMode != .gpuAmbient {
+            cancelFlashExpiry()
+            lastGPUVisualKey = nil
+            lastDisplayedGPUState = nil
+            clearGPUAnimations()
+        }
+
+        switch targetMode {
+        case .hardwareFrames:
+            handleHardwareRGBFrame(observedLive?.frame.rgb)
+
+        case .localPreviewDemo:
+            if let output = observedLocalPreview?.frameSubject.value {
+                handleLocalPreviewOutput(output)
+            }
+
+        case .hiddenStatic:
+            if let fallbackHex, let (r, g, b) = DeckColorHex.rgbBytes(fallbackHex) {
+                let color = CGColor(srgbRed: CGFloat(r) / 255, green: CGFloat(g) / 255, blue: CGFloat(b) / 255, alpha: 1)
+                applyStaticActiveColor(color)
+            } else {
+                applyNativeFallback(label: currentConfig.inactiveLightBarLabel)
+            }
+
+        case .nativeFallback:
+            applyNativeFallback(label: currentConfig.inactiveLightBarLabel)
+
+        case .gpuAmbient:
+            applyGPUAmbient(allowTransition: allowTransition && previousMode == .gpuAmbient)
+        }
+    }
+
+    private func handleHardwareRGBFrame(_ rgb: [UInt8]?) {
+        guard activeRenderMode == .hardwareFrames else { return }
+        if let rgb, rgb.count == Made90LightbarRowGeometry.totalLEDs * 3 {
+            applyPixelRGBFrame(rgb)
+        } else {
+            applyNativeFallback(label: currentConfig.inactiveLightBarLabel)
+        }
+    }
+
+    private func handleLocalPreviewOutput(_ output: Made90AmbientOutput) {
+        guard activeRenderMode == .localPreviewDemo else { return }
+        switch output {
+        case .frame(_, _, let rgb):
+            if observedLocalPreview?.isAnimating == false, Self.isNearlyBlack(rgb), let fallbackHex,
+               let (r, g, b) = DeckColorHex.rgbBytes(fallbackHex) {
+                let color = CGColor(srgbRed: CGFloat(r) / 255, green: CGFloat(g) / 255, blue: CGFloat(b) / 255, alpha: 1)
+                applyStaticActiveColor(color)
+            } else {
+                applyPixelRGBFrame(rgb)
+            }
+        case .releaseNative:
+            applyNativeFallback(label: currentConfig.inactiveLightBarLabel)
+        }
+    }
+
+    private func applyGPUAmbient(allowTransition: Bool) {
+        let now = CACurrentMediaTime()
+        let activeState = currentActivity.highestPriority(in: currentConfig) { [burstStarts] key, duration in
+            guard let start = burstStarts[key] else { return false }
+            return now >= start && (now - start) < duration
+        }
+
+        guard let state = activeState else {
+            cancelFlashExpiry()
+            lastGPUVisualKey = nil
+            lastDisplayedGPUState = nil
+            applyNativeFallback(label: currentConfig.inactiveLightBarLabel)
+            return
+        }
+
+        let rule = currentConfig.rule(for: state)
+        guard rule.enabled, rule.style != .releaseNative else {
+            cancelFlashExpiry()
+            lastGPUVisualKey = nil
+            lastDisplayedGPUState = nil
+            applyNativeFallback(label: currentConfig.inactiveLightBarLabel)
+            return
+        }
+
+        let burstStart = (rule.style == .flash) ? burstStarts[state] : nil
+        let trackWidth = max(1, trackClipLayer.bounds.width)
+        let visualKey = GPUVisualKey(
+            state: state,
+            rule: rule,
+            brightness: currentConfig.brightness,
+            burstStart: burstStart,
+            trackWidth: (rule.style == .pingPong || rule.style == .flowRight) ? trackWidth : 0,
+            ambientGlow: ambientGlow,
+            barHeight: barHeight
+        )
+        guard visualKey != lastGPUVisualKey else { return }
+
+        let previousState = lastDisplayedGPUState
+        lastGPUVisualKey = visualKey
+        lastDisplayedGPUState = state
+
+        let (rByte, gByte, bByte) = DeckColorHex.rgbBytes(rule.color) ?? (255, 255, 255)
+        let r = CGFloat(rByte) / 255.0
+        let g = CGFloat(gByte) / 255.0
+        let b = CGFloat(bByte) / 255.0
+        let gain = min(1.0, max(0.0, currentConfig.brightness))
+        let baseColor = CGColor(srgbRed: r, green: g, blue: b, alpha: 1.0)
+        let glowOpacity: Float = ambientGlow ? Float(barHeight > 18 ? 0.42 : 0.34) : 0.0
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        fallbackGradientLayer.isHidden = true
+        fallbackLabelContainer.isHidden = true
+        pixelFrameLayer.isHidden = true
+        pixelFrameLayer.contents = nil
+        sheenLayer.isHidden = false
+        setActiveRimColors()
+
+        gpuSolidLayer.removeAllAnimations()
+        gpuSpatialBeamLayer.removeAllAnimations()
+        glowLayer.removeAllAnimations()
+
+        glowLayer.isHidden = !ambientGlow
+        glowLayer.shadowColor = baseColor
+        glowLayer.shadowOpacity = glowOpacity
+        glowLayer.opacity = 1.0
+
+        switch rule.style {
+        case .steady:
+            cancelFlashExpiry()
+            gpuSpatialBaseLayer.isHidden = true
+            gpuSpatialBeamLayer.isHidden = true
+            gpuSolidLayer.isHidden = false
+            let scale = CGFloat(rule.maxBrightness * gain)
+            gpuSolidLayer.backgroundColor = CGColor(srgbRed: r * scale, green: g * scale, blue: b * scale, alpha: 1.0)
+            gpuSolidLayer.opacity = 1.0
+
+        case .breath:
+            cancelFlashExpiry()
+            gpuSpatialBaseLayer.isHidden = true
+            gpuSpatialBeamLayer.isHidden = true
+            gpuSolidLayer.isHidden = false
+            gpuSolidLayer.backgroundColor = baseColor
+            let low = Float(min(1.0, max(0.0, rule.minBrightness * gain)))
+            let high = Float(min(1.0, max(Double(low), rule.maxBrightness * gain)))
+            gpuSolidLayer.opacity = high
+
+            let pulse = CABasicAnimation(keyPath: "opacity")
+            pulse.fromValue = low
+            pulse.toValue = high
+            pulse.duration = max(0.25, rule.periodSeconds / 2.0)
+            pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            pulse.autoreverses = true
+            pulse.repeatCount = .infinity
+            pulse.isRemovedOnCompletion = false
+            gpuSolidLayer.add(pulse, forKey: "gpuBreath")
+
+            if ambientGlow {
+                let glowPulse = CABasicAnimation(keyPath: "opacity")
+                glowPulse.fromValue = max(0.35, low)
+                glowPulse.toValue = high
+                glowPulse.duration = pulse.duration
+                glowPulse.timingFunction = pulse.timingFunction
+                glowPulse.autoreverses = true
+                glowPulse.repeatCount = .infinity
+                glowPulse.isRemovedOnCompletion = false
+                glowLayer.add(glowPulse, forKey: "gpuGlowBreath")
+            }
+
+        case .pingPong, .flowRight:
+            cancelFlashExpiry()
+            gpuSolidLayer.isHidden = true
+            gpuSpatialBaseLayer.isHidden = false
+            gpuSpatialBeamLayer.isHidden = false
+
+            let baseLevel = min(0.99, max(0.0, rule.minBrightness * gain))
+            let peakLevel = min(1.0, max(baseLevel, rule.maxBrightness * gain))
+            let baseScale = CGFloat(baseLevel)
+            gpuSpatialBaseLayer.backgroundColor = CGColor(
+                srgbRed: r * baseScale,
+                green: g * baseScale,
+                blue: b * baseScale,
+                alpha: 1.0
+            )
+            let peakAlpha = (peakLevel - baseLevel) / max(0.001, 1.0 - baseLevel)
+            gpuSpatialBeamLayer.colors = Self.gaussianStopWeights.map { weight in
+                CGColor(srgbRed: r, green: g, blue: b, alpha: CGFloat(min(1.0, max(0.0, peakAlpha * weight))))
+            }
+
+            let trackBounds = trackClipLayer.bounds
+            let beamWidth = max(4, trackBounds.width * 1.1)
+            gpuSpatialBeamLayer.bounds = CGRect(x: 0, y: 0, width: beamWidth, height: trackBounds.height)
+            let midY = trackBounds.midY
+
+            let sweep = CABasicAnimation(keyPath: "position.x")
+            if rule.style == .pingPong {
+                let startX = trackBounds.width * 0.02
+                let endX = trackBounds.width * 0.98
+                gpuSpatialBeamLayer.position = CGPoint(x: startX, y: midY)
+                sweep.fromValue = startX
+                sweep.toValue = endX
+                sweep.duration = max(0.25, rule.periodSeconds / 2.0)
+                sweep.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                sweep.autoreverses = true
+            } else {
+                let startX = trackBounds.width * -0.22
+                let endX = trackBounds.width * 1.22
+                gpuSpatialBeamLayer.position = CGPoint(x: startX, y: midY)
+                sweep.fromValue = startX
+                sweep.toValue = endX
+                sweep.duration = max(0.35, rule.periodSeconds)
+                sweep.timingFunction = CAMediaTimingFunction(name: .linear)
+                sweep.autoreverses = false
+            }
+            sweep.repeatCount = .infinity
+            sweep.isRemovedOnCompletion = false
+            gpuSpatialBeamLayer.add(sweep, forKey: "gpuSpatialSweep")
+
+        case .flash:
+            gpuSpatialBaseLayer.isHidden = true
+            gpuSpatialBeamLayer.isHidden = true
+            gpuSolidLayer.isHidden = false
+            gpuSolidLayer.backgroundColor = baseColor
+
+            let peak = Float(min(1.0, max(0.0, rule.maxBrightness * gain)))
+            let cycle = max(0.1, rule.flashCycleSeconds)
+            let onFraction = min(1.0, max(0.05, rule.flashOnSeconds / cycle))
+            let edgeFraction = min(onFraction * 0.45, max(0.01, rule.flashEdgeSeconds / cycle))
+
+            let anim = CAKeyframeAnimation(keyPath: "opacity")
+            anim.values = [0.0, peak, peak, 0.0, 0.0]
+            anim.keyTimes = [
+                0.0,
+                NSNumber(value: edgeFraction),
+                NSNumber(value: max(edgeFraction, onFraction - edgeFraction)),
+                NSNumber(value: onFraction),
+                1.0
+            ]
+            anim.duration = cycle
+            anim.repeatCount = Float(max(1, rule.flashCount))
+            anim.fillMode = .forwards
+            anim.isRemovedOnCompletion = false
+            if let burstStart {
+                let elapsed = max(0, now - burstStart)
+                anim.beginTime = CACurrentMediaTime() - elapsed
+                let remaining = max(0.02, rule.flashBurstDuration - elapsed)
+                scheduleFlashExpiry(after: remaining)
+            } else {
+                scheduleFlashExpiry(after: rule.flashBurstDuration)
+            }
+            gpuSolidLayer.opacity = 0.0
+            gpuSolidLayer.add(anim, forKey: "gpuFlash")
+
+        case .releaseNative:
+            cancelFlashExpiry()
+            applyNativeFallback(label: currentConfig.inactiveLightBarLabel)
+            CATransaction.commit()
+            return
+        }
+
+        if allowTransition,
+           let previousState,
+           previousState != state,
+           currentConfig.transitionCurve != .none {
+            let duration = (rule.style == .flash)
+                ? currentConfig.urgentTransitionSeconds
+                : currentConfig.transitionSeconds
+            if duration > 0.01 {
+                let fade = CATransition()
+                fade.type = .fade
+                fade.duration = duration
+                fade.timingFunction = CAMediaTimingFunction(
+                    name: currentConfig.transitionCurve == .linear ? .linear : .easeInEaseOut
+                )
+                trackClipLayer.add(fade, forKey: "gpuStateTransition")
+            }
+        }
+
+        CATransaction.commit()
+    }
+
+    private func applyPixelRGBFrame(_ rgb: [UInt8]) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        fallbackGradientLayer.isHidden = true
+        fallbackLabelContainer.isHidden = true
+        gpuSolidLayer.isHidden = true
+        gpuSpatialBaseLayer.isHidden = true
+        gpuSpatialBeamLayer.isHidden = true
+        pixelFrameLayer.isHidden = false
+        sheenLayer.isHidden = false
+        setActiveRimColors()
+
+        let glowColor: CGColor
+        if let uniform = Self.uniformCGColor(rgb) {
+            pixelFrameLayer.contents = nil
+            pixelFrameLayer.backgroundColor = uniform
+            glowColor = uniform
+        } else {
+            pixelFrameLayer.backgroundColor = nil
+            pixelFrameLayer.contents = Self.makeOpticalImage(rgb: rgb)
+            glowColor = Self.averageCGColor(rgb)
+        }
+
+        glowLayer.isHidden = !ambientGlow
+        if ambientGlow {
+            glowLayer.shadowColor = glowColor
+            glowLayer.shadowOpacity = Float(barHeight > 18 ? 0.42 : 0.34)
+            glowLayer.opacity = 1.0
+        }
+    }
+
+    private func applyStaticActiveColor(_ color: CGColor) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        fallbackGradientLayer.isHidden = true
+        fallbackLabelContainer.isHidden = true
+        gpuSpatialBaseLayer.isHidden = true
+        gpuSpatialBeamLayer.isHidden = true
+        pixelFrameLayer.isHidden = true
+        pixelFrameLayer.contents = nil
+        gpuSolidLayer.isHidden = false
+        gpuSolidLayer.removeAllAnimations()
+        gpuSolidLayer.backgroundColor = color
+        gpuSolidLayer.opacity = 1.0
+        sheenLayer.isHidden = false
+        setActiveRimColors()
+
+        glowLayer.isHidden = !ambientGlow
+        if ambientGlow {
+            glowLayer.removeAllAnimations()
+            glowLayer.shadowColor = color
+            glowLayer.shadowOpacity = Float(barHeight > 18 ? 0.42 : 0.34)
+            glowLayer.opacity = 1.0
+        }
+    }
+
+    private func applyNativeFallback(label: String) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        clearGPUAnimations()
+        gpuSolidLayer.isHidden = true
+        gpuSpatialBaseLayer.isHidden = true
+        gpuSpatialBeamLayer.isHidden = true
+        pixelFrameLayer.isHidden = true
+        pixelFrameLayer.contents = nil
+        sheenLayer.isHidden = true
+        glowLayer.isHidden = true
+        fallbackGradientLayer.isHidden = false
+
+        innerRimGradient.colors = [
+            CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.10),
+            CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.10)
+        ]
+
+        fallbackTextField.stringValue = label
+        fallbackLabelContainer.isHidden = !showFallbackLabel
+    }
+
+    private func setActiveRimColors() {
+        innerRimGradient.colors = [
+            CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.30),
+            CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.08)
+        ]
+    }
+
+    private func clearGPUAnimations() {
+        gpuSolidLayer.removeAllAnimations()
+        gpuSpatialBeamLayer.removeAllAnimations()
+        glowLayer.removeAllAnimations()
+        trackClipLayer.removeAnimation(forKey: "gpuStateTransition")
+    }
+
+    private func scheduleFlashExpiry(after delay: TimeInterval) {
+        cancelFlashExpiry()
+        let seconds = max(0.02, delay)
+        flashExpiryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            guard !Task.isCancelled, let self else { return }
+            self.flashExpiryTask = nil
+            self.lastGPUVisualKey = nil
+            self.syncRenderState(allowTransition: true)
+        }
+    }
+
+    private func cancelFlashExpiry() {
+        flashExpiryTask?.cancel()
+        flashExpiryTask = nil
+    }
+
+    // MARK: - Pixel Helpers
 
     static func isNearlyBlack(_ rgb: [UInt8]) -> Bool {
         guard !rgb.isEmpty else { return true }
@@ -715,7 +1347,7 @@ private struct AmbientLightBarOpticalCanvas: View {
         return true
     }
 
-    private static func uniformColor(_ rgb: [UInt8]) -> Color? {
+    private static func uniformCGColor(_ rgb: [UInt8]) -> CGColor? {
         guard rgb.count >= 3 else { return nil }
         let r = rgb[0], g = rgb[1], b = rgb[2]
         var i = 3
@@ -723,11 +1355,11 @@ private struct AmbientLightBarOpticalCanvas: View {
             if rgb[i] != r || rgb[i + 1] != g || rgb[i + 2] != b { return nil }
             i += 3
         }
-        return Color(red: Double(r) / 255.0, green: Double(g) / 255.0, blue: Double(b) / 255.0)
+        return CGColor(srgbRed: CGFloat(r) / 255.0, green: CGFloat(g) / 255.0, blue: CGFloat(b) / 255.0, alpha: 1.0)
     }
 
-    private static func averageColor(_ rgb: [UInt8]) -> Color {
-        guard rgb.count >= 3 else { return .clear }
+    private static func averageCGColor(_ rgb: [UInt8]) -> CGColor {
+        guard rgb.count >= 3 else { return CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0) }
         let count = rgb.count / 3
         var rSum = 0, gSum = 0, bSum = 0
         var idx = 0
@@ -737,10 +1369,11 @@ private struct AmbientLightBarOpticalCanvas: View {
             bSum += Int(rgb[idx + 2])
             idx += 3
         }
-        return Color(
-            red: Double(rSum) / (Double(count) * 255.0),
-            green: Double(gSum) / (Double(count) * 255.0),
-            blue: Double(bSum) / (Double(count) * 255.0)
+        return CGColor(
+            srgbRed: CGFloat(rSum) / (CGFloat(count) * 255.0),
+            green: CGFloat(gSum) / (CGFloat(count) * 255.0),
+            blue: CGFloat(bSum) / (CGFloat(count) * 255.0),
+            alpha: 1.0
         )
     }
 
@@ -765,53 +1398,5 @@ private struct AmbientLightBarOpticalCanvas: View {
             shouldInterpolate: true,
             intent: .defaultIntent
         )
-    }
-}
-
-private struct AmbientLightBarNativeFallback: View {
-    let label: String
-    let height: CGFloat
-    let cornerRadius: CGFloat
-    let showFallbackLabel: Bool
-    let showBezel: Bool
-
-    var body: some View {
-        let inner = ZStack {
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [
-                            Color(red: 0.11, green: 0.13, blue: 0.18),
-                            Color(red: 0.08, green: 0.10, blue: 0.14)
-                        ],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                )
-            if showFallbackLabel {
-                HStack(spacing: 6) {
-                    Image(systemName: "keyboard")
-                        .font(.system(size: 11))
-                    Text(label)
-                        .font(.system(size: 11.5, weight: .medium))
-                }
-                .foregroundStyle(Color.white.opacity(0.55))
-            }
-        }
-        .frame(height: height)
-        .overlay(
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.8)
-        )
-
-        Group {
-            if showBezel {
-                inner
-                    .padding(3.5)
-                    .background(DeckPalette.hardwareStage, in: RoundedRectangle(cornerRadius: cornerRadius + 3.5, style: .continuous))
-            } else {
-                inner
-            }
-        }
     }
 }

@@ -96,28 +96,117 @@ public enum MenuBarDisplayStyle: String, Codable, CaseIterable, Identifiable, Se
     case smartCount
     case statusDot
     case iconOnly
-    case lightBar
 
     public var id: String { rawValue }
 
-    package var showsCount: Bool { self == .smartCount || self == .lightBar }
+    package var showsCount: Bool { self == .smartCount }
+    package var showsDot: Bool { self == .smartCount || self == .statusDot }
 
     public var title: String {
         switch self {
         case .smartCount: "图标与计数"
         case .statusDot: "图标与光点"
         case .iconOnly: "极简图标"
-        case .lightBar: "顶部灯带"
         }
     }
 
     public var subtitle: String {
         switch self {
-        case .smartCount: "显示状态和数量"
-        case .statusDot: "隐藏数量"
-        case .iconOnly: "不显示状态或数量"
-        case .lightBar: "菜单栏背光与计数"
+        case .smartCount: "显示状态光点与数量"
+        case .statusDot: "仅显示状态光点"
+        case .iconOnly: "仅显示应用图标"
         }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        if let canonical = Self(rawValue: raw) {
+            self = canonical
+            return
+        }
+        if raw == "lightBar" {
+            self = .smartCount
+            return
+        }
+        throw DecodingError.dataCorruptedError(
+            in: container,
+            debugDescription: "Unknown MenuBarDisplayStyle: \(raw)"
+        )
+    }
+}
+
+public struct ScreenLightDisplayTarget: Codable, Equatable, Sendable {
+    public enum Mode: String, Codable, CaseIterable, Identifiable, Sendable {
+        case all
+        case specific
+
+        public var id: String { rawValue }
+
+        public var title: String {
+            switch self {
+            case .all: "所有屏幕"
+            case .specific: "指定屏幕"
+            }
+        }
+
+        public var subtitle: String {
+            switch self {
+            case .all: "在所有带菜单栏的屏幕上同时展示"
+            case .specific: "仅在勾选的屏幕上展示"
+            }
+        }
+    }
+
+    public var mode: Mode = .all
+    public var displayIDs: [String] = []
+    public var displayNames: [String: String] = [:]
+
+    public static let all = ScreenLightDisplayTarget(mode: .all, displayIDs: [], displayNames: [:])
+
+    public init(
+        mode: Mode = .all,
+        displayIDs: [String] = [],
+        displayNames: [String: String] = [:]
+    ) {
+        self.mode = mode
+        self.displayIDs = displayIDs
+        self.displayNames = displayNames
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        mode = try values.decodeIfPresent(Mode.self, forKey: .mode) ?? .all
+        displayIDs = try values.decodeIfPresent([String].self, forKey: .displayIDs) ?? []
+        displayNames = try values.decodeIfPresent([String: String].self, forKey: .displayNames) ?? [:]
+    }
+
+    public func includes(displayID: String) -> Bool {
+        switch mode {
+        case .all:
+            return true
+        case .specific:
+            return displayIDs.contains(displayID)
+        }
+    }
+
+    public func normalized() -> ScreenLightDisplayTarget {
+        var seen = Set<String>()
+        let cleanIDs = displayIDs
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+        var cleanNames: [String: String] = [:]
+        for id in cleanIDs {
+            if let rawName = displayNames[id]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawName.isEmpty {
+                cleanNames[id] = rawName
+            }
+        }
+        return ScreenLightDisplayTarget(
+            mode: mode,
+            displayIDs: cleanIDs,
+            displayNames: cleanNames
+        )
     }
 }
 
@@ -134,7 +223,10 @@ public struct DeckPreferences: Codable, Equatable, Sendable {
     public var anchors: [DeckAnchor] = []
     public var notifications: Bool = false
     public var nativeAmbient: Bool = false
+    public var menuBarIconEnabled: Bool = true
     public var menuBarStyle: MenuBarDisplayStyle = .smartCount
+    public var menuBarLightEnabled: Bool = false
+    public var menuBarLightDisplayTarget: ScreenLightDisplayTarget = .all
     public var openWindowOnLaunch: Bool = true
     public var autoCheckUpdates: Bool = true
     public var colors: [String: String] = [:]
@@ -202,7 +294,10 @@ extension DeckPreferences {
         case anchors
         case notifications
         case nativeAmbient
+        case menuBarIconEnabled
         case menuBarStyle
+        case menuBarLightEnabled
+        case menuBarLightDisplayTarget
         case openWindowOnLaunch
         case autoCheckUpdates
         case colors
@@ -237,7 +332,25 @@ extension DeckPreferences {
         anchors = try values.decodeIfPresent([DeckAnchor].self, forKey: .anchors) ?? []
         notifications = try values.decodeIfPresent(Bool.self, forKey: .notifications) ?? false
         nativeAmbient = try values.decodeIfPresent(Bool.self, forKey: .nativeAmbient) ?? false
-        menuBarStyle = try values.decodeIfPresent(MenuBarDisplayStyle.self, forKey: .menuBarStyle) ?? .smartCount
+        menuBarIconEnabled = try values.decodeIfPresent(Bool.self, forKey: .menuBarIconEnabled) ?? true
+        let rawMenuBarStyle = try values.decodeIfPresent(String.self, forKey: .menuBarStyle)
+        if let rawMenuBarStyle {
+            if let parsed = MenuBarDisplayStyle(rawValue: rawMenuBarStyle) {
+                menuBarStyle = parsed
+            } else if rawMenuBarStyle == "lightBar" {
+                menuBarStyle = .smartCount
+            } else {
+                menuBarStyle = .smartCount
+            }
+        } else {
+            menuBarStyle = .smartCount
+        }
+        if let explicitLightEnabled = try values.decodeIfPresent(Bool.self, forKey: .menuBarLightEnabled) {
+            menuBarLightEnabled = explicitLightEnabled
+        } else {
+            menuBarLightEnabled = (rawMenuBarStyle == "lightBar")
+        }
+        menuBarLightDisplayTarget = (try values.decodeIfPresent(ScreenLightDisplayTarget.self, forKey: .menuBarLightDisplayTarget) ?? .all).normalized()
         openWindowOnLaunch = try values.decodeIfPresent(Bool.self, forKey: .openWindowOnLaunch) ?? true
         autoCheckUpdates = try values.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
         colors = try values.decodeIfPresent([String: String].self, forKey: .colors) ?? [:]
@@ -260,7 +373,10 @@ extension DeckPreferences {
         try container.encode(anchors, forKey: .anchors)
         try container.encode(notifications, forKey: .notifications)
         try container.encode(nativeAmbient, forKey: .nativeAmbient)
+        try container.encode(menuBarIconEnabled, forKey: .menuBarIconEnabled)
         try container.encode(menuBarStyle, forKey: .menuBarStyle)
+        try container.encode(menuBarLightEnabled, forKey: .menuBarLightEnabled)
+        try container.encode(menuBarLightDisplayTarget, forKey: .menuBarLightDisplayTarget)
         try container.encode(openWindowOnLaunch, forKey: .openWindowOnLaunch)
         try container.encode(autoCheckUpdates, forKey: .autoCheckUpdates)
         try container.encode(colors, forKey: .colors)
@@ -280,7 +396,9 @@ public enum PreferenceEdit {
     case setAttentionIndicatorMode(DeckKeyIndicatorMode)
     case upsertAnchor(DeckAnchor), removeAnchor(UUID), clearAnchors
     case clearAllHotkeys
-    case menuBarStyle(MenuBarDisplayStyle), openWindowOnLaunch(Bool), autoCheckUpdates(Bool)
+    case menuBarIconEnabled(Bool), menuBarStyle(MenuBarDisplayStyle)
+    case menuBarLightEnabled(Bool), menuBarLightDisplayTarget(ScreenLightDisplayTarget)
+    case openWindowOnLaunch(Bool), autoCheckUpdates(Bool)
     case ambientEnabled(Bool), color(DeckState, String), resetColors
     case keyMatrixEnabled(Bool), keyMatrixBackgroundColor(String)
     case updateLighting(AmbientLightingConfig), applyLightingPreset(AmbientLightingConfig), resetLighting
@@ -643,7 +761,10 @@ public struct PreferenceStore: PreferenceStoring, Sendable {
             }
         case .notifications(let value): next.notifications = value
         case .nativeAmbient(let value): next.nativeAmbient = value
+        case .menuBarIconEnabled(let value): next.menuBarIconEnabled = value
         case .menuBarStyle(let style): next.menuBarStyle = style
+        case .menuBarLightEnabled(let value): next.menuBarLightEnabled = value
+        case .menuBarLightDisplayTarget(let target): next.menuBarLightDisplayTarget = target.normalized()
         case .openWindowOnLaunch(let value): next.openWindowOnLaunch = value
         case .autoCheckUpdates(let value): next.autoCheckUpdates = value
         case .ambientEnabled(let value): next.ambientEnabled = value
@@ -735,6 +856,7 @@ public struct PreferenceStore: PreferenceStoring, Sendable {
         next.colors = normalizedColors(value.colors)
         next.lighting = value.lighting.normalized()
         next.menuBarLighting = value.menuBarLighting.normalized()
+        next.menuBarLightDisplayTarget = value.menuBarLightDisplayTarget.normalized()
         let validCommandIDs = Set(next.commands.map(\.id))
         next.hotkeyBindings.t3Commands = next.hotkeyBindings.t3Commands.filter { validCommandIDs.contains($0.key) }
         next.hotkeyBindings.t3Sidebar = next.hotkeyBindings.t3Sidebar.filter { (1...9).contains($0.key) }

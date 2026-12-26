@@ -356,7 +356,10 @@ public final class DeckStore: ObservableObject {
             unseenFinishedCount: boardState.finishedCount,
             isMonitorConnected: isMonitorConnected,
             monitorErrors: errors,
+            menuBarIconEnabled: preferences.menuBarIconEnabled,
             menuBarStyle: preferences.menuBarStyle,
+            menuBarLightEnabled: preferences.menuBarLightEnabled,
+            menuBarLightDisplayTarget: preferences.menuBarLightDisplayTarget,
             ambientEnabled: preferences.ambientEnabled,
             nativeAmbientEnabled: preferences.nativeAmbient,
             ambientHardwareActive: ambientHardwareActive ?? isAmbientHardwareActive,
@@ -1028,7 +1031,10 @@ public final class DeckStore: ObservableObject {
             || previous.favorites != preferences.favorites
             || previous.ambientEnabled != preferences.ambientEnabled
             || previous.nativeAmbient != preferences.nativeAmbient
+            || previous.menuBarIconEnabled != preferences.menuBarIconEnabled
             || previous.menuBarStyle != preferences.menuBarStyle
+            || previous.menuBarLightEnabled != preferences.menuBarLightEnabled
+            || previous.menuBarLightDisplayTarget != preferences.menuBarLightDisplayTarget
             || previous.lighting != preferences.lighting
             || previous.menuBarLighting != preferences.menuBarLighting
             || previous.colors != preferences.colors {

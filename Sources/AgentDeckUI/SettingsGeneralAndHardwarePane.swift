@@ -52,15 +52,29 @@ struct SettingsGeneralPane: View {
             .settingsSearchHighlight(["appearance"], highlightedID: navigation.highlightedEntryID)
 
             StudioSectionCard(
-                "菜单栏样式",
+                "菜单栏与屏幕灯带",
+                subtitle: "菜单栏图标与屏幕顶部灯带相互独立，可同时启用或单独开启。",
                 icon: "menubar.rectangle"
             ) {
                 SettingsMenuBarStyleSectionContent(
                     surface: store.dashboardSurface,
+                    menuBarIconEnabled: preferences.menuBarIconEnabled,
                     menuBarStyle: preferences.menuBarStyle,
+                    menuBarLightEnabled: preferences.menuBarLightEnabled,
+                    menuBarLightDisplayTarget: preferences.menuBarLightDisplayTarget,
                     menuBarLighting: preferences.menuBarLighting,
+                    onToggleIcon: { enabled in
+                        if store.edit(.menuBarIconEnabled(enabled)) {
+                            navigation.showNotice(enabled ? "已开启菜单栏图标" : "已隐藏菜单栏图标，并在程序坞显示")
+                        }
+                    },
                     onSelectStyle: { style in
                         _ = store.edit(.menuBarStyle(style))
+                    },
+                    onToggleLightBar: { enabled in
+                        if store.edit(.menuBarLightEnabled(enabled)) {
+                            navigation.showNotice(enabled ? "已开启 Mac 顶部灯带" : "已关闭 Mac 顶部灯带")
+                        }
                     },
                     onConfigureLightBar: {
                         navigation.navigate(to: .menuBarLight, highlight: "menubar-light")
@@ -76,12 +90,14 @@ struct SettingsGeneralPane: View {
                 VStack(alignment: .leading, spacing: 11) {
                     StudioToggleRow(
                         title: "启动时打开控制台",
-                        subtitle: "关闭此选项后，启动时只显示菜单栏图标。",
+                        subtitle: preferences.menuBarIconEnabled
+                            ? "关闭此选项后，启动时只显示菜单栏图标。"
+                            : "关闭此选项后，启动时在后台运行，可通过程序坞或快捷键打开控制台。",
                         isOn: Binding(
                             get: { preferences.openWindowOnLaunch },
                             set: { value in
                                 if store.edit(.openWindowOnLaunch(value)) {
-                                    navigation.showNotice(value ? "已设为启动时打开控制台" : "启动时仅显示菜单栏图标")
+                                    navigation.showNotice(value ? "已设为启动时打开控制台" : "启动时不自动打开控制台")
                                 }
                             }
                         )
@@ -423,39 +439,78 @@ private struct SettingsMenuBarStyleSectionContent: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var scheme
     @ObservedObject var surface: DashboardSurfaceModel
+    let menuBarIconEnabled: Bool
     let menuBarStyle: MenuBarDisplayStyle
+    let menuBarLightEnabled: Bool
+    let menuBarLightDisplayTarget: ScreenLightDisplayTarget
     let menuBarLighting: AmbientLightingConfig
+    let onToggleIcon: (Bool) -> Void
     let onSelectStyle: (MenuBarDisplayStyle) -> Void
+    let onToggleLightBar: (Bool) -> Void
     let onConfigureLightBar: () -> Void
 
     var body: some View {
         let status = MenuBarStatusSignature(snapshot: surface.snapshot)
-        VStack(spacing: 10) {
-            HStack(alignment: .top, spacing: 8) {
-                ForEach(MenuBarDisplayStyle.allCases) { style in
-                    menuBarStyleCard(style, status: status)
+        VStack(alignment: .leading, spacing: 11) {
+            StudioToggleRow(
+                title: "显示菜单栏图标",
+                subtitle: menuBarIconEnabled
+                    ? "在 macOS 菜单栏显示状态图标与快捷浮窗。"
+                    : "已隐藏菜单栏图标，并在程序坞中显示以便随时打开控制台。",
+                isOn: Binding(
+                    get: { menuBarIconEnabled },
+                    set: { onToggleIcon($0) }
+                )
+            )
+
+            if menuBarIconEnabled {
+                HStack(alignment: .top, spacing: 8) {
+                    ForEach(MenuBarDisplayStyle.allCases) { style in
+                        menuBarStyleCard(style, status: status)
+                    }
                 }
+                .fixedSize(horizontal: false, vertical: true)
             }
-            .fixedSize(horizontal: false, vertical: true)
-            if menuBarStyle == .lightBar {
-                HStack {
-                    Text(lightBarHint(status))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(DeckPalette.textSecondary)
-                    Spacer(minLength: 4)
-                    Button("配置 Mac 顶部灯带…", action: onConfigureLightBar)
-                        .buttonStyle(DeckSecondaryButtonStyle(compact: true))
-                }
+
+            StudioDivider()
+
+            StudioToggleRow(
+                title: "启用 Mac 顶部灯带",
+                subtitle: "在屏幕顶部菜单栏后方显示会话状态光效，无需开启菜单栏图标也可独立使用。",
+                isOn: Binding(
+                    get: { menuBarLightEnabled },
+                    set: { onToggleLightBar($0) }
+                )
+            )
+
+            HStack(spacing: 8) {
+                Text(lightBarHint(status))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(DeckPalette.textSecondary)
+                Spacer(minLength: 4)
+                Button("配置灯带与屏幕…", action: onConfigureLightBar)
+                    .buttonStyle(DeckSecondaryButtonStyle(compact: true))
             }
         }
     }
 
     private func lightBarHint(_ status: MenuBarStatusSignature) -> String {
-        if reduceTransparency { return "系统已开启“降低透明度”，改用光点和计数。" }
-        if status.indicator.count > 0 && status.lightBar == nil {
-            return "当前状态的顶部灯带已关闭，改用光点和计数。"
+        if !menuBarLightEnabled {
+            return "开启后可单独配置亮度、颜色、动效及多显示器展示范围。"
         }
-        return "灯带随会话状态变色，空闲时熄灭，配置独立于 MADE90 键盘。"
+        if reduceTransparency { return "系统已开启「降低透明度」，屏幕顶部灯带暂不可用。" }
+        if status.indicator.count > 0 && status.lightBar == nil {
+            return "当前状态的顶部灯带已关闭。"
+        }
+        let targetText: String
+        switch menuBarLightDisplayTarget.mode {
+        case .all:
+            targetText = "所有屏幕"
+        case .specific:
+            let count = menuBarLightDisplayTarget.displayIDs.count
+            targetText = count > 0 ? "已指定 \(count) 个屏幕" : "未选择屏幕"
+        }
+        return "展示范围：\(targetText) · 随会话状态变色，独立于 MADE90 键盘。"
     }
 
     private func menuBarStyleCard(_ style: MenuBarDisplayStyle, status: MenuBarStatusSignature) -> some View {
@@ -483,7 +538,7 @@ private struct SettingsMenuBarStyleSectionContent: View {
                             Image(systemName: previewTone == .error || previewTone == .waiting ? "command.square.fill" : "command.square")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(DeckPalette.textPrimary)
-                            if style == .smartCount || style == .statusDot {
+                            if style.showsDot {
                                 Circle()
                                     .fill(Color(nsColor: previewTone.dotColor ?? .systemBlue))
                                     .frame(width: 4.8, height: 4.8)
@@ -513,7 +568,7 @@ private struct SettingsMenuBarStyleSectionContent: View {
                 .background {
                     ZStack {
                         scheme == .dark ? Color.black.opacity(0.35) : Color.black.opacity(0.055)
-                        if style == .lightBar {
+                        if menuBarLightEnabled {
                             LinearGradient(
                                 colors: [tint.opacity(0.94), tint.opacity(0.45), tint.opacity(0.08)],
                                 startPoint: .top,
